@@ -633,7 +633,7 @@ async fn close_one_due_auction(
         &seller,
         Uuid::new_v4(),
         withdrawn,
-        now,
+        || now,
     )
     .await?;
     tx.commit().await?;
@@ -2035,13 +2035,13 @@ async fn apply_completed_lifecycle(
             )
             .await?
             {
-                Ok((order, _receipt, _receipt_event_id)) => {
+                Ok((order, _receipt, _receipt_event_id, confirm_now)) => {
                     let (revision,): (i64,) = sqlx::query_as(
                         "UPDATE payments SET state = 'confirmed', revision = revision + 1, \
                          updated_at = $2 WHERE id = $1 RETURNING revision",
                     )
                     .bind(payment.id)
-                    .bind(now)
+                    .bind(confirm_now)
                     .fetch_one(&mut *tx)
                     .await?;
                     let event_id = crate::executor::insert_event(
@@ -2051,7 +2051,7 @@ async fn apply_completed_lifecycle(
                         revision,
                         &payment.buyer_pubky,
                         "payment.confirmed",
-                        now,
+                        confirm_now,
                     )
                     .await?;
                     insert_notification_intent(
@@ -2062,10 +2062,11 @@ async fn apply_completed_lifecycle(
                         &payment.buyer_pubky,
                         &ids::order_aggregate_id(order.id),
                         None,
-                        now,
+                        confirm_now,
                     )
                     .await?;
-                    mark_correlation_completed(&mut tx, row.id, "payment_confirmed", now).await?;
+                    mark_correlation_completed(&mut tx, row.id, "payment_confirmed", confirm_now)
+                        .await?;
                     tx.commit().await?;
                     tracing::info!(
                         payment_id = %payment.id,
@@ -2108,14 +2109,17 @@ async fn apply_completed_lifecycle(
             .await
             {
                 Ok(outcome) => {
-                    let correlation_outcome = match outcome {
-                        LateMoneyOutcome::Completed => "payment_confirmed",
+                    let (correlation_outcome, completed_at) = match outcome {
+                        LateMoneyOutcome::CompletedOrder { confirmed_at } => {
+                            ("payment_confirmed", confirmed_at)
+                        }
                         LateMoneyOutcome::RefundRequired
                         | LateMoneyOutcome::HeldLateSettlement
                         | LateMoneyOutcome::SellerReview
-                        | LateMoneyOutcome::AmountMismatch => "manual_review",
+                        | LateMoneyOutcome::AmountMismatch => ("manual_review", now),
                     };
-                    mark_correlation_completed(&mut tx, row.id, correlation_outcome, now).await?;
+                    mark_correlation_completed(&mut tx, row.id, correlation_outcome, completed_at)
+                        .await?;
                     tx.commit().await?;
                     tracing::info!(
                         payment_id = %payment.id,
@@ -2939,13 +2943,13 @@ async fn apply_confirmed_paykit_payment(
     )
     .await?
     {
-        Ok((order, _receipt, _receipt_event_id)) => {
+        Ok((order, _receipt, _receipt_event_id, confirm_now)) => {
             let (revision,): (i64,) = sqlx::query_as(
                 "UPDATE payments SET state = 'confirmed', revision = revision + 1, \
                  updated_at = $2 WHERE id = $1 RETURNING revision",
             )
             .bind(payment.id)
-            .bind(now)
+            .bind(confirm_now)
             .fetch_one(&mut *tx)
             .await?;
             let event_id = crate::executor::insert_event(
@@ -2955,7 +2959,7 @@ async fn apply_confirmed_paykit_payment(
                 revision,
                 &row.buyer_pubky,
                 "payment.confirmed",
-                now,
+                confirm_now,
             )
             .await?;
             insert_notification_intent(
@@ -2966,7 +2970,7 @@ async fn apply_confirmed_paykit_payment(
                 &row.buyer_pubky,
                 &ids::order_aggregate_id(order.id),
                 None,
-                now,
+                confirm_now,
             )
             .await?;
             sqlx::query(
@@ -2976,12 +2980,12 @@ async fn apply_confirmed_paykit_payment(
                  WHERE id = $1",
             )
             .bind(row.id)
-            .bind(now)
+            .bind(confirm_now)
             .bind(crate::bitcoin_review::observation_json(
                 "confirmed",
                 amount_matched,
                 observation,
-                now,
+                confirm_now,
                 false,
             ))
             .execute(&mut *tx)

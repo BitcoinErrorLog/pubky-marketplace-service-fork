@@ -68,11 +68,13 @@ pub async fn execute_with_edge(
     };
     let request_hash = command.request_hash();
 
-    // Check stored command result once before any pre-transaction gate or
-    // external read. `command_results` rows are append-only (never updated or
-    // deleted), so an existing replay answers immediately without running
-    // redundant DB or network checks. Concurrent duplicates are still
-    // serialized by `command_flights` and the transactional advisory lock.
+    // Fast-path stored-result lookup before pre-transaction gates. Because
+    // `command_results` rows are append-only, an already-committed replay
+    // answers immediately without running redundant DB or network checks.
+    // Every preflight refusal exit below ALSO re-reads `command_results` via
+    // `preflight_refusal_or_stored_result` so a concurrent duplicate or
+    // changed-payload reuse that missed here while waiting inside a preflight
+    // gate still honors the stored-result / `IDEMPOTENCY_CONFLICT` contract.
     if let Some((stored_hash, stored_result)) =
         stored_command_result(&state.pool, actor, command.command_id).await?
     {
@@ -90,29 +92,16 @@ pub async fn execute_with_edge(
     // In single-seller mode a command for any other seller is refused before
     // any other gate.
     if let Some(failure) = crate::store_seller::command_refusal(state, &command).await? {
-        log_command(
+        return preflight_refusal_or_stored_result(
+            state,
             actor,
-            command.kind(),
-            &command.command_id.to_string(),
-            &command.aggregate_id,
-            "refused",
-            Some(failure.code()),
-            Some(failure.message()),
-            command.expected_revision,
-            started.elapsed().as_millis() as u64,
-        );
-        if failure.is_audited() {
-            enqueue_refusal(
-                state,
-                actor,
-                state.clock.now(),
-                SurfaceKind::V1Command,
-                command_kind(&command.payload),
-                failure.refusal_kind(),
-                Some(command.command_id),
-            );
-        }
-        return Ok(failure_response(&failure));
+            &command,
+            &request_hash,
+            &failure,
+            failure.is_audited(),
+            started,
+        )
+        .await;
     }
 
     // Reject commands whose currency is outside what the configured FX feed
@@ -121,30 +110,18 @@ pub async fn execute_with_edge(
     // INVALID_COMMAND before any upstream IO or writes. Commands whose payload
     // omits the currency (`offer.accept`, `offer.checkout`, `checkout.create`)
     // resolve it locally from PostgreSQL while preserving auth, state, and
-    // revision precedence. A command id with a stored result was already
-    // answered above as a replay.
+    // revision precedence.
     if let Some(failure) = resolve_provider_currency_refusal(state, actor, &command).await? {
-        log_command(
-            actor,
-            command.kind(),
-            &command.command_id.to_string(),
-            &command.aggregate_id,
-            "refused",
-            Some(failure.code()),
-            Some(failure.message()),
-            command.expected_revision,
-            started.elapsed().as_millis() as u64,
-        );
-        enqueue_refusal(
+        return preflight_refusal_or_stored_result(
             state,
             actor,
-            state.clock.now(),
-            SurfaceKind::V1Command,
-            command_kind(&command.payload),
-            failure.refusal_kind(),
-            Some(command.command_id),
-        );
-        return Ok(failure_response(&failure));
+            &command,
+            &request_hash,
+            &failure,
+            true,
+            started,
+        )
+        .await;
     }
 
     // A command that sells a listing is refused when the index says the
@@ -193,27 +170,16 @@ pub async fn execute_with_edge(
                 },
             );
             if let Some(failure) = moderated.or(not_on_sale) {
-                log_command(
-                    actor,
-                    command.kind(),
-                    &command.command_id.to_string(),
-                    &command.aggregate_id,
-                    "refused",
-                    Some(failure.code()),
-                    Some(failure.message()),
-                    command.expected_revision,
-                    started.elapsed().as_millis() as u64,
-                );
-                enqueue_refusal(
+                return preflight_refusal_or_stored_result(
                     state,
                     actor,
-                    state.clock.now(),
-                    SurfaceKind::V1Command,
-                    command_kind(&command.payload),
-                    failure.refusal_kind(),
-                    Some(command.command_id),
-                );
-                return Ok(failure_response(&failure));
+                    &command,
+                    &request_hash,
+                    &failure,
+                    true,
+                    started,
+                )
+                .await;
             }
         }
         sold_listings = Some(listings);
@@ -230,27 +196,16 @@ pub async fn execute_with_edge(
         && crate::commerce_region::is_gated(&command.payload)
     {
         if let Err(failure) = crate::commerce_region::gate(state, actor, &command, edge).await {
-            log_command(
-                actor,
-                command.kind(),
-                &command.command_id.to_string(),
-                &command.aggregate_id,
-                "refused",
-                Some(failure.code()),
-                Some(failure.message()),
-                command.expected_revision,
-                started.elapsed().as_millis() as u64,
-            );
-            enqueue_refusal(
+            return preflight_refusal_or_stored_result(
                 state,
                 actor,
-                state.clock.now(),
-                SurfaceKind::V1Command,
-                command_kind(&command.payload),
-                failure.refusal_kind(),
-                Some(command.command_id),
-            );
-            return Ok(failure_response(&failure));
+                &command,
+                &request_hash,
+                &failure,
+                true,
+                started,
+            )
+            .await;
         }
     }
 
@@ -279,27 +234,16 @@ pub async fn execute_with_edge(
         match crate::region_fence::gate(state, &command, listings).await {
             Ok(plan) => fence = plan,
             Err(failure) => {
-                log_command(
-                    actor,
-                    command.kind(),
-                    &command.command_id.to_string(),
-                    &command.aggregate_id,
-                    "refused",
-                    Some(failure.code()),
-                    Some(failure.message()),
-                    command.expected_revision,
-                    started.elapsed().as_millis() as u64,
-                );
-                enqueue_refusal(
+                return preflight_refusal_or_stored_result(
                     state,
                     actor,
-                    state.clock.now(),
-                    SurfaceKind::V1Command,
-                    command_kind(&command.payload),
-                    failure.refusal_kind(),
-                    Some(command.command_id),
-                );
-                return Ok(failure_response(&failure));
+                    &command,
+                    &request_hash,
+                    &failure,
+                    true,
+                    started,
+                )
+                .await;
             }
         }
     }
@@ -309,27 +253,16 @@ pub async fn execute_with_edge(
     // region.
     if state.config.region_policy().digital_active() {
         if let Err(failure) = crate::digital_region::gate(state, &command, edge).await {
-            log_command(
-                actor,
-                command.kind(),
-                &command.command_id.to_string(),
-                &command.aggregate_id,
-                "refused",
-                Some(failure.code()),
-                Some(failure.message()),
-                command.expected_revision,
-                started.elapsed().as_millis() as u64,
-            );
-            enqueue_refusal(
+            return preflight_refusal_or_stored_result(
                 state,
                 actor,
-                state.clock.now(),
-                SurfaceKind::V1Command,
-                command_kind(&command.payload),
-                failure.refusal_kind(),
-                Some(command.command_id),
-            );
-            return Ok(failure_response(&failure));
+                &command,
+                &request_hash,
+                &failure,
+                true,
+                started,
+            )
+            .await;
         }
     }
 
@@ -621,6 +554,59 @@ where
     .bind(command_id)
     .fetch_optional(executor)
     .await
+}
+
+/// Re-reads `command_results` immediately before emitting any pre-transaction
+/// refusal so a concurrent exact duplicate or changed-payload reuse that
+/// waited in a preflight gate while the first submission committed still
+/// returns the stored result or `IDEMPOTENCY_CONFLICT` instead of auditing or
+/// returning the gate refusal.
+#[allow(clippy::too_many_arguments)]
+async fn preflight_refusal_or_stored_result(
+    state: &AppState,
+    actor: &str,
+    command: &Command,
+    request_hash: &str,
+    failure: &CommandFailure,
+    audit_refusal: bool,
+    started: Instant,
+) -> Result<(StatusCode, Value), sqlx::Error> {
+    if let Some((stored_hash, stored_result)) =
+        stored_command_result(&state.pool, actor, command.command_id).await?
+    {
+        return Ok(stored_result_response(
+            state,
+            actor,
+            command,
+            request_hash,
+            &stored_hash,
+            stored_result,
+            started,
+        ));
+    }
+    log_command(
+        actor,
+        command.kind(),
+        &command.command_id.to_string(),
+        &command.aggregate_id,
+        "refused",
+        Some(failure.code()),
+        Some(failure.message()),
+        command.expected_revision,
+        started.elapsed().as_millis() as u64,
+    );
+    if audit_refusal {
+        enqueue_refusal(
+            state,
+            actor,
+            state.clock.now(),
+            SurfaceKind::V1Command,
+            command_kind(&command.payload),
+            failure.refusal_kind(),
+            Some(command.command_id),
+        );
+    }
+    Ok(failure_response(failure))
 }
 
 /// The response to a command whose actor + command id already has a stored
@@ -1052,7 +1038,7 @@ async fn dispatch(
                 state.homeserver.is_some(),
                 crate::fx::FxFeedAdmission::from_config(&state.config),
                 &reads.offer_record,
-                now,
+                state.clock.as_ref(),
             )
             .await
         }
@@ -1066,7 +1052,7 @@ async fn dispatch(
                 crate::fx::FxFeedAdmission::from_config(&state.config),
                 &reads.offer_record,
                 shipping,
-                now,
+                state.clock.as_ref(),
             )
             .await
         }
@@ -1090,10 +1076,11 @@ async fn dispatch(
             .await
         }
         CommandPayload::RejectOffer(payload) => {
-            crate::handlers::offers::reject(tx, actor, command, payload, now).await
+            crate::handlers::offers::reject(tx, actor, command, payload, state.clock.as_ref()).await
         }
         CommandPayload::WithdrawOffer(payload) => {
-            crate::handlers::offers::withdraw(tx, actor, command, payload, now).await
+            crate::handlers::offers::withdraw(tx, actor, command, payload, state.clock.as_ref())
+                .await
         }
         CommandPayload::PlaceBid(payload) => {
             crate::handlers::auction::place_bid(
@@ -1103,12 +1090,12 @@ async fn dispatch(
                 payload,
                 crate::fx::FxFeedAdmission::from_config(&state.config),
                 shipping,
-                now,
+                state.clock.as_ref(),
             )
             .await
         }
         CommandPayload::CloseAuction(payload) => {
-            crate::handlers::auction::close(tx, actor, command, payload, now).await
+            crate::handlers::auction::close(tx, actor, command, payload, state.clock.as_ref()).await
         }
         CommandPayload::AdvanceSandboxPayment(payload) => {
             // Deployment boundary, not client courtesy: on a durable
@@ -1140,7 +1127,7 @@ async fn dispatch(
                 command,
                 payload,
                 state.locks.as_deref(),
-                now,
+                state.clock.as_ref(),
             )
             .await
         }
@@ -1156,7 +1143,6 @@ async fn dispatch(
                 state.config.locks_payment_window_seconds,
                 state.config.region_policy().fence_modes(),
                 state.clock.as_ref(),
-                now,
             )
             .await
         }

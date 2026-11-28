@@ -614,14 +614,18 @@ pub async fn check_limits(
 /// goes to `manual_review`, nothing is marked paid, no receipt is issued and
 /// the seller and ops decide the refund. [`is_limit_at_payment`] names these
 /// refusals for those paths.
+/// Re-checks EU seller limits at payment start or confirmation under the
+/// per-seller advisory lock and returns the authoritative post-lock timestamp
+/// evaluated by the fence so confirmation events are stamped in the same
+/// calendar-year policy window.
 pub async fn recheck_at_payment(
     tx: &mut Transaction<'_, Postgres>,
     modes: &RegionModes,
     order_id: Uuid,
     sample_now: impl FnOnce() -> DateTime<Utc>,
-) -> Result<(), CommandFailure> {
+) -> Result<DateTime<Utc>, CommandFailure> {
     if !modes.has_nuanced_eu_country() {
-        return Ok(());
+        return Ok(sample_now());
     }
     let row: Option<OrderToPay> = sqlx::query_as(
         "SELECT seller_pubky, seller_country, seller_status, buyer_country, \
@@ -645,7 +649,7 @@ pub async fn recheck_at_payment(
             .as_deref()
             .is_some_and(|country| modes.reconfirmation_applies(country));
     if !annual_limit && !reconfirmation {
-        return Ok(());
+        return Ok(sample_now());
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
         .bind(&order.seller_pubky)
@@ -698,7 +702,7 @@ pub async fn recheck_at_payment(
         None => None,
     };
     match refusal {
-        None => Ok(()),
+        None => Ok(now),
         Some((failure, reason, counted)) => {
             tracing::error!(
                 order_id = %order_id,

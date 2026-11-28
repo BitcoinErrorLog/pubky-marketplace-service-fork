@@ -386,6 +386,7 @@ pub async fn confirm_bitcoin_payment(
         order: confirmed_order,
         txid: confirmed_txid,
         amount_sats: confirmed_amount_sats,
+        confirmed_at,
     } = match confirm_awaiting_payment(
         &mut tx,
         &actor.0,
@@ -419,7 +420,7 @@ pub async fn confirm_bitcoin_payment(
             &mut tx,
             confirmed_order,
             &actor.0,
-            now,
+            confirmed_at,
         )
         .await
         {
@@ -442,7 +443,7 @@ pub async fn confirm_bitcoin_payment(
                 "confirmation": {
                     "order_id": order_id,
                     "confirmed_by_pubky": actor.0,
-                    "confirmed_at": format_timestamp(now),
+                    "confirmed_at": format_timestamp(confirmed_at),
                     "confirmed_txid": confirmed_txid,
                     "confirmed_amount_sats": confirmed_amount_sats,
                     "confirmed_reason": body.reason,
@@ -536,6 +537,7 @@ pub(crate) struct ConfirmedPayment {
     pub order: OrderRow,
     pub txid: Option<String>,
     pub amount_sats: Option<i64>,
+    pub confirmed_at: DateTime<Utc>,
 }
 
 /// Why a seller confirmation changed nothing.
@@ -632,21 +634,12 @@ pub(crate) async fn confirm_awaiting_payment(
     if !won {
         return Err(Failure::NotAwaiting);
     }
-    let payment_cas: Option<(i64,)> = sqlx::query_as(
-        "UPDATE payments SET state = 'confirmed', revision = revision + 1, updated_at = $2 \
-         WHERE id = $1 AND state = 'awaiting_entitlement' RETURNING revision",
-    )
-    .bind(payment.id)
-    .bind(now)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|error| Failure::internal("payment confirmation", &error))?;
-    let Some((payment_revision,)) = payment_cas else {
+    if payment.state != "awaiting_entitlement" {
         return Err(Failure::internal(
             "payment confirmation",
             &"payment left awaiting_entitlement mid-confirm",
         ));
-    };
+    }
     sqlx::query(
         "UPDATE orders SET paykit_observed_sats = COALESCE(\
              paykit_observed_sats, (paykit_observation->>'observed_sats')::bigint) \
@@ -657,18 +650,34 @@ pub(crate) async fn confirm_awaiting_payment(
     .await
     .map_err(|error| Failure::internal("freeze observed payment", &error))?;
     // The fulfilment effects: paid, receipt exactly once, hold consumed.
-    let (confirmed_order, _receipt, receipt_event_id) = crate::handlers::payment::confirm_order(
-        tx,
-        seller_pubky,
-        order_id,
-        &payment,
-        order.clone(),
-        keys,
-        now,
+    let (confirmed_order, _receipt, receipt_event_id, confirm_now) =
+        crate::handlers::payment::confirm_order(
+            tx,
+            seller_pubky,
+            order_id,
+            &payment,
+            order.clone(),
+            keys,
+            now,
+        )
+        .await
+        .map_err(|error| Failure::internal("confirmation effects", &error))?
+        .map_err(Failure::Effects)?;
+    let payment_cas: Option<(i64,)> = sqlx::query_as(
+        "UPDATE payments SET state = 'confirmed', revision = revision + 1, updated_at = $2 \
+         WHERE id = $1 AND state = 'awaiting_entitlement' RETURNING revision",
     )
+    .bind(payment.id)
+    .bind(confirm_now)
+    .fetch_optional(&mut **tx)
     .await
-    .map_err(|error| Failure::internal("confirmation effects", &error))?
-    .map_err(Failure::Effects)?;
+    .map_err(|error| Failure::internal("payment confirmation", &error))?;
+    let Some((payment_revision,)) = payment_cas else {
+        return Err(Failure::internal(
+            "payment confirmation",
+            &"payment left awaiting_entitlement mid-confirm",
+        ));
+    };
     let payment_event_id = insert_event(
         tx,
         order_id,
@@ -676,7 +685,7 @@ pub(crate) async fn confirm_awaiting_payment(
         payment_revision,
         seller_pubky,
         "payment.confirmed",
-        now,
+        confirm_now,
     )
     .await
     .map_err(|error| Failure::internal("payment event", &error))?;
@@ -688,13 +697,13 @@ pub(crate) async fn confirm_awaiting_payment(
         seller_pubky,
         &ids::order_aggregate_id(order_id),
         None,
-        now,
+        confirm_now,
     )
     .await
     .map_err(|error| Failure::internal("confirmation notification", &error))?;
     // The audit row: observation-derived facts, the basis, the frozen
-    // observation and any wallet Receipt. Inserted in the SAME transaction —
-    // an unauthorised or losing call leaves no audit row behind.
+    // observation and any wallet Receipt. Inserted in the SAME transaction,
+    // so an unauthorised or losing call leaves no audit row behind.
     let txid = observation["txid"].as_str().map(str::to_owned);
     let amount_sats = observation["observed_sats"].as_i64();
     let basis = if wallet_receipt.is_some() {
@@ -712,7 +721,7 @@ pub(crate) async fn confirm_awaiting_payment(
     .bind(order_id)
     .bind(payment.id)
     .bind(seller_pubky)
-    .bind(now)
+    .bind(confirm_now)
     .bind(&txid)
     .bind(amount_sats)
     .bind(reason)
@@ -731,7 +740,7 @@ pub(crate) async fn confirm_awaiting_payment(
         payment.id,
         payment_event_id,
         "paid_manually",
-        now,
+        confirm_now,
     )
     .await
     .map_err(|error| match error {
@@ -743,6 +752,7 @@ pub(crate) async fn confirm_awaiting_payment(
         order: confirmed_order,
         txid,
         amount_sats,
+        confirmed_at: confirm_now,
     })
 }
 
@@ -1275,6 +1285,20 @@ pub(crate) async fn apply_manual_review_resolution(
         "paid" | "refunded" => "confirmed",
         _ => "expired",
     };
+
+    // Outcome effects (the frozen entry x outcome matrix). Evaluated before
+    // stamping the payment row and `payment.confirmed` event so every written
+    // timestamp matches the post-advisory-lock policy window. Any failure
+    // rolls the whole transaction back cleanly.
+    let (updated_order, resolved_now) =
+        match apply_outcome_effects(&mut tx, state, &order, &payment, input, now).await {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                let _ = tx.rollback().await;
+                return Err(failure);
+            }
+        };
+
     // The decision: exactly one UPDATE may pass this predicate, ever.
     let cas: Option<(i64,)> = sqlx::query_as(
         "UPDATE payments SET state = $2, revision = revision + 1, \
@@ -1289,7 +1313,7 @@ pub(crate) async fn apply_manual_review_resolution(
     .bind(input.resolution_id)
     .bind(input.outcome)
     .bind(input.basis)
-    .bind(now)
+    .bind(resolved_now)
     .bind(input.resolved_by)
     .bind(input.refund_reference)
     .fetch_optional(&mut *tx)
@@ -1299,17 +1323,6 @@ pub(crate) async fn apply_manual_review_resolution(
         let _ = tx.rollback().await;
         return Err(ResolutionFailure::AlreadyResolved);
     };
-
-    // Outcome effects (the frozen entry×outcome matrix). Any failure rolls
-    // the CAS back with the rest — nothing partial commits.
-    let updated_order =
-        match apply_outcome_effects(&mut tx, state, &order, &payment, input, now).await {
-            Ok(order) => order,
-            Err(failure) => {
-                let _ = tx.rollback().await;
-                return Err(failure);
-            }
-        };
 
     // The payment event: `payment.confirmed` for paid (the unique index
     // enforces once); `payment.resolved` for refunded and abandoned.
@@ -1325,7 +1338,7 @@ pub(crate) async fn apply_manual_review_resolution(
         payment_revision,
         input.event_actor,
         event_kind,
-        now,
+        resolved_now,
     )
     .await
     .map_err(|e| ResolutionFailure::Internal("payment event".into(), e.to_string()))?;
@@ -1342,13 +1355,13 @@ pub(crate) async fn apply_manual_review_resolution(
         input.event_actor,
         &ids::order_aggregate_id(order_id),
         None,
-        now,
+        resolved_now,
     )
     .await
     .map_err(|e| ResolutionFailure::Internal("resolution notification".into(), e.to_string()))?;
 
     // The immutable observed-payment snapshot: what the refund amount
-    // derives from — server-stored facts, never the request body.
+    // derives from (server-stored facts, never the request body).
     let snapshot = json!({
         "observation": updated_order.paykit_observation,
         "payment_amount_minor": payment.amount_minor,
@@ -1365,7 +1378,7 @@ pub(crate) async fn apply_manual_review_resolution(
             "resolution_id": input.resolution_id,
             "outcome": input.outcome,
             "basis": input.basis,
-            "resolved_at": format_timestamp(now),
+            "resolved_at": format_timestamp(resolved_now),
             "resolved_by_pubky": input.resolved_by,
         },
     });
@@ -1381,7 +1394,7 @@ pub(crate) async fn apply_manual_review_resolution(
     .bind(input.resolution_id)
     .bind(input.outcome)
     .bind(input.basis)
-    .bind(now)
+    .bind(resolved_now)
     .bind(input.resolved_by)
     .bind(input.reason)
     .bind(input.refund_reference)
@@ -1404,7 +1417,7 @@ pub(crate) async fn apply_manual_review_resolution(
         payment.id,
         payment_event_id,
         paykit_resolution,
-        now,
+        resolved_now,
     )
     .await?;
 
@@ -1423,20 +1436,20 @@ async fn apply_outcome_effects(
     payment: &PaymentRow,
     input: &ResolutionInput<'_>,
     now: DateTime<Utc>,
-) -> Result<OrderRow, ResolutionFailure> {
+) -> Result<(OrderRow, DateTime<Utc>), ResolutionFailure> {
     match input.outcome {
         "paid" => {
             // The EU seller limits (legal launch plan C4, annual limit and re-confirmation): a seller
             // cannot resolve into `paid` a payment that would cross it; the
             // funds go back. Checked first so the per-seller counter lock
             // stays ahead of the listing locks the paid effects take.
-            if let Some(modes) = state.config.region_policy().fence_modes() {
+            let fence_now = if let Some(modes) = state.config.region_policy().fence_modes() {
                 match crate::region_fence::recheck_at_payment(tx, modes, order.id, || {
                     state.clock.now()
                 })
                 .await
                 {
-                    Ok(()) => {}
+                    Ok(fence_now) => fence_now,
                     Err(failure) if crate::region_fence::is_limit_at_payment(&failure) => {
                         return Err(ResolutionFailure::RefundRequired);
                     }
@@ -1447,18 +1460,28 @@ async fn apply_outcome_effects(
                         ));
                     }
                 }
-            }
-            apply_paid_effects(tx, state, order, payment, input, now).await
+            } else {
+                now
+            };
+            apply_paid_effects(tx, state, order, payment, input, fence_now).await
         }
-        "refunded" => apply_refunded_effects(tx, order, payment, input, now).await,
-        _ => apply_abandoned_effects(tx, order, input, now).await,
+        "refunded" => {
+            let resolved_now = state.clock.now();
+            let updated = apply_refunded_effects(tx, order, payment, input, resolved_now).await?;
+            Ok((updated, resolved_now))
+        }
+        _ => {
+            let resolved_now = state.clock.now();
+            let updated = apply_abandoned_effects(tx, order, input, resolved_now).await?;
+            Ok((updated, resolved_now))
+        }
     }
 }
 
 /// `paid`: payment confirmed with the existing confirmation effects. A
 /// held order consumes its hold; a late-settled order (cancelled, stock
 /// released) reacquires the same SKU quantity in lock order or fails with
-/// `stock_unavailable` — the marketplace never invents inventory.
+/// `stock_unavailable`: the marketplace never invents inventory.
 async fn apply_paid_effects(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
@@ -1466,7 +1489,7 @@ async fn apply_paid_effects(
     payment: &PaymentRow,
     input: &ResolutionInput<'_>,
     now: DateTime<Utc>,
-) -> Result<OrderRow, ResolutionFailure> {
+) -> Result<(OrderRow, DateTime<Utc>), ResolutionFailure> {
     match order.state.as_str() {
         "pending_payment" => {
             // Verify hold presence; if absent, atomically reacquire.
@@ -1476,7 +1499,7 @@ async fn apply_paid_effects(
         }
         "cancelled" => {
             // Late settlement after hold expiry / late first observation:
-            // reacquire, then the `cancelled -> paid` resolution edge.
+            // reacquire, then transition from cancelled to paid.
             reacquire_hold(tx, order, now).await?;
         }
         _ => {
@@ -1502,7 +1525,7 @@ async fn apply_paid_effects(
     .await
     .map_err(|e| ResolutionFailure::Internal("confirmation effects".into(), e.to_string()))?
     {
-        Ok((order, _receipt, _event)) => Ok(order),
+        Ok((order, _receipt, _event, confirm_now)) => Ok((order, confirm_now)),
         Err(failure) => {
             if crate::region_fence::is_limit_at_payment(&failure) {
                 Err(ResolutionFailure::RefundRequired)
@@ -1697,7 +1720,9 @@ pub const REFUND_REQUIRED_PAID_MESSAGE: &str =
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LateMoneyOutcome {
-    Completed,
+    CompletedOrder {
+        confirmed_at: DateTime<Utc>,
+    },
     RefundRequired,
     HeldLateSettlement,
     /// A free unit on a seller-confirmed order: the seller resolves it.
@@ -1822,13 +1847,13 @@ pub(crate) async fn apply_late_money(
     // would cross it is never marked paid. It takes the refund-required
     // shape, like money whose unit is gone. Checked before the reacquire so
     // the per-seller counter lock stays ahead of the listing locks.
-    if let Some(modes) = keys.fence {
+    let now = if let Some(modes) = keys.fence {
         match crate::region_fence::recheck_at_payment(tx, modes, order.id, || {
             keys.clock.map_or(now, crate::clock::Clock::now)
         })
         .await
         {
-            Ok(()) => {}
+            Ok(fence_now) => fence_now,
             Err(failure) if crate::region_fence::is_limit_at_payment(&failure) => {
                 refund_required(
                     tx,
@@ -1837,7 +1862,7 @@ pub(crate) async fn apply_late_money(
                     "seller annual limit reached",
                     command_id,
                     event_actor,
-                    now,
+                    keys.clock.map_or(now, crate::clock::Clock::now),
                 )
                 .await?;
                 return Ok(LateMoneyOutcome::RefundRequired);
@@ -1849,7 +1874,9 @@ pub(crate) async fn apply_late_money(
                 ));
             }
         }
-    }
+    } else {
+        now
+    };
     // A failed reacquire must leave nothing behind: the reservation flip or
     // drop debit it already made would otherwise outlive the refund path.
     // When the seller decides, the reacquire only tells a free unit from a
@@ -1871,7 +1898,7 @@ pub(crate) async fn apply_late_money(
         }
         Ok(()) => complete_late_order(tx, keys, payment, order, command_id, event_actor, now)
             .await
-            .map(|_| LateMoneyOutcome::Completed),
+            .map(|confirmed_at| LateMoneyOutcome::CompletedOrder { confirmed_at }),
         Err(ResolutionFailure::StockUnavailable) => {
             refund_required(
                 tx,
@@ -2020,7 +2047,33 @@ async fn complete_late_order(
     command_id: Uuid,
     event_actor: &str,
     now: DateTime<Utc>,
-) -> Result<(), ResolutionFailure> {
+) -> Result<DateTime<Utc>, ResolutionFailure> {
+    let order_for_confirm = fetch_order_for_update(tx, order.id)
+        .await
+        .map_err(|e| ResolutionFailure::Internal("late order re-read".into(), e.to_string()))?
+        .ok_or_else(|| {
+            ResolutionFailure::Internal("late order re-read".into(), "order missing".into())
+        })?;
+    let (confirmed, confirm_now) = match crate::handlers::payment::confirm_order(
+        tx,
+        event_actor,
+        command_id,
+        payment,
+        order_for_confirm,
+        keys,
+        now,
+    )
+    .await
+    .map_err(|e| ResolutionFailure::Internal("late confirmation".into(), e.to_string()))?
+    {
+        Ok((confirmed, _receipt, _event, confirm_now)) => (confirmed, confirm_now),
+        Err(failure) => {
+            return Err(ResolutionFailure::Internal(
+                "late confirmation".into(),
+                failure.message().to_string(),
+            ));
+        }
+    };
     let cas: Option<(i64,)> = sqlx::query_as(
         "UPDATE payments SET state = 'confirmed', revision = revision + 1, \
          review_reason = NULL, updated_at = $2 \
@@ -2028,7 +2081,7 @@ async fn complete_late_order(
          AND resolution_outcome IS NULL RETURNING revision",
     )
     .bind(payment.id)
-    .bind(now)
+    .bind(confirm_now)
     .fetch_optional(&mut **tx)
     .await
     .map_err(|e| ResolutionFailure::Internal("late payment confirm".into(), e.to_string()))?;
@@ -2045,52 +2098,27 @@ async fn complete_late_order(
         revision,
         event_actor,
         "payment.confirmed",
-        now,
+        confirm_now,
     )
     .await
     .map_err(|e| ResolutionFailure::Internal("late confirm event".into(), e.to_string()))?;
-    let order_for_confirm = fetch_order_for_update(tx, order.id)
+    for recipient in [&confirmed.buyer_pubky, &confirmed.seller_pubky] {
+        insert_notification_intent(
+            tx,
+            event_id,
+            "payment_confirmed",
+            recipient,
+            event_actor,
+            &ids::order_aggregate_id(confirmed.id),
+            None,
+            confirm_now,
+        )
         .await
-        .map_err(|e| ResolutionFailure::Internal("late order re-read".into(), e.to_string()))?
-        .ok_or_else(|| {
-            ResolutionFailure::Internal("late order re-read".into(), "order missing".into())
+        .map_err(|e| {
+            ResolutionFailure::Internal("late confirm notification".into(), e.to_string())
         })?;
-    match crate::handlers::payment::confirm_order(
-        tx,
-        event_actor,
-        command_id,
-        payment,
-        order_for_confirm,
-        keys,
-        now,
-    )
-    .await
-    .map_err(|e| ResolutionFailure::Internal("late confirmation".into(), e.to_string()))?
-    {
-        Ok((confirmed, _receipt, _event)) => {
-            for recipient in [&confirmed.buyer_pubky, &confirmed.seller_pubky] {
-                insert_notification_intent(
-                    tx,
-                    event_id,
-                    "payment_confirmed",
-                    recipient,
-                    event_actor,
-                    &ids::order_aggregate_id(confirmed.id),
-                    None,
-                    now,
-                )
-                .await
-                .map_err(|e| {
-                    ResolutionFailure::Internal("late confirm notification".into(), e.to_string())
-                })?;
-            }
-            Ok(())
-        }
-        Err(failure) => Err(ResolutionFailure::Internal(
-            "late confirmation".into(),
-            failure.message().to_string(),
-        )),
     }
+    Ok(confirm_now)
 }
 
 async fn stamp_review_reason(

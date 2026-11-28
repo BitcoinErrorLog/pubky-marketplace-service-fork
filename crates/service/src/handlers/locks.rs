@@ -108,7 +108,7 @@ pub async fn register(
     command: &Command,
     payload: &RegisterLocksPayload,
     locks: Option<&LocksRuntime>,
-    now: DateTime<Utc>,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<HandlerResult, sqlx::Error> {
     // Fail closed: without configured keys the bundle id cannot be stored
     // encrypted, so the deployment refuses the command outright.
@@ -202,6 +202,7 @@ pub async fn register(
             "The order no longer holds the prepared Locks payment window.",
         )));
     }
+    let now = clock.now();
     if now >= window_expires_at {
         return Ok(Err(CommandFailure::refused(
             crate::refusal_audit::RefusalKind::InvalidState,
@@ -478,7 +479,6 @@ pub async fn prepare(
     payment_window_seconds: i64,
     fence: Option<&crate::region_policy::RegionModes>,
     clock: &dyn crate::clock::Clock,
-    now: DateTime<Utc>,
 ) -> Result<HandlerResult, sqlx::Error> {
     let (Some(locks), true) = (locks, homeserver_configured) else {
         return Ok(Err(CommandFailure::refused(
@@ -535,7 +535,7 @@ pub async fn prepare(
             Some(resource_hash),
             Some(criterion_id),
         )) if state == "prepared" => {
-            if now >= *expires_at {
+            if clock.now() >= *expires_at {
                 return Ok(Err(CommandFailure::refused(
                     crate::refusal_audit::RefusalKind::InvalidState,
                     ErrorCode::InvalidState,
@@ -737,9 +737,14 @@ pub async fn prepare(
             "The seller's Locks document does not match the payment.",
         )));
     }
-    if let Err(crate::seller_terms::TermsNotRead) =
-        crate::seller_terms::capture_for_order(tx, terms, order.id, &order.seller_pubky, now)
-            .await?
+    if let Err(crate::seller_terms::TermsNotRead) = crate::seller_terms::capture_for_order(
+        tx,
+        terms,
+        order.id,
+        &order.seller_pubky,
+        clock.now(),
+    )
+    .await?
     {
         return Ok(Err(CommandFailure::refused(
             crate::refusal_audit::RefusalKind::UpstreamUnavailable,

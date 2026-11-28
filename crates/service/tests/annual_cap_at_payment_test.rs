@@ -761,3 +761,188 @@ async fn bind_waiting_on_seller_advisory_lock_across_year_boundary_uses_post_loc
     );
     assert_eq!(body["order"]["payment_method"], json!("bitcoin"));
 }
+
+async fn place_at_valid_session(
+    fx: &Fixture,
+    number: u64,
+    session_valid_until: DateTime<Utc>,
+) -> Placed {
+    let buyer = new_actor(&fx.app).await;
+    sqlx::query("UPDATE auth_sessions SET expires_at = $1 WHERE pubky = $2")
+        .bind(session_valid_until)
+        .bind(&buyer.pubky)
+        .execute(&fx.app.pool)
+        .await
+        .expect("extend buyer session into 2027");
+    let revision: i64 =
+        sqlx::query_scalar("SELECT server_revision FROM listings WHERE seller_pubky = $1")
+            .bind(&fx.seller.pubky)
+            .fetch_one(&fx.app.pool)
+            .await
+            .expect("listing revision");
+    let mut command =
+        checkout_command_with_id(&fx.seller.pubky, &indexed_command_id(0x9200, number));
+    command["payload"]["lines"][0]["expected_revision"] = json!(revision);
+    command["payload"]["buyer_country"] = json!(fx.buyer_country);
+    let (status, body) = execute(&fx.app, &buyer.token, &command).await;
+    assert_eq!(status, StatusCode::OK, "checkout {number} failed: {body}");
+    Placed {
+        order_id: body["result"]["orders"][0]["id"]
+            .as_str()
+            .expect("order id")
+            .to_string(),
+        payment_id: body["result"]["payments"][0]["id"]
+            .as_str()
+            .expect("payment id")
+            .to_string(),
+        buyer,
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn paid_resolution_blocked_on_advisory_lock_across_year_boundary_stamps_and_counts_in_new_year(
+    pool: PgPool,
+) {
+    let fx = fixture(pool.clone(), "DE", "DE").await;
+    // Fill all 29 paid sales in 2026 while a 30th settled Bitcoin payment
+    // enters `manual_review` on the 2026 cap.
+    paid_sales(&fx, 27).await;
+    let first = placed(&fx, 101).await;
+    let second = placed(&fx, 102).await;
+    let third = placed(&fx, 103).await;
+    let first_ref = bind_ok(&fx, &first).await;
+    let second_ref = bind_ok(&fx, &second).await;
+    let third_ref = bind_ok(&fx, &third).await;
+
+    for reference in [&first_ref, &second_ref] {
+        fx.paykit
+            .set_status(reference, status_confirmed("exclusive", true, 2));
+    }
+    assert!(poll_now(&fx.app, fx.app.clock.now()).await >= 2);
+    assert_eq!(paid_events(&fx).await, 29);
+
+    fx.app.clock.advance_seconds(60);
+    fx.paykit
+        .set_status(&third_ref, status_confirmed("exclusive", true, 2));
+    assert!(poll_now(&fx.app, fx.app.clock.now()).await >= 1);
+    assert_eq!(states(&fx, &third).await.1, "manual_review");
+
+    let dec_31: DateTime<Utc> = "2026-12-31T23:59:30Z".parse().expect("valid dec 31");
+    let jan_1_midnight: DateTime<Utc> = "2027-01-01T00:00:00Z".parse().expect("valid jan 1");
+    let jan_1: DateTime<Utc> = "2027-01-01T00:05:00Z".parse().expect("valid jan 1 00:05");
+    let session_valid_until: DateTime<Utc> = "2027-01-02T00:00:00Z"
+        .parse()
+        .expect("valid session expiry");
+    sqlx::query("UPDATE auth_sessions SET expires_at = $1 WHERE pubky = $2")
+        .bind(session_valid_until)
+        .bind(&fx.seller.pubky)
+        .execute(&pool)
+        .await
+        .expect("extend seller session across year boundary");
+
+    fx.app.clock.set(dec_31);
+    seed_eur(&fx.app.pool, dec_31).await;
+
+    // Hold the seller's advisory lock (seed 6381) while the seller starts
+    // resolving `third` as paid on Dec 31, 2026.
+    let mut blocker_tx = pool.begin().await.expect("seller advisory lock tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 6381))")
+        .bind(&fx.seller.pubky)
+        .execute(&mut *blocker_tx)
+        .await
+        .expect("acquire seller advisory lock");
+
+    let router = fx.app.router.clone();
+    let seller_token = fx.seller.token.clone();
+    let third_order_id = third.order_id.clone();
+    let resolution_id = Uuid::new_v4();
+    let resolve_task = tokio::spawn(async move {
+        use axum::body::{to_bytes, Body};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/v0/orders/{third_order_id}/bitcoin/resolve"))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {seller_token}"))
+            .header("Idempotency-Key", resolution_id.to_string())
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "outcome": "paid" })).expect("body serializes"),
+            ))
+            .expect("request builds");
+        let response = router.oneshot(request).await.expect("request executes");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body reads");
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    });
+
+    wait_for_advisory_lock_waiter(&pool).await;
+
+    // Advance across midnight into 2027 before releasing the advisory lock.
+    fx.app.clock.set(jan_1);
+    seed_eur(&fx.app.pool, jan_1).await;
+    blocker_tx.rollback().await.expect("release seller lock");
+
+    let (status, body) = resolve_task.await.expect("resolve task");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "resolution admitted in 2027 must succeed: {body}"
+    );
+    assert_eq!(states(&fx, &third).await.0, "paid");
+
+    // (a) Persisted `payment.confirmed` occurred_at must land in 2027, matching
+    //     the post-advisory-lock policy window that admitted the sale.
+    let confirmed_at: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT occurred_at FROM events \
+         WHERE aggregate_id = $1 AND kind = 'payment.confirmed'",
+    )
+    .bind(format!("payment:{}", third.payment_id))
+    .fetch_one(&pool)
+    .await
+    .expect("persisted payment.confirmed event");
+    assert!(
+        confirmed_at >= jan_1_midnight,
+        "payment.confirmed occurred_at ({confirmed_at}) must be in 2027 (>= {jan_1_midnight})"
+    );
+    assert_eq!(confirmed_at, jan_1);
+
+    // (b) That sale MUST count toward the 2027 29-sale cap: 27 more sandbox
+    //     sales plus a 29th sale fill 2027 to 29, so a 30th 2027 order is
+    //     refused at bind with SELLER_ANNUAL_LIMIT_REACHED.
+    for number in 1..=27_u64 {
+        let order = place_at_valid_session(&fx, number, session_valid_until).await;
+        let (code, body) = execute(
+            &fx.app,
+            &order.buyer.token,
+            &payment_command(&order.payment_id, 1, "confirmed", 1, 80_000 + number),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "2027 paying {number}: {body}");
+    }
+    let twenty_ninth_2027 = place_at_valid_session(&fx, 28, session_valid_until).await;
+    let thirtieth_2027 = place_at_valid_session(&fx, 29, session_valid_until).await;
+    let (code, body) = execute(
+        &fx.app,
+        &twenty_ninth_2027.buyer.token,
+        &payment_command(&twenty_ninth_2027.payment_id, 1, "confirmed", 1, 80_028),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "29th 2027 sale must fit: {body}");
+
+    let (status, body) = bind(&fx, &thirtieth_2027).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "30th 2027 sale must be refused at the 29-sale annual cap: {body}"
+    );
+    assert_eq!(
+        body["error"]["code"],
+        json!("SELLER_ANNUAL_LIMIT_REACHED"),
+        "{body}"
+    );
+}

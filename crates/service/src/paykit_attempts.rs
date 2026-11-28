@@ -764,7 +764,13 @@ async fn route_released_settlement(
     .await
     {
         Ok(outcome) => {
-            close_attempt(&mut tx, attempt, "late_money", None, &frozen, now).await?;
+            let closed_at = match outcome {
+                crate::bitcoin_review::LateMoneyOutcome::CompletedOrder { confirmed_at } => {
+                    confirmed_at
+                }
+                _ => now,
+            };
+            close_attempt(&mut tx, attempt, "late_money", None, &frozen, closed_at).await?;
             tx.commit().await?;
             tracing::warn!(
                 order_id = %attempt.order_id,

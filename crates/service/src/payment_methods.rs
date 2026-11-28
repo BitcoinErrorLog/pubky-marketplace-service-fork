@@ -3474,7 +3474,13 @@ async fn apply_fiat_paid(
         )
         .await
         {
-            Ok(_outcome) => {
+            Ok(outcome) => {
+                let settled_at = match outcome {
+                    crate::bitcoin_review::LateMoneyOutcome::CompletedOrder { confirmed_at } => {
+                        confirmed_at
+                    }
+                    _ => now,
+                };
                 let Some(order) = fetch_order_for_update(&mut tx, order_id)
                     .await
                     .map_err(|error| internal("late fiat order re-read", &error))?
@@ -3485,12 +3491,12 @@ async fn apply_fiat_paid(
                         "The order was not found.",
                     ));
                 };
-                settle_gateway(&mut tx, state, order_id, gateway, now).await?;
+                settle_gateway(&mut tx, state, order_id, gateway, settled_at).await?;
                 // A late order the confirmation paid releases like an on-time
                 // one; any other outcome leaves nothing waiting for release.
                 let order = if release_digital {
                     crate::handlers::digital_manual::release_with_confirmation(
-                        &mut tx, order, actor, now,
+                        &mut tx, order, actor, settled_at,
                     )
                     .await
                     .map_err(|error| internal("digital release", &error))?
@@ -3607,13 +3613,13 @@ async fn apply_fiat_paid(
     .await
     .map_err(|error| internal("order confirmation", &error))?
     {
-        Ok((confirmed_order, _receipt, _receipt_event_id)) => {
+        Ok((confirmed_order, _receipt, _receipt_event_id, confirm_now)) => {
             let (revision,): (i64,) = sqlx::query_as(
                 "UPDATE payments SET state = 'confirmed', revision = revision + 1, \
                  updated_at = $2 WHERE id = $1 RETURNING revision",
             )
             .bind(payment.id)
-            .bind(now)
+            .bind(confirm_now)
             .fetch_one(&mut *tx)
             .await
             .map_err(|error| internal("payment confirmation", &error))?;
@@ -3624,7 +3630,7 @@ async fn apply_fiat_paid(
                 revision,
                 actor,
                 "payment.confirmed",
-                now,
+                confirm_now,
             )
             .await
             .map_err(|error| internal("payment confirmation event", &error))?;
@@ -3647,18 +3653,18 @@ async fn apply_fiat_paid(
                     actor,
                     &ids::order_aggregate_id(confirmed_order.id),
                     None,
-                    now,
+                    confirm_now,
                 )
                 .await
                 .map_err(|error| internal("payment confirmation notification", &error))?;
             }
-            settle_gateway(&mut tx, state, order_id, gateway, now).await?;
+            settle_gateway(&mut tx, state, order_id, gateway, confirm_now).await?;
             let confirmed_order = if release_digital {
                 crate::handlers::digital_manual::release_with_confirmation(
                     &mut tx,
                     confirmed_order,
                     actor,
-                    now,
+                    confirm_now,
                 )
                 .await
                 .map_err(|error| internal("digital release", &error))?

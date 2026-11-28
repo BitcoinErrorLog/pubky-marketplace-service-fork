@@ -464,11 +464,11 @@ pub async fn counter(
     homeserver_configured: bool,
     fx: crate::fx::FxFeedAdmission,
     prefetched: &RecordPrefetch,
-    now: DateTime<Utc>,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<HandlerResult, sqlx::Error> {
-    let offer =
-        match actionable_offer(tx, actor, payload.offer_id, &command.aggregate_id, now).await? {
-            Ok(offer) => offer,
+    let (offer, now) =
+        match actionable_offer(tx, actor, payload.offer_id, &command.aggregate_id, clock).await? {
+            Ok(locked) => locked,
             Err(failure) => return Ok(Err(failure)),
         };
     if let Some(refusal) =
@@ -721,11 +721,11 @@ pub async fn accept(
     fx: crate::fx::FxFeedAdmission,
     prefetched: &RecordPrefetch,
     shipping: &crate::shipping::ShippingPlan,
-    now: DateTime<Utc>,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<HandlerResult, sqlx::Error> {
-    let offer =
-        match actionable_offer(tx, actor, payload.offer_id, &command.aggregate_id, now).await? {
-            Ok(offer) => offer,
+    let (offer, _) =
+        match actionable_offer(tx, actor, payload.offer_id, &command.aggregate_id, clock).await? {
+            Ok(locked) => locked,
             Err(failure) => return Ok(Err(failure)),
         };
     if let Some(failure) = accept_refusal(&offer, actor, command) {
@@ -907,6 +907,14 @@ pub async fn accept(
     };
     let accepted_shipping_minor = priced_shipping.shipping_minor;
     let rows = crate::variant_stock::lock_rows(tx, &listing.aggregate_id).await?;
+    let now = clock.now();
+    if offer.expires_at <= now {
+        return Ok(Err(CommandFailure::refused(
+            crate::refusal_audit::RefusalKind::OfferExpired,
+            ErrorCode::OfferExpired,
+            "The offer has expired.",
+        )));
+    }
     let keyed = crate::variant_stock::tracks_variants(&rows);
     let row = match crate::variant_stock::resolve(&rows, Some(variant.id.as_str())) {
         Ok(row) => row,
@@ -1088,11 +1096,11 @@ pub async fn reject(
     actor: &str,
     command: &Command,
     payload: &OfferActionPayload,
-    now: DateTime<Utc>,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<HandlerResult, sqlx::Error> {
-    let offer =
-        match actionable_offer(tx, actor, payload.offer_id, &command.aggregate_id, now).await? {
-            Ok(offer) => offer,
+    let (offer, now) =
+        match actionable_offer(tx, actor, payload.offer_id, &command.aggregate_id, clock).await? {
+            Ok(locked) => locked,
             Err(failure) => return Ok(Err(failure)),
         };
     if command.expected_revision != offer.revision {
@@ -1146,11 +1154,11 @@ pub async fn withdraw(
     actor: &str,
     command: &Command,
     payload: &OfferActionPayload,
-    now: DateTime<Utc>,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<HandlerResult, sqlx::Error> {
-    let offer =
-        match actionable_offer(tx, actor, payload.offer_id, &command.aggregate_id, now).await? {
-            Ok(offer) => offer,
+    let (offer, now) =
+        match actionable_offer(tx, actor, payload.offer_id, &command.aggregate_id, clock).await? {
+            Ok(locked) => locked,
             Err(failure) => return Ok(Err(failure)),
         };
     // The prototype checks authorship before the revision (unlike reject).
@@ -1190,14 +1198,14 @@ pub async fn withdraw(
 }
 
 /// Loads and locks an offer that the actor may act on: participant-only,
-/// still `pending`/`countered`, and not expired on server time.
+/// still `pending`/`countered`, and not expired on post-lock server time.
 async fn actionable_offer(
     tx: &mut Transaction<'_, Postgres>,
     actor: &str,
     offer_id: Uuid,
     aggregate_id: &str,
-    now: DateTime<Utc>,
-) -> Result<Result<OfferRow, CommandFailure>, sqlx::Error> {
+    clock: &dyn crate::clock::Clock,
+) -> Result<Result<(OfferRow, DateTime<Utc>), CommandFailure>, sqlx::Error> {
     let offer: Option<OfferRow> = sqlx::query_as(&format!(
         "SELECT {OFFER_COLUMNS} FROM offers WHERE id = $1 FOR UPDATE"
     ))
@@ -1211,9 +1219,10 @@ async fn actionable_offer(
             "The offer was not found.",
         )));
     };
+    let now = clock.now();
     match actionable_refusal(&offer, actor, aggregate_id, now) {
         Some(failure) => Ok(Err(failure)),
-        None => Ok(Ok(offer)),
+        None => Ok(Ok((offer, now))),
     }
 }
 
