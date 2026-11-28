@@ -10,7 +10,7 @@ mod common;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use common::paykit_review::{
-    auction_winning_order, enable_bitcoin, poll_now, resolve_call,
+    auction_winning_order, confirm_call, enable_bitcoin, poll_now, resolve_call,
     status_confirmed as shared_status_confirmed, OBSERVED_TXID,
 };
 use common::*;
@@ -466,5 +466,871 @@ async fn on_time_paypal_money_for_a_unit_that_was_re_listed_names_refund_require
         listing_quantities(&pool, &auction).await,
         (0, 1, 0),
         "a repeated IPN does not take the unit"
+    );
+}
+
+async fn wait_for_auction_lock_waiter(pool: &PgPool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() \
+               AND pid <> pg_backend_pid() \
+               AND state = 'active' \
+               AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("query pg_stat_activity");
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for confirmation to block on reservation lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn bound_shared_manual_bitcoin_auction(
+    app: &TestApp,
+    paykit: &FakePaykit,
+) -> (Auction, String) {
+    let seller = new_actor(app).await;
+    let winner = new_actor(app).await;
+    let (order_id, aggregate) = auction_winning_order(app, &seller, &winner, 1).await;
+    paykit.set_allocation_mode("shared_manual");
+    enable_bitcoin(app, paykit, &seller).await;
+    let (status, body) = send(
+        app.router.clone(),
+        "POST",
+        &format!("/v0/orders/{order_id}/payment-method"),
+        Some(&winner.token),
+        &winner_bind_body("bitcoin"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "shared_manual bind failed: {body}");
+    let client = app
+        .state
+        .payments
+        .as_ref()
+        .and_then(|payments| payments.paykit.as_ref());
+    drain_outbox(&app.pool, client, app.clock.now(), 30)
+        .await
+        .expect("activation delivers");
+    let order_id = Uuid::parse_str(&order_id).expect("order id");
+    let reference = attempt_reference(order_id, 1);
+    (
+        Auction {
+            order_id,
+            aggregate,
+            seller,
+            winner,
+        },
+        reference,
+    )
+}
+
+async fn reservation_expired_event_count(pool: &PgPool, aggregate: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events \
+         WHERE aggregate_id = $1 AND kind = 'inventory.reservation_expired'",
+    )
+    .bind(aggregate)
+    .fetch_one(pool)
+    .await
+    .expect("reservation_expired event count")
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn expired_unswept_reacquirable_auction_reservation_routes_bitcoin_through_late_money_to_paid(
+    pool: PgPool,
+) {
+    // Verified Paykit Bitcoin settlement arriving after `expires_at` while
+    // `expire_due_reservations` has not run yet must materialize the overdue
+    // reservation lapse once (`inventory.reservation_expired`) and route
+    // through `apply_late_money` identically to a swept reservation,
+    // reacquiring the free unit and confirming the order once.
+    let (btc_app, paykit) = test_app_with_payments(pool.clone()).await;
+    let (btc_auction, reference) = bound_bitcoin_auction(&btc_app, &paykit).await;
+    let btc_expiry = reservation_expiry(&pool, &btc_auction).await;
+    let total_sats: i64 = sqlx::query_scalar("SELECT paykit_total_sats FROM orders WHERE id = $1")
+        .bind(btc_auction.order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("paykit_total_sats");
+    let btc_after = btc_expiry + chrono::Duration::seconds(1);
+    btc_app.clock.set(btc_after);
+
+    paykit.set_status(
+        &reference,
+        bitcoin_status_v2(
+            "confirmed",
+            true,
+            "exclusive",
+            Some(OBSERVED_TXID),
+            Some(total_sats as u64),
+            Some(2),
+        ),
+    );
+    assert!(poll_now(&btc_app, btc_after).await >= 1);
+
+    paid_once_assertions(
+        &order_payment(&pool, &btc_auction).await,
+        listing_quantities(&pool, &btc_auction).await,
+        &reservation_status(&pool, &btc_auction).await,
+        receipts(&pool, &btc_auction).await,
+    );
+    assert_eq!(
+        reservation_expired_event_count(&pool, &btc_auction.aggregate).await,
+        1,
+        "expired-unswept reservation must record lapse before late-money reacquire"
+    );
+    assert_eq!(
+        expire_due_reservations(&pool, btc_after + chrono::Duration::hours(2))
+            .await
+            .expect("subsequent sweep"),
+        0
+    );
+    let (req_state, observed_sats, has_obs): (Option<String>, Option<i64>, bool) = sqlx::query_as(
+        "SELECT paykit_request_state, paykit_observed_sats, paykit_observation IS NOT NULL \
+         FROM orders WHERE id = $1",
+    )
+    .bind(btc_auction.order_id)
+    .fetch_one(&pool)
+    .await
+    .expect("durable observation");
+    assert_eq!(req_state.as_deref(), Some("confirmed"));
+    assert_eq!(observed_sats, Some(total_sats));
+    assert!(has_obs);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn expired_unswept_reacquirable_auction_reservation_routes_paypal_through_late_money_to_paid(
+    pool: PgPool,
+) {
+    // Verified PayPal IPN arriving after `expires_at` while unswept must
+    // materialize the overdue lapse once and route through `apply_late_money`
+    // identically to a swept reservation, confirming the order once and
+    // keeping durable gateway facts.
+    let (fiat_app, _paykit, _ipn) = test_app_with_payments_and_ipn(pool.clone()).await;
+    let (fiat_auction, gross) = bound_paypal_auction(&fiat_app).await;
+    let fiat_expiry = reservation_expiry(&pool, &fiat_auction).await;
+    let fiat_after = fiat_expiry + chrono::Duration::seconds(1);
+    fiat_app.clock.set(fiat_after);
+
+    post_ipn(&fiat_app, &fiat_auction, &gross).await;
+    paid_once_assertions(
+        &order_payment(&pool, &fiat_auction).await,
+        listing_quantities(&pool, &fiat_auction).await,
+        &reservation_status(&pool, &fiat_auction).await,
+        receipts(&pool, &fiat_auction).await,
+    );
+    assert_eq!(
+        reservation_expired_event_count(&pool, &fiat_auction.aggregate).await,
+        1
+    );
+    assert_eq!(
+        expire_due_reservations(&pool, fiat_after + chrono::Duration::hours(2))
+            .await
+            .expect("subsequent sweep"),
+        0
+    );
+    let txn_id: Option<String> =
+        sqlx::query_scalar("SELECT paypal_txn_id FROM orders WHERE id = $1")
+            .bind(fiat_auction.order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("paypal_txn_id");
+    assert_eq!(txn_id.as_deref(), Some("7XP31449AB123456C"));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn expired_unswept_unreacquirable_auction_reservation_routes_bitcoin_to_refund_required(
+    pool: PgPool,
+) {
+    // Verified Paykit Bitcoin settlement arriving after `expires_at` while
+    // unswept when the listing can no longer be reacquired (recreated after order)
+    // must materialize the lapse once, return the held unit, preserve durable
+    // payment observation, and route to `refund_required`.
+    let (btc_app, paykit) = test_app_with_payments(pool.clone()).await;
+    let (btc_auction, reference) = bound_bitcoin_auction(&btc_app, &paykit).await;
+    let btc_expiry = reservation_expiry(&pool, &btc_auction).await;
+    let total_sats: i64 = sqlx::query_scalar("SELECT paykit_total_sats FROM orders WHERE id = $1")
+        .bind(btc_auction.order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("paykit_total_sats");
+    let btc_after = btc_expiry + chrono::Duration::seconds(1);
+    btc_app.clock.set(btc_after);
+
+    sqlx::query("UPDATE listings SET recreated_at = $2 WHERE aggregate_id = $1")
+        .bind(&btc_auction.aggregate)
+        .bind(btc_after)
+        .execute(&pool)
+        .await
+        .expect("mark listing recreated so reacquire fails");
+
+    paykit.set_status(
+        &reference,
+        bitcoin_status_v2(
+            "confirmed",
+            true,
+            "exclusive",
+            Some(OBSERVED_TXID),
+            Some(total_sats as u64),
+            Some(2),
+        ),
+    );
+    assert!(poll_now(&btc_app, btc_after).await >= 1);
+
+    let (o_state, cancel_reason, p_state, review_reason) = order_payment(&pool, &btc_auction).await;
+    assert_eq!(o_state, "cancelled");
+    assert_eq!(cancel_reason.as_deref(), Some("payment window elapsed"));
+    assert_eq!(p_state, "manual_review");
+    assert_eq!(review_reason.as_deref(), Some("refund_required"));
+    assert_eq!(receipts(&pool, &btc_auction).await, 0);
+    assert_eq!(
+        reservation_status(&pool, &btc_auction).await,
+        "expired",
+        "expired-unswept reservation must be marked expired, not converted"
+    );
+    assert_eq!(
+        listing_quantities(&pool, &btc_auction).await,
+        (1, 0, 0),
+        "held unit returned to available once"
+    );
+    assert_eq!(
+        expire_due_reservations(&pool, btc_after + chrono::Duration::hours(2))
+            .await
+            .expect("subsequent sweep"),
+        0,
+        "subsequent reservation sweep must be a safe no-op"
+    );
+    assert_eq!(listing_quantities(&pool, &btc_auction).await, (1, 0, 0));
+
+    let (req_state, observed_sats, has_obs): (Option<String>, Option<i64>, bool) = sqlx::query_as(
+        "SELECT paykit_request_state, paykit_observed_sats, paykit_observation IS NOT NULL \
+             FROM orders WHERE id = $1",
+    )
+    .bind(btc_auction.order_id)
+    .fetch_one(&pool)
+    .await
+    .expect("durable observation");
+    assert_eq!(req_state.as_deref(), Some("confirmed"));
+    assert_eq!(observed_sats, Some(total_sats));
+    assert!(has_obs, "durable paykit_observation must not be discarded");
+    let entered_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT manual_review_entered_at FROM payments WHERE order_id = $1")
+            .bind(btc_auction.order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("manual_review_entered_at");
+    assert_eq!(entered_at, Some(btc_after));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn expired_unswept_unreacquirable_auction_reservation_routes_paypal_to_refund_required(
+    pool: PgPool,
+) {
+    // Verified PayPal IPN arriving after `expires_at` while unswept when the
+    // listing can no longer be reacquired must expire the reservation once,
+    // keep durable gateway txn, and enter `refund_required`.
+    let (fiat_app, _paykit, _ipn) = test_app_with_payments_and_ipn(pool.clone()).await;
+    let (fiat_auction, gross) = bound_paypal_auction(&fiat_app).await;
+    let fiat_expiry = reservation_expiry(&pool, &fiat_auction).await;
+    let fiat_after = fiat_expiry + chrono::Duration::seconds(1);
+    fiat_app.clock.set(fiat_after);
+
+    sqlx::query("UPDATE listings SET recreated_at = $2 WHERE aggregate_id = $1")
+        .bind(&fiat_auction.aggregate)
+        .bind(fiat_after)
+        .execute(&pool)
+        .await
+        .expect("mark listing recreated so reacquire fails");
+
+    post_ipn(&fiat_app, &fiat_auction, &gross).await;
+    let (o_state, cancel_reason, p_state, review_reason) =
+        order_payment(&pool, &fiat_auction).await;
+    assert_eq!(o_state, "cancelled");
+    assert_eq!(cancel_reason.as_deref(), Some("payment window elapsed"));
+    assert_eq!(p_state, "manual_review");
+    assert_eq!(review_reason.as_deref(), Some("refund_required"));
+    assert_eq!(receipts(&pool, &fiat_auction).await, 0);
+    assert_eq!(reservation_status(&pool, &fiat_auction).await, "expired");
+    assert_eq!(listing_quantities(&pool, &fiat_auction).await, (1, 0, 0));
+    assert_eq!(
+        expire_due_reservations(&pool, fiat_after + chrono::Duration::hours(2))
+            .await
+            .expect("subsequent sweep"),
+        0
+    );
+    let (txn_id, entered_at): (Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT o.paypal_txn_id, p.manual_review_entered_at \
+         FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1",
+    )
+    .bind(fiat_auction.order_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fiat gateway facts");
+    assert_eq!(txn_id.as_deref(), Some("7XP31449AB123456C"));
+    assert_eq!(entered_at, Some(fiat_after));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn expired_unswept_auction_underpayment_materializes_lapse_without_trapping_reservation(
+    pool: PgPool,
+) {
+    // A 1-sat underpayment arriving after `expires_at` while unswept must
+    // materialize the overdue reservation lapse BEFORE entering `manual_review`
+    // (`amount_mismatch`) so `expiry.rs`'s manual_review exclusion cannot trap
+    // an already-expired reservation active.
+    let (btc_app, paykit) = test_app_with_payments(pool.clone()).await;
+    let (btc_auction, reference) = bound_bitcoin_auction(&btc_app, &paykit).await;
+    let btc_expiry = reservation_expiry(&pool, &btc_auction).await;
+    let btc_after = btc_expiry + chrono::Duration::seconds(1);
+    btc_app.clock.set(btc_after);
+
+    paykit.set_status(
+        &reference,
+        bitcoin_status_v2(
+            "confirmed",
+            false,
+            "exclusive",
+            Some(OBSERVED_TXID),
+            Some(1),
+            Some(2),
+        ),
+    );
+    assert!(poll_now(&btc_app, btc_after).await >= 1);
+
+    let (_o_state, _reason, p_state, review_reason) = order_payment(&pool, &btc_auction).await;
+    assert_eq!(p_state, "manual_review");
+    assert_eq!(review_reason.as_deref(), Some("amount_mismatch"));
+    assert_eq!(receipts(&pool, &btc_auction).await, 0);
+    assert_eq!(
+        reservation_status(&pool, &btc_auction).await,
+        "expired",
+        "underpayment after expiry must not trap an active reservation"
+    );
+    assert_eq!(listing_quantities(&pool, &btc_auction).await, (1, 0, 0));
+    assert_eq!(
+        expire_due_reservations(&pool, btc_after + chrono::Duration::hours(2))
+            .await
+            .expect("subsequent sweep"),
+        0
+    );
+    let (observed_sats, has_obs, entered_at): (Option<i64>, bool, Option<DateTime<Utc>>) =
+        sqlx::query_as(
+            "SELECT o.paykit_observed_sats, o.paykit_observation IS NOT NULL, \
+                    p.manual_review_entered_at \
+             FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1",
+        )
+        .bind(btc_auction.order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("underpayment facts");
+    assert_eq!(observed_sats, Some(1));
+    assert!(has_obs);
+    assert_eq!(entered_at, Some(btc_after));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn expired_unswept_auction_reservation_rejects_unverified_sandbox_advance(pool: PgPool) {
+    // Unverified sandbox `payment.sandbox_advance` on an expired-unswept
+    // auction order must reject direct conversion with `auction_window_ended`
+    // and commit zero state changes.
+    let sandbox_app = test_app(pool.clone()).await;
+    let sb_seller = new_actor(&sandbox_app).await;
+    let sb_winner = new_actor(&sandbox_app).await;
+    let (sb_order_id, sb_agg) =
+        auction_winning_order(&sandbox_app, &sb_seller, &sb_winner, 7).await;
+    let sb_order_uuid = Uuid::parse_str(&sb_order_id).expect("uuid");
+    let sb_payment_id: Uuid = sqlx::query_scalar("SELECT id FROM payments WHERE order_id = $1")
+        .bind(sb_order_uuid)
+        .fetch_one(&pool)
+        .await
+        .expect("sb payment id");
+    let sb_expiry: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT expires_at FROM reservations WHERE listing_aggregate_id = $1 AND buyer_pubky = $2",
+    )
+    .bind(&sb_agg)
+    .bind(&sb_winner.pubky)
+    .fetch_one(&pool)
+    .await
+    .expect("sb expiry");
+    sandbox_app
+        .clock
+        .set(sb_expiry + chrono::Duration::seconds(1));
+
+    let (status, body) = execute(
+        &sandbox_app,
+        &sb_winner.token,
+        &payment_command(&sb_payment_id.to_string(), 1, "confirmed", 1, 91_001),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "sandbox confirm: {body}");
+    assert_eq!(body["error"]["reason"], json!("auction_window_ended"));
+    let sb_res_status: String = sqlx::query_scalar(
+        "SELECT status FROM reservations WHERE listing_aggregate_id = $1 AND buyer_pubky = $2",
+    )
+    .bind(&sb_agg)
+    .bind(&sb_winner.pubky)
+    .fetch_one(&pool)
+    .await
+    .expect("sb reservation status");
+    assert_eq!(sb_res_status, "active");
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn auction_reservation_lock_wait_crossing_expiry_routes_reacquirable_bitcoin_to_paid(
+    pool: PgPool,
+) {
+    // Paykit Bitcoin settlement starting before `expires_at` and blocking on
+    // `reservations FOR UPDATE` while the injected clock crosses `expires_at`
+    // must materialize the lapse (`inventory.reservation_expired`) and route
+    // through `apply_late_money` to reacquire the free unit once at post-lock time.
+    let (btc_app, paykit) = test_app_with_payments(pool.clone()).await;
+    let (btc_auction, reference) = bound_bitcoin_auction(&btc_app, &paykit).await;
+    let btc_expiry = reservation_expiry(&pool, &btc_auction).await;
+    assert!(btc_app.clock.now() < btc_expiry);
+    let total_sats: i64 = sqlx::query_scalar("SELECT paykit_total_sats FROM orders WHERE id = $1")
+        .bind(btc_auction.order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("paykit_total_sats");
+    paykit.set_status(
+        &reference,
+        bitcoin_status_v2(
+            "confirmed",
+            true,
+            "exclusive",
+            Some(OBSERVED_TXID),
+            Some(total_sats as u64),
+            Some(2),
+        ),
+    );
+
+    let mut blocker_tx = pool.begin().await.expect("btc reservation lock tx");
+    let _: Uuid = sqlx::query_scalar(
+        "SELECT id FROM reservations \
+         WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' FOR UPDATE",
+    )
+    .bind(&btc_auction.aggregate)
+    .bind(&btc_auction.winner.pubky)
+    .fetch_one(&mut *blocker_tx)
+    .await
+    .expect("lock active reservation");
+
+    let poll_state = btc_app.state.clone();
+    let pre_lock_now = btc_app.clock.now();
+    let poll_task = tokio::spawn(async move {
+        let client = poll_state
+            .payments
+            .as_ref()
+            .and_then(|payments| payments.paykit.as_ref())
+            .expect("paykit client");
+        marketplace_service::workers::verify_due_paykit_payments(&poll_state, client, pre_lock_now)
+            .await
+            .expect("paykit poll runs")
+    });
+
+    wait_for_auction_lock_waiter(&pool).await;
+    let btc_post_lock_now = btc_expiry + chrono::Duration::seconds(60);
+    btc_app.clock.set(btc_post_lock_now);
+    blocker_tx
+        .rollback()
+        .await
+        .expect("release reservation lock");
+
+    assert!(poll_task.await.expect("poll task joins") >= 1);
+    paid_once_assertions(
+        &order_payment(&pool, &btc_auction).await,
+        listing_quantities(&pool, &btc_auction).await,
+        &reservation_status(&pool, &btc_auction).await,
+        receipts(&pool, &btc_auction).await,
+    );
+    assert_eq!(
+        reservation_expired_event_count(&pool, &btc_auction.aggregate).await,
+        1
+    );
+    assert_eq!(
+        expire_due_reservations(&pool, btc_post_lock_now + chrono::Duration::hours(2))
+            .await
+            .expect("sweep after lock-crossing late confirm"),
+        0
+    );
+    let payment_updated_at: DateTime<Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM payments WHERE order_id = $1")
+            .bind(btc_auction.order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("payment updated_at");
+    assert_eq!(payment_updated_at, btc_post_lock_now);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn auction_reservation_lock_wait_crossing_expiry_routes_unreacquirable_bitcoin_to_refund_required(
+    pool: PgPool,
+) {
+    // Paykit Bitcoin settlement starting before `expires_at` and blocking on
+    // `reservations FOR UPDATE` while the injected clock crosses `expires_at`
+    // and the listing was recreated must reject direct conversion, expire the
+    // reservation once, preserve durable observation, and enter `refund_required`.
+    let (btc_app, paykit) = test_app_with_payments(pool.clone()).await;
+    let (btc_auction, reference) = bound_bitcoin_auction(&btc_app, &paykit).await;
+    let btc_expiry = reservation_expiry(&pool, &btc_auction).await;
+    assert!(btc_app.clock.now() < btc_expiry);
+    let total_sats: i64 = sqlx::query_scalar("SELECT paykit_total_sats FROM orders WHERE id = $1")
+        .bind(btc_auction.order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("paykit_total_sats");
+    paykit.set_status(
+        &reference,
+        bitcoin_status_v2(
+            "confirmed",
+            true,
+            "exclusive",
+            Some(OBSERVED_TXID),
+            Some(total_sats as u64),
+            Some(2),
+        ),
+    );
+
+    let mut blocker_tx = pool.begin().await.expect("btc reservation lock tx");
+    let _: Uuid = sqlx::query_scalar(
+        "SELECT id FROM reservations \
+         WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' FOR UPDATE",
+    )
+    .bind(&btc_auction.aggregate)
+    .bind(&btc_auction.winner.pubky)
+    .fetch_one(&mut *blocker_tx)
+    .await
+    .expect("lock active reservation");
+
+    let poll_state = btc_app.state.clone();
+    let pre_lock_now = btc_app.clock.now();
+    let poll_task = tokio::spawn(async move {
+        let client = poll_state
+            .payments
+            .as_ref()
+            .and_then(|payments| payments.paykit.as_ref())
+            .expect("paykit client");
+        marketplace_service::workers::verify_due_paykit_payments(&poll_state, client, pre_lock_now)
+            .await
+            .expect("paykit poll runs")
+    });
+
+    wait_for_auction_lock_waiter(&pool).await;
+    let btc_post_lock_now = btc_expiry + chrono::Duration::seconds(60);
+    sqlx::query("UPDATE listings SET recreated_at = $2 WHERE aggregate_id = $1")
+        .bind(&btc_auction.aggregate)
+        .bind(btc_post_lock_now)
+        .execute(&mut *blocker_tx)
+        .await
+        .expect("mark listing recreated before releasing reservation lock");
+    btc_app.clock.set(btc_post_lock_now);
+    blocker_tx
+        .commit()
+        .await
+        .expect("commit listing delete and release reservation lock");
+
+    assert!(poll_task.await.expect("poll task joins") >= 1);
+    let (o_state, _, p_state, review_reason) = order_payment(&pool, &btc_auction).await;
+    assert_eq!(o_state, "cancelled");
+    assert_eq!(p_state, "manual_review");
+    assert_eq!(review_reason.as_deref(), Some("refund_required"));
+    assert_eq!(receipts(&pool, &btc_auction).await, 0);
+    assert_eq!(reservation_status(&pool, &btc_auction).await, "expired");
+    assert_eq!(listing_quantities(&pool, &btc_auction).await, (1, 0, 0));
+    assert_eq!(
+        expire_due_reservations(&pool, btc_post_lock_now + chrono::Duration::hours(2))
+            .await
+            .expect("sweep after lock-crossing expiry"),
+        0
+    );
+    let (obs_sats, has_obs, entered_at): (Option<i64>, bool, Option<DateTime<Utc>>) =
+        sqlx::query_as(
+            "SELECT o.paykit_observed_sats, o.paykit_observation IS NOT NULL, \
+                    p.manual_review_entered_at \
+             FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1",
+        )
+        .bind(btc_auction.order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("btc post-lock observation");
+    assert_eq!(obs_sats, Some(total_sats));
+    assert!(has_obs);
+    assert_eq!(entered_at, Some(btc_post_lock_now));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn auction_reservation_lock_wait_crossing_expiry_routes_reacquirable_paypal_to_paid(
+    pool: PgPool,
+) {
+    // Verified PayPal IPN starting before `expires_at` and blocking on
+    // `reservations FOR UPDATE` while the injected clock crosses `expires_at`
+    // must materialize the lapse and confirm once via `apply_late_money`.
+    let (fiat_app, _paykit, _ipn) = test_app_with_payments_and_ipn(pool.clone()).await;
+    let (fiat_auction, gross) = bound_paypal_auction(&fiat_app).await;
+    let fiat_expiry = reservation_expiry(&pool, &fiat_auction).await;
+    assert!(fiat_app.clock.now() < fiat_expiry);
+
+    let mut blocker_tx = pool.begin().await.expect("fiat reservation lock tx");
+    let _: Uuid = sqlx::query_scalar(
+        "SELECT id FROM reservations \
+         WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' FOR UPDATE",
+    )
+    .bind(&fiat_auction.aggregate)
+    .bind(&fiat_auction.winner.pubky)
+    .fetch_one(&mut *blocker_tx)
+    .await
+    .expect("lock fiat active reservation");
+
+    let fiat_router = fiat_app.router.clone();
+    let fiat_body = ipn_body(fiat_auction.order_id, &gross);
+    let ipn_task =
+        tokio::spawn(
+            async move { send_bytes(fiat_router, "POST", "/v0/paypal/ipn", fiat_body).await },
+        );
+
+    wait_for_auction_lock_waiter(&pool).await;
+    let fiat_post_lock_now = fiat_expiry + chrono::Duration::seconds(60);
+    fiat_app.clock.set(fiat_post_lock_now);
+    blocker_tx
+        .rollback()
+        .await
+        .expect("release fiat reservation lock");
+
+    let (status, _) = ipn_task.await.expect("fiat ipn task joins");
+    assert_eq!(status, StatusCode::OK);
+    paid_once_assertions(
+        &order_payment(&pool, &fiat_auction).await,
+        listing_quantities(&pool, &fiat_auction).await,
+        &reservation_status(&pool, &fiat_auction).await,
+        receipts(&pool, &fiat_auction).await,
+    );
+    assert_eq!(
+        reservation_expired_event_count(&pool, &fiat_auction.aggregate).await,
+        1
+    );
+    assert_eq!(
+        expire_due_reservations(&pool, fiat_post_lock_now + chrono::Duration::hours(2))
+            .await
+            .expect("sweep after fiat lock-crossing late confirm"),
+        0
+    );
+    let (txn_id, payment_updated_at): (Option<String>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT o.paypal_txn_id, p.updated_at \
+         FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1",
+    )
+    .bind(fiat_auction.order_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fiat post-lock facts");
+    assert_eq!(txn_id.as_deref(), Some("7XP31449AB123456C"));
+    assert_eq!(payment_updated_at, fiat_post_lock_now);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn auction_reservation_lock_wait_crossing_expiry_routes_unreacquirable_paypal_to_refund_required(
+    pool: PgPool,
+) {
+    // Verified PayPal IPN starting before `expires_at` and blocking on
+    // `reservations FOR UPDATE` while the injected clock crosses `expires_at`
+    // and the listing was recreated must enter `refund_required` at post-lock time.
+    let (fiat_app, _paykit, _ipn) = test_app_with_payments_and_ipn(pool.clone()).await;
+    let (fiat_auction, gross) = bound_paypal_auction(&fiat_app).await;
+    let fiat_expiry = reservation_expiry(&pool, &fiat_auction).await;
+    assert!(fiat_app.clock.now() < fiat_expiry);
+
+    let mut blocker_tx = pool.begin().await.expect("fiat reservation lock tx");
+    let _: Uuid = sqlx::query_scalar(
+        "SELECT id FROM reservations \
+         WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' FOR UPDATE",
+    )
+    .bind(&fiat_auction.aggregate)
+    .bind(&fiat_auction.winner.pubky)
+    .fetch_one(&mut *blocker_tx)
+    .await
+    .expect("lock fiat active reservation");
+
+    let fiat_router = fiat_app.router.clone();
+    let fiat_body = ipn_body(fiat_auction.order_id, &gross);
+    let ipn_task =
+        tokio::spawn(
+            async move { send_bytes(fiat_router, "POST", "/v0/paypal/ipn", fiat_body).await },
+        );
+
+    wait_for_auction_lock_waiter(&pool).await;
+    let fiat_post_lock_now = fiat_expiry + chrono::Duration::seconds(60);
+    sqlx::query("UPDATE listings SET recreated_at = $2 WHERE aggregate_id = $1")
+        .bind(&fiat_auction.aggregate)
+        .bind(fiat_post_lock_now)
+        .execute(&mut *blocker_tx)
+        .await
+        .expect("mark listing recreated before releasing reservation lock");
+    fiat_app.clock.set(fiat_post_lock_now);
+    blocker_tx
+        .commit()
+        .await
+        .expect("commit listing delete and release fiat reservation lock");
+
+    let (status, _) = ipn_task.await.expect("fiat ipn task joins");
+    assert_eq!(status, StatusCode::OK);
+    let (o_state, _, p_state, review_reason) = order_payment(&pool, &fiat_auction).await;
+    assert_eq!(o_state, "cancelled");
+    assert_eq!(p_state, "manual_review");
+    assert_eq!(review_reason.as_deref(), Some("refund_required"));
+    assert_eq!(receipts(&pool, &fiat_auction).await, 0);
+    assert_eq!(reservation_status(&pool, &fiat_auction).await, "expired");
+    assert_eq!(listing_quantities(&pool, &fiat_auction).await, (1, 0, 0));
+    assert_eq!(
+        expire_due_reservations(&pool, fiat_post_lock_now + chrono::Duration::hours(2))
+            .await
+            .expect("sweep after fiat lock-crossing expiry"),
+        0
+    );
+    let (txn_id, entered_at): (Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT o.paypal_txn_id, p.manual_review_entered_at \
+         FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1",
+    )
+    .bind(fiat_auction.order_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fiat post-lock gateway facts");
+    assert_eq!(txn_id.as_deref(), Some("7XP31449AB123456C"));
+    assert_eq!(entered_at, Some(fiat_post_lock_now));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn shared_manual_late_detection_on_expired_unswept_auction_persists_observation_and_allows_sweep(
+    pool: PgPool,
+) {
+    // Unconfirmed `detected` observation on a `shared_manual` auction order
+    // whose reservation is expired-but-unswept must persist `detected` display
+    // state and durable observation facts (`txid`, `observed_sats`,
+    // `observed_at`) without entering `awaiting_seller_confirmation` and
+    // without extending or blocking `expire_due_reservations`.
+    let (app, paykit) = test_app_with_payments(pool.clone()).await;
+    let (auction, reference) = bound_shared_manual_bitcoin_auction(&app, &paykit).await;
+    let expiry = reservation_expiry(&pool, &auction).await;
+    let total_sats: i64 = sqlx::query_scalar("SELECT paykit_total_sats FROM orders WHERE id = $1")
+        .bind(auction.order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("paykit_total_sats");
+    let after = expiry + chrono::Duration::seconds(5);
+    app.clock.set(after);
+
+    paykit.set_status(
+        &reference,
+        bitcoin_status_v2(
+            "detected",
+            true,
+            "shared_manual",
+            Some(OBSERVED_TXID),
+            Some(total_sats as u64),
+            Some(0),
+        ),
+    );
+    let _ = poll_now(&app, after).await;
+
+    let (req_state, seller_entered, obs): (
+        Option<String>,
+        Option<DateTime<Utc>>,
+        Option<serde_json::Value>,
+    ) = sqlx::query_as(
+        "SELECT paykit_request_state, paykit_seller_confirmation_entered_at, paykit_observation \
+         FROM orders WHERE id = $1",
+    )
+    .bind(auction.order_id)
+    .fetch_one(&pool)
+    .await
+    .expect("order detected observation");
+    assert_eq!(req_state.as_deref(), Some("detected"));
+    assert!(
+        seller_entered.is_none(),
+        "late detection must not enter awaiting_seller_confirmation"
+    );
+    let obs = obs.expect("late detection observation must be persisted");
+    assert_eq!(obs["state"], json!("detected"));
+    assert_eq!(obs["txid"], json!(OBSERVED_TXID));
+    assert_eq!(obs["observed_sats"], json!(total_sats));
+    assert_eq!(
+        reservation_expiry(&pool, &auction).await,
+        expiry,
+        "expired reservation must not be extended by late detection"
+    );
+    assert_eq!(reservation_status(&pool, &auction).await, "active");
+
+    assert_eq!(
+        expire_due_reservations(&pool, after)
+            .await
+            .expect("sweep expires overdue reservation"),
+        1
+    );
+    assert_eq!(reservation_status(&pool, &auction).await, "expired");
+    assert_eq!(listing_quantities(&pool, &auction).await, (1, 0, 0));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn shared_manual_auction_seller_confirm_succeeds_in_pre_reaper_gap(pool: PgPool) {
+    // An auction order that validly entered `awaiting_seller_confirmation`
+    // in-window has its active winning reservation preserved by `expiry.rs`.
+    // If seller confirmation arrives after the 24-hour seller deadline before
+    // `route_due_seller_confirmation_windows` runs, winning the CAS completes
+    // the order cleanly rather than failing with `auction_window_ended`.
+    let (app, paykit) = test_app_with_payments(pool.clone()).await;
+    let (auction, reference) = bound_shared_manual_bitcoin_auction(&app, &paykit).await;
+    let total_sats: i64 = sqlx::query_scalar("SELECT paykit_total_sats FROM orders WHERE id = $1")
+        .bind(auction.order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("paykit_total_sats");
+    paykit.set_status(
+        &reference,
+        bitcoin_status_v2(
+            "detected",
+            true,
+            "shared_manual",
+            Some(OBSERVED_TXID),
+            Some(total_sats as u64),
+            Some(0),
+        ),
+    );
+    let entry_now = app.clock.now();
+    assert!(poll_now(&app, entry_now).await >= 1);
+
+    let deadline: DateTime<Utc> =
+        sqlx::query_scalar("SELECT paykit_seller_confirmation_deadline FROM orders WHERE id = $1")
+            .bind(auction.order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("seller deadline");
+    let pre_reaper_now = deadline + chrono::Duration::seconds(60);
+    app.clock.set(pre_reaper_now);
+    assert_eq!(
+        expire_due_reservations(&pool, pre_reaper_now)
+            .await
+            .expect("expiry preserves awaiting_seller_confirmation reservation"),
+        0
+    );
+
+    let (status, body) = confirm_call(
+        &app,
+        &auction.seller.token,
+        &auction.order_id.to_string(),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pre-reaper seller confirm: {body}");
+    paid_once_assertions(
+        &order_payment(&pool, &auction).await,
+        listing_quantities(&pool, &auction).await,
+        &reservation_status(&pool, &auction).await,
+        receipts(&pool, &auction).await,
     );
 }

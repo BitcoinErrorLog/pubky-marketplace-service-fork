@@ -2287,3 +2287,325 @@ async fn paypal_full_refund_ends_digital_access(pool: PgPool) {
     assert_eq!(order_facts(&app, id).await.0, "refunded_external");
     assert_download_withheld(&app, &buyer, id, "delivery_ended").await;
 }
+
+async fn wait_for_digital_lock_waiter(pool: &PgPool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() \
+               AND pid <> pg_backend_pid() \
+               AND state = 'active' \
+               AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("query pg_stat_activity");
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for refund_required to block on inventory lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn undeliverable_late_money_refund_required_samples_timestamp_after_inventory_locks(
+    pool: PgPool,
+) {
+    // 1. PayPal late money (expired payment while inventory hold is still active)
+    //    on an undeliverable digital order enters `apply_late_money` and
+    //    `refund_required`, which must acquire drop/listing/variant locks
+    //    before sampling `manual_review_entered_at`, order/payment/event/
+    //    notification timestamps, and `LateMoneyOutcome::processed_at` for
+    //    `settle_gateway`.
+    let (app, paykit) = paykit_app(pool.clone()).await;
+    let seller = new_actor(&app).await;
+    let buyer = new_actor(&app).await;
+    let order = paypal_digital_order(&app, &seller, &buyer).await;
+    let listing_agg = format!("listing:{}_guide_01", seller.pubky);
+    drop_current_version(&app, &seller.pubky).await;
+
+    // Put the payment in `expired` while keeping the order held so the
+    // arriving completed IPN exercises `apply_late_money`'s undeliverable path
+    // with a real inventory hold release inside `refund_required`.
+    sqlx::query("UPDATE payments SET state = 'expired' WHERE id = $1::uuid")
+        .bind(&order.payment_id)
+        .execute(&pool)
+        .await
+        .expect("expire payment while hold still active");
+
+    let mut blocker_tx = pool.begin().await.expect("inventory lock blocker tx");
+    let _: String = sqlx::query_scalar(
+        "SELECT listing_aggregate_id FROM listing_variant_inventory \
+         WHERE listing_aggregate_id = $1 FOR UPDATE",
+    )
+    .bind(&listing_agg)
+    .fetch_one(&mut *blocker_tx)
+    .await
+    .expect("lock variant inventory row");
+
+    let ipn_router = app.router.clone();
+    let ipn_body = {
+        let path = format!(
+            "{}/tests/fixtures/paypal_ipn/completed.ipn",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path).expect("completed.ipn reads");
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in url::form_urlencoded::parse(text.trim_end().as_bytes()) {
+            let value = if v == "{{ORDER_ID}}" {
+                order.order_id.clone()
+            } else if k == "txn_id" {
+                "7XP31449AB123456A".to_string()
+            } else {
+                v.into_owned()
+            };
+            ser.append_pair(&k, &value);
+        }
+        ser.finish().into_bytes()
+    };
+    let ipn_task = tokio::spawn(async move {
+        common::send_bytes(ipn_router, "POST", "/v0/paypal/ipn", ipn_body).await
+    });
+
+    wait_for_digital_lock_waiter(&pool).await;
+    // Advance the injected clock by 1 hour while `refund_required` is blocked
+    // on the variant inventory row lock, then release the lock.
+    app.clock.advance_seconds(3_600);
+    let post_lock_now = app.clock.now();
+    blocker_tx.rollback().await.expect("release inventory lock");
+
+    let (status, _) = ipn_task.await.expect("ipn task joins");
+    assert_eq!(status, StatusCode::OK);
+    let (o_state, receipt, p_state, reason) = order_facts(&app, &order.order_id).await;
+    assert_eq!((o_state.as_str(), receipt), ("cancelled", false));
+    assert_eq!(
+        (p_state.as_str(), reason.as_deref()),
+        ("manual_review", Some("refund_required"))
+    );
+    assert_eq!(stock(&app, &seller.pubky, "guide_01").await, (5, 0, 0));
+
+    let (entered_at, payment_updated_at): (
+        Option<chrono::DateTime<chrono::Utc>>,
+        chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+        "SELECT manual_review_entered_at, updated_at FROM payments WHERE id = $1::uuid",
+    )
+    .bind(&order.payment_id)
+    .fetch_one(&pool)
+    .await
+    .expect("payment timestamps");
+    let order_updated_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM orders WHERE id = $1::uuid")
+            .bind(&order.order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("order updated_at");
+    let review_event_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT occurred_at FROM events \
+         WHERE aggregate_id = $1 AND kind = 'payment.manual_review' \
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(format!("payment:{}", order.payment_id))
+    .fetch_one(&pool)
+    .await
+    .expect("payment.manual_review event");
+    let cancel_event_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT occurred_at FROM events \
+         WHERE aggregate_id = $1 AND kind = 'order.cancelled' \
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(format!("order:{}", order.order_id))
+    .fetch_one(&pool)
+    .await
+    .expect("order.cancelled event");
+    let notif_created_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT created_at FROM outbox \
+         WHERE kind = 'notification.payment_refund_required' \
+           AND payload->>'aggregate_id' = $1 \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(format!("order:{}", order.order_id))
+    .fetch_one(&pool)
+    .await
+    .expect("refund notification outbox");
+
+    assert_eq!(
+        entered_at,
+        Some(post_lock_now),
+        "manual_review_entered_at must reflect post-inventory-lock time"
+    );
+    assert_eq!(payment_updated_at, post_lock_now);
+    assert_eq!(order_updated_at, post_lock_now);
+    assert_eq!(review_event_at, post_lock_now);
+    assert_eq!(cancel_event_at, post_lock_now);
+    assert_eq!(notif_created_at, post_lock_now);
+
+    // 2. When a held gateway refund IPN is already waiting in
+    //    `gateway_refund_inbox`, `LateMoneyOutcome::RefundRequired` propagates
+    //    that same post-inventory-lock timestamp into `settle_gateway`.
+    let seller_inbox = new_actor(&app).await;
+    let buyer_inbox = new_actor(&app).await;
+    let order_inbox = paypal_digital_order(&app, &seller_inbox, &buyer_inbox).await;
+    let listing_agg_inbox = format!("listing:{}_guide_01", seller_inbox.pubky);
+    drop_current_version(&app, &seller_inbox.pubky).await;
+    sqlx::query("UPDATE payments SET state = 'expired' WHERE id = $1::uuid")
+        .bind(&order_inbox.payment_id)
+        .execute(&pool)
+        .await
+        .expect("expire inbox order payment");
+    assert_eq!(
+        post_ipn_fixture(&app, "refund-full.ipn", &order_inbox.order_id, &[]).await,
+        StatusCode::OK
+    );
+    let mut blocker_tx_inbox = pool.begin().await.expect("inbox inventory lock tx");
+    let _: String = sqlx::query_scalar(
+        "SELECT listing_aggregate_id FROM listing_variant_inventory \
+         WHERE listing_aggregate_id = $1 FOR UPDATE",
+    )
+    .bind(&listing_agg_inbox)
+    .fetch_one(&mut *blocker_tx_inbox)
+    .await
+    .expect("lock inbox variant inventory row");
+    let inbox_router = app.router.clone();
+    let inbox_ipn_body = {
+        let path = format!(
+            "{}/tests/fixtures/paypal_ipn/completed.ipn",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path).expect("completed.ipn reads");
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in url::form_urlencoded::parse(text.trim_end().as_bytes()) {
+            let value = if v == "{{ORDER_ID}}" {
+                order_inbox.order_id.clone()
+            } else {
+                v.into_owned()
+            };
+            ser.append_pair(&k, &value);
+        }
+        ser.finish().into_bytes()
+    };
+    let inbox_task = tokio::spawn(async move {
+        common::send_bytes(inbox_router, "POST", "/v0/paypal/ipn", inbox_ipn_body).await
+    });
+    wait_for_digital_lock_waiter(&pool).await;
+    app.clock.advance_seconds(3_600);
+    let post_lock_inbox = app.clock.now();
+    blocker_tx_inbox
+        .rollback()
+        .await
+        .expect("release inbox inventory lock");
+    let (status, _) = inbox_task.await.expect("inbox ipn task joins");
+    assert_eq!(status, StatusCode::OK);
+    let inbox_entered_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT manual_review_entered_at FROM payments WHERE id = $1::uuid")
+            .bind(&order_inbox.payment_id)
+            .fetch_one(&pool)
+            .await
+            .expect("inbox manual_review_entered_at");
+    let inbox_resolved_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT resolved_at FROM gateway_refund_inbox \
+         WHERE parent_txn_id = '7XP31449AB123456C'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inbox resolved_at");
+    assert_eq!(inbox_entered_at, Some(post_lock_inbox));
+    assert_eq!(
+        inbox_resolved_at,
+        Some(post_lock_inbox),
+        "gateway settlement must receive post-inventory-lock processed_at"
+    );
+
+    // 3. Paykit late money (`late_settlement = true`) on an undeliverable held
+    //    digital order likewise stamps `manual_review_entered_at`, order,
+    //    payment, events, and notifications strictly after inventory locks release.
+    let seller2 = new_actor(&app).await;
+    let buyer2 = new_actor(&app).await;
+    let (btc_order_id, btc_payment_id) =
+        bitcoin_digital_order(&app, &paykit, &seller2, &buyer2).await;
+    let listing_agg2 = format!("listing:{}_guide_01", seller2.pubky);
+    drop_current_version(&app, &seller2.pubky).await;
+    let reference = attempt_reference(Uuid::parse_str(&btc_order_id).expect("uuid"), 1);
+    let mut late = status_confirmed("exclusive", true, 2);
+    late["late_settlement"] = json!(true);
+    paykit.set_status(&reference, late);
+
+    let mut blocker_tx2 = pool.begin().await.expect("btc inventory lock blocker tx");
+    let _: String = sqlx::query_scalar(
+        "SELECT listing_aggregate_id FROM listing_variant_inventory \
+         WHERE listing_aggregate_id = $1 FOR UPDATE",
+    )
+    .bind(&listing_agg2)
+    .fetch_one(&mut *blocker_tx2)
+    .await
+    .expect("lock btc variant inventory row");
+
+    let poll_state = app.state.clone();
+    let pre_lock_poll = app.clock.now();
+    let poll_task = tokio::spawn(async move {
+        let client = poll_state
+            .payments
+            .as_ref()
+            .and_then(|payments| payments.paykit.as_ref())
+            .expect("paykit client");
+        marketplace_service::workers::verify_due_paykit_payments(&poll_state, client, pre_lock_poll)
+            .await
+            .expect("paykit poll runs")
+    });
+
+    wait_for_digital_lock_waiter(&pool).await;
+    app.clock.advance_seconds(3_600);
+    let post_lock_btc = app.clock.now();
+    blocker_tx2
+        .rollback()
+        .await
+        .expect("release btc inventory lock");
+
+    assert!(poll_task.await.expect("poll task joins") >= 1);
+    let (btc_entered_at, btc_payment_updated_at): (
+        Option<chrono::DateTime<chrono::Utc>>,
+        chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+        "SELECT manual_review_entered_at, updated_at FROM payments WHERE id = $1::uuid",
+    )
+    .bind(&btc_payment_id)
+    .fetch_one(&pool)
+    .await
+    .expect("btc payment timestamps");
+    let btc_order_updated_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM orders WHERE id = $1::uuid")
+            .bind(&btc_order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("btc order updated_at");
+    let btc_review_event_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT occurred_at FROM events \
+         WHERE aggregate_id = $1 AND kind = 'payment.manual_review' \
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(format!("payment:{btc_payment_id}"))
+    .fetch_one(&pool)
+    .await
+    .expect("btc payment.manual_review event");
+    let btc_notif_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT created_at FROM outbox \
+         WHERE kind = 'notification.payment_refund_required' \
+           AND payload->>'aggregate_id' = $1 \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(format!("order:{btc_order_id}"))
+    .fetch_one(&pool)
+    .await
+    .expect("btc refund notification outbox");
+    assert_eq!(btc_entered_at, Some(post_lock_btc));
+    assert_eq!(btc_payment_updated_at, post_lock_btc);
+    assert_eq!(btc_order_updated_at, post_lock_btc);
+    assert_eq!(btc_review_event_at, post_lock_btc);
+    assert_eq!(btc_notif_at, post_lock_btc);
+    assert_eq!(stock(&app, &seller2.pubky, "guide_01").await, (5, 0, 0));
+}

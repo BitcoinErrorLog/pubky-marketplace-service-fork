@@ -207,14 +207,14 @@ pub async fn advance(
     if payload.target == SandboxPaymentTarget::Confirmed
         && crate::handlers::digital_orders::unpinnable(tx, &order).await?
     {
-        let event_id = crate::bitcoin_review::refund_required(
+        let (event_id, _) = crate::bitcoin_review::refund_required(
             tx,
             &payment,
             &order,
             "digital delivery unavailable at payment",
             command.command_id,
             actor,
-            now,
+            || keys.clock.map_or(now, |clock| now.max(clock.now())),
         )
         .await
         .map_err(|failure| {
@@ -330,6 +330,10 @@ pub async fn advance(
     }))
 }
 
+/// Typed refusal reason emitted when an auction order's winning reservation
+/// has reached or passed `expires_at` on post-lock server time.
+pub const REASON_AUCTION_WINDOW_ENDED: &str = "auction_window_ended";
+
 /// Applies the confirmation effects: the order moves to `paid` with its
 /// receipt issued exactly once, the held inventory converts from reserved
 /// to sold, the winning auction reservation (when one exists) is marked
@@ -362,14 +366,12 @@ pub(crate) async fn confirm_order(
         )));
     }
     // The EU seller's annual limit (legal launch plan C4): a payment that
-    // would cross 29 sales or EUR 2,000 is not marked paid. Every caller
-    // already treats a refusal here as "money seen, order cannot confirm",
-    // which is the manual-review route. First among the confirmation locks:
-    // the per-seller counter lock comes before the drop and listing rows
-    // (`docs/lock-order.md`). The authoritative post-lock timestamp is used
-    // for every confirmation write and returned so callers stamp
-    // `payment.confirmed` in the exact same calendar-year policy window.
-    let now = if let Some(modes) = keys.fence {
+    // would cross 29 sales or EUR 2,000 is not marked paid. The per-seller
+    // counter lock comes first (`docs/lock-order.md`: payments, orders,
+    // seller advisory lock 6381, reservations, drops, listings, variants),
+    // preventing AB/BA deadlocks against `apply_late_money` and
+    // `apply_paid_effects`.
+    let mut now = if let Some(modes) = keys.fence {
         match crate::region_fence::recheck_at_payment(tx, modes, order.id, || {
             keys.clock.map_or(now, |clock| now.max(clock.now()))
         })
@@ -381,6 +383,42 @@ pub(crate) async fn confirm_order(
     } else {
         keys.clock.map_or(now, |clock| now.max(clock.now()))
     };
+
+    // Lock any winning auction reservation in canonical order and sample
+    // post-lock time before allowing direct conversion: an expired-but-unswept
+    // reservation or one whose lock wait crossed `expires_at` must never
+    // convert directly.
+    let mut locked_auction_reservation: Option<(Uuid, DateTime<Utc>)> = None;
+    if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+        let active: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, expires_at FROM reservations \
+             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
+               AND offer_award_id IS NULL \
+             ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(auction_aggregate_id)
+        .bind(&order.buyer_pubky)
+        .fetch_optional(&mut **tx)
+        .await?;
+        now = keys.clock.map_or(now, |clock| now.max(clock.now()));
+        let Some((reservation_id, expires_at)) = active else {
+            return Ok(Err(CommandFailure::refused(
+                crate::refusal_audit::RefusalKind::InvalidState,
+                ErrorCode::InvalidState,
+                "The reserved inventory for this order is no longer held.",
+            )));
+        };
+        if expires_at <= now {
+            return Ok(Err(CommandFailure::refused_with_reason(
+                crate::refusal_audit::RefusalKind::InvalidState,
+                ErrorCode::InvalidState,
+                "Your window to pay for this auction has ended.",
+                REASON_AUCTION_WINDOW_ENDED,
+            )));
+        }
+        locked_auction_reservation = Some((reservation_id, expires_at));
+    }
+
     // The money rails route an undeliverable digital order to the refund
     // path before calling this (§6 D3); every other caller is refused
     // here, before any write, so no receipt is ever issued for it.
@@ -397,7 +435,7 @@ pub(crate) async fn confirm_order(
     // construction ("only a payment locks an item"), so a non-auction order
     // that does not hold stock here is an invariant violation, never a race
     // to tolerate. Auction orders hold through their winning reservation,
-    // checked below.
+    // locked and verified live above.
     if order.auction_aggregate_id.is_none() && !order.stock_held {
         return Ok(Err(CommandFailure::refused(
             crate::refusal_audit::RefusalKind::InvariantViolation,
@@ -406,20 +444,47 @@ pub(crate) async fn confirm_order(
         )));
     }
 
-    // A lapsed winning reservation means the hold was already released back
-    // to the listing; confirming then would sell inventory the order no
-    // longer holds.
-    if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+    // Acquire all drop, listing, and variant inventory locks in canonical
+    // order before sampling the final authoritative confirmation timestamp
+    // and performing any mutation, so waiting on inventory rows cannot cross
+    // `expires_at` or write a stale pre-lock timestamp.
+    if let Some(drop_aggregate_id) = &order.drop_aggregate_id {
+        if crate::handlers::drops::fetch_drop_for_update(tx, drop_aggregate_id)
+            .await?
+            .is_some()
+        {
+            crate::handlers::drops::lock_listing_bindings(tx, drop_aggregate_id).await?;
+        }
+    }
+    let mut listing_ids: Vec<&str> = crate::handlers::order_line_listings(&order).collect();
+    listing_ids.sort_unstable();
+    listing_ids.dedup();
+    crate::handlers::lock_listings_in_order(tx, listing_ids.iter().copied()).await?;
+    for aggregate_id in &listing_ids {
+        let _ = crate::variant_stock::lock_rows(tx, aggregate_id).await?;
+    }
+    now = keys.clock.map_or(now, |clock| now.max(clock.now()));
+    if let Some((_, expires_at)) = locked_auction_reservation {
+        if expires_at <= now {
+            return Ok(Err(CommandFailure::refused_with_reason(
+                crate::refusal_audit::RefusalKind::InvalidState,
+                ErrorCode::InvalidState,
+                "Your window to pay for this auction has ended.",
+                REASON_AUCTION_WINDOW_ENDED,
+            )));
+        }
+    }
+
+    if let Some((reservation_id, _)) = locked_auction_reservation {
         let converted = sqlx::query(
-            "UPDATE reservations SET status = 'converted', updated_at = $3 \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active'",
+            "UPDATE reservations SET status = 'converted', updated_at = $2 \
+             WHERE id = $1 AND status = 'active'",
         )
-        .bind(auction_aggregate_id)
-        .bind(&order.buyer_pubky)
+        .bind(reservation_id)
         .bind(now)
         .execute(&mut **tx)
         .await?;
-        if converted.rows_affected() == 0 {
+        if converted.rows_affected() != 1 {
             return Ok(Err(CommandFailure::refused(
                 crate::refusal_audit::RefusalKind::InvalidState,
                 ErrorCode::InvalidState,

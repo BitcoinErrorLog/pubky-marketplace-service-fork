@@ -3452,16 +3452,29 @@ async fn apply_fiat_paid(
             "PayPal reports this payment refunded or reversed, so it cannot be confirmed as received.",
         ));
     }
-    // A verified payment whose auction hold the expiry sweep already lapsed
-    // takes the same fork as an expired payment: the unit is re-taken when
-    // free, otherwise the payment is named `refund_required`.
+    // A verified payment whose auction hold has lapsed (already swept by
+    // `expiry::expire_due_reservations`, expired-but-unswept, or crossing
+    // `expires_at` under `reservations FOR UPDATE`) takes the same late-money
+    // fork: materialize the overdue reservation once in canonical lock order,
+    // then re-take the unit when free or name `refund_required` otherwise.
     let lapsed_auction_hold = payment.state == "awaiting_entitlement"
-        && crate::bitcoin_review::auction_hold_lapsed(&mut tx, &order)
-            .await
-            .map_err(|error| internal("auction hold check", &error))?;
+        && crate::bitcoin_review::materialize_lapsed_auction_hold(
+            &mut tx,
+            state.confirm_keys(),
+            &order,
+            || state.clock.now().max(now),
+        )
+        .await
+        .map_err(|failure| {
+            internal(
+                "auction hold check",
+                &format!("{:?}", std::mem::discriminant(&failure)),
+            )
+        })?;
+    let now = state.clock.now().max(now);
     if payment.state == "expired" || lapsed_auction_hold {
         let command_id = Uuid::new_v4();
-        match apply_late_money(
+        match Box::pin(apply_late_money(
             &mut tx,
             state.confirm_keys(),
             &payment,
@@ -3471,7 +3484,7 @@ async fn apply_fiat_paid(
             command_id,
             actor,
             now,
-        )
+        ))
         .await
         {
             Ok(outcome) => {
@@ -3556,24 +3569,26 @@ async fn apply_fiat_paid(
         .await
         .map_err(|error| internal("digital pin check", &error))?;
     if undeliverable {
-        let refund_now = state.clock.now();
-        if let Err(failure) = crate::bitcoin_review::refund_required(
+        let (_, refund_now) = match crate::bitcoin_review::refund_required(
             &mut tx,
             &payment,
             &order,
             "digital delivery unavailable at payment",
             command_id,
             actor,
-            refund_now,
+            || state.clock.now(),
         )
         .await
         {
-            let _ = tx.rollback().await;
-            return Err(internal(
-                "digital refund route",
-                &format!("{:?}", std::mem::discriminant(&failure)),
-            ));
-        }
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                let _ = tx.rollback().await;
+                return Err(internal(
+                    "digital refund route",
+                    &format!("{:?}", std::mem::discriminant(&failure)),
+                ));
+            }
+        };
         settle_gateway(&mut tx, state, order_id, gateway, refund_now).await?;
         let Some(order) = fetch_order_for_update(&mut tx, order_id)
             .await
@@ -3597,6 +3612,7 @@ async fn apply_fiat_paid(
         );
         return Ok(response);
     }
+    let order_for_refund = order.clone();
     match crate::handlers::payment::confirm_order(
         &mut tx,
         actor,
@@ -3676,9 +3692,77 @@ async fn apply_fiat_paid(
                 .map_err(|error| internal("fiat confirmation commit", &error))?;
             Ok(response)
         }
+        Err(failure)
+            if failure.reason() == Some(crate::handlers::payment::REASON_AUCTION_WINDOW_ENDED) =>
+        {
+            // Winning reservation crossed `expires_at` while waiting on
+            // downstream inventory locks inside `confirm_order`: materialize
+            // the lapse once and route through `apply_late_money` identically
+            // to an already-swept reservation, keeping durable gateway facts.
+            match Box::pin(apply_late_money(
+                &mut tx,
+                state.confirm_keys(),
+                &payment,
+                &order_for_refund,
+                false,
+                false,
+                command_id,
+                actor,
+                now,
+            ))
+            .await
+            {
+                Ok(outcome) => {
+                    let settled_at = outcome.processed_at();
+                    let Some(order) = fetch_order_for_update(&mut tx, order_id)
+                        .await
+                        .map_err(|error| internal("expired auction order re-read", &error))?
+                    else {
+                        return Err(method_error(
+                            ErrorCode::NotFound,
+                            "order_not_found",
+                            "The order was not found.",
+                        ));
+                    };
+                    settle_gateway(&mut tx, state, order_id, gateway, settled_at).await?;
+                    let order = if release_digital {
+                        crate::handlers::digital_manual::release_with_confirmation(
+                            &mut tx, order, actor, settled_at,
+                        )
+                        .await
+                        .map_err(|error| internal("digital release", &error))?
+                    } else {
+                        order
+                    };
+                    let response = order_response(&mut tx, &order, "", json!({ "verified": true }))
+                        .await
+                        .map_err(|error| internal("order projection", &error))?;
+                    tx.commit()
+                        .await
+                        .map_err(|error| internal("expired auction late commit", &error))?;
+                    tracing::warn!(
+                        order_id = %order_id,
+                        ?outcome,
+                        "verified fiat payment crossed auction reservation expiry; applied late-money fork"
+                    );
+                    Ok(response)
+                }
+                Err(ResolutionFailure::Internal(context, error)) => {
+                    let _ = tx.rollback().await;
+                    Err(internal(&context, &error))
+                }
+                Err(other) => {
+                    let _ = tx.rollback().await;
+                    Err(internal(
+                        "expired auction late settlement",
+                        &format!("{:?}", std::mem::discriminant(&other)),
+                    ))
+                }
+            }
+        }
         Err(failure) => {
-            // The money is real but the order can no longer confirm (e.g. a
-            // lapsed auction hold): retain the fact under manual review,
+            // The money is real but the order can no longer confirm (e.g. an
+            // annual cap refusal): retain the fact under manual review,
             // exactly like the Locks worker.
             tx.rollback()
                 .await
@@ -3701,6 +3785,17 @@ async fn apply_fiat_paid(
             fetch_payment_for_order_update(&mut tx, order_id)
                 .await
                 .map_err(|error| internal("payment lookup", &error))?;
+            let order = fetch_order_for_update(&mut tx, order_id)
+                .await
+                .map_err(|error| internal("order lookup", &error))?
+                .ok_or_else(|| {
+                    method_error(
+                        ErrorCode::NotFound,
+                        "order_not_found",
+                        "The order was not found.",
+                    )
+                })?;
+            let review_now = state.clock.now();
             let updated: Option<(i64,)> = sqlx::query_as(
                 "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
                  manual_review_entered_at = $3, updated_at = $3 \
@@ -3708,7 +3803,7 @@ async fn apply_fiat_paid(
             )
             .bind(payment.id)
             .bind("awaiting_entitlement")
-            .bind(now)
+            .bind(review_now)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|error| internal("manual review update", &error))?;
@@ -3720,22 +3815,12 @@ async fn apply_fiat_paid(
                     revision,
                     actor,
                     "payment.manual_review",
-                    now,
+                    review_now,
                 )
                 .await
                 .map_err(|error| internal("manual review event", &error))?;
             }
-            let order = fetch_order_for_update(&mut tx, order_id)
-                .await
-                .map_err(|error| internal("order lookup", &error))?
-                .ok_or_else(|| {
-                    method_error(
-                        ErrorCode::NotFound,
-                        "order_not_found",
-                        "The order was not found.",
-                    )
-                })?;
-            settle_gateway(&mut tx, state, order_id, gateway, now).await?;
+            settle_gateway(&mut tx, state, order_id, gateway, review_now).await?;
             let response = order_response(&mut tx, &order, "", json!({ "verified": true }))
                 .await
                 .map_err(|error| internal("order projection", &error))?;
@@ -4053,16 +4138,32 @@ async fn record_gateway_payment_seen(
         .await?;
         if open {
             if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
-                sqlx::query(
-                    "UPDATE reservations SET expires_at = GREATEST(expires_at, $3), updated_at = $4 \
-                     WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active'",
+                let active: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+                    "SELECT id, expires_at FROM reservations \
+                     WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
+                       AND offer_award_id IS NULL \
+                     ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
                 )
                 .bind(auction_aggregate_id)
                 .bind(&order.buyer_pubky)
-                .bind(deadline)
-                .bind(now)
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
+                let post_lock_now = state.clock.now();
+                if let Some((res_id, _)) = active.filter(|(_, end)| *end > post_lock_now) {
+                    let post_lock_deadline = post_lock_now
+                        + chrono::Duration::seconds(
+                            crate::bitcoin_review::SELLER_CONFIRMATION_WINDOW_SECONDS,
+                        );
+                    sqlx::query(
+                        "UPDATE reservations SET expires_at = GREATEST(expires_at, $2), \
+                         updated_at = $3 WHERE id = $1 AND status = 'active'",
+                    )
+                    .bind(res_id)
+                    .bind(post_lock_deadline)
+                    .bind(post_lock_now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
         }
         let event_id = insert_event(

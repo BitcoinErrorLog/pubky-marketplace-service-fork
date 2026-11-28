@@ -614,6 +614,25 @@ pub async fn check_limits(
 /// goes to `manual_review`, nothing is marked paid, no receipt is issued and
 /// the seller and ops decide the refund. [`is_limit_at_payment`] names these
 /// refusals for those paths.
+/// Acquires the per-seller counter advisory lock before reservation or
+/// inventory locks when any nuanced EU country mode is active, preserving
+/// the canonical lock order (`docs/lock-order.md`) for paths that must
+/// inspect or materialize an auction reservation before `recheck_at_payment`.
+pub(crate) async fn lock_seller_for_payment(
+    tx: &mut Transaction<'_, Postgres>,
+    modes: Option<&RegionModes>,
+    seller_pubky: &str,
+) -> Result<(), sqlx::Error> {
+    if modes.is_some_and(RegionModes::has_nuanced_eu_country) {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
+            .bind(seller_pubky)
+            .bind(SELLER_LOCK_SEED)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Re-checks EU seller limits at payment start or confirmation under the
 /// per-seller advisory lock and returns the authoritative post-lock timestamp
 /// evaluated by the fence so confirmation events are stamped in the same
