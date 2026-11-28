@@ -3475,12 +3475,7 @@ async fn apply_fiat_paid(
         .await
         {
             Ok(outcome) => {
-                let settled_at = match outcome {
-                    crate::bitcoin_review::LateMoneyOutcome::CompletedOrder { confirmed_at } => {
-                        confirmed_at
-                    }
-                    _ => now,
-                };
+                let settled_at = outcome.processed_at();
                 let Some(order) = fetch_order_for_update(&mut tx, order_id)
                     .await
                     .map_err(|error| internal("late fiat order re-read", &error))?
@@ -3561,6 +3556,7 @@ async fn apply_fiat_paid(
         .await
         .map_err(|error| internal("digital pin check", &error))?;
     if undeliverable {
+        let refund_now = state.clock.now();
         if let Err(failure) = crate::bitcoin_review::refund_required(
             &mut tx,
             &payment,
@@ -3568,7 +3564,7 @@ async fn apply_fiat_paid(
             "digital delivery unavailable at payment",
             command_id,
             actor,
-            now,
+            refund_now,
         )
         .await
         {
@@ -3578,7 +3574,7 @@ async fn apply_fiat_paid(
                 &format!("{:?}", std::mem::discriminant(&failure)),
             ));
         }
-        settle_gateway(&mut tx, state, order_id, gateway, now).await?;
+        settle_gateway(&mut tx, state, order_id, gateway, refund_now).await?;
         let Some(order) = fetch_order_for_update(&mut tx, order_id)
             .await
             .map_err(|error| internal("digital refund order re-read", &error))?

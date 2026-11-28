@@ -46,7 +46,8 @@ async fn seed_eur(pool: &PgPool, now: DateTime<Utc>) {
             sqlx::query(
                 "INSERT INTO fx_rate_samples \
                  (currency, rate, fetched_at, accepted_at, sample_bucket, source) \
-                 VALUES ($1, $2::numeric, $3, $3, $4, 'blocktank')",
+                 VALUES ($1, $2::numeric, $3, $3, $4, 'blocktank') \
+                 ON CONFLICT DO NOTHING",
             )
             .bind(currency)
             .bind(rate)
@@ -944,5 +945,283 @@ async fn paid_resolution_blocked_on_advisory_lock_across_year_boundary_stamps_an
         body["error"]["code"],
         json!("SELLER_ANNUAL_LIMIT_REACHED"),
         "{body}"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn late_money_non_completion_after_advisory_lock_propagates_post_lock_timestamp(
+    pool: PgPool,
+) {
+    use marketplace_service::workers::expire_due_payment_windows;
+
+    let mut config = Config::for_tests();
+    config.eu_fence_enabled = true;
+    let (app, paykit, _ipn) = test_app_with_payments_config(pool.clone(), config).await;
+    let homeserver = spawn_fake_homeserver().await;
+    let app = with_shop_homeserver(app, &homeserver);
+    seed_eur(&app.pool, app.clock.now()).await;
+    let seller = new_actor(&app).await;
+    homeserver.put_shop_record(&seller.pubky, shop_record(&seller, "DE", None));
+
+    // Register both the SAT listing (for 29 cap-filling sales + released Paykit
+    // attempt) and a USD listing (`boots_usd`, total 137.00 USD matching
+    // `completed.ipn`) on the same EU seller.
+    let (status, body) = execute(
+        &app,
+        &seller.token,
+        &register_sat_command(&seller.pubky, 100),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register sat: {body}");
+    let mut reg_usd = common::register_command(&seller.pubky, 5);
+    reg_usd["command_id"] = json!(Uuid::new_v4().to_string());
+    reg_usd["aggregate_id"] = json!(format!("listing:{}_boots_usd", seller.pubky));
+    reg_usd["payload"]["listing_id"] = json!("boots_usd");
+    let (status, body) = execute(&app, &seller.token, &reg_usd).await;
+    assert_eq!(status, StatusCode::OK, "register usd: {body}");
+
+    let (status, body) = send(
+        app.router.clone(),
+        "PUT",
+        "/v0/sellers/me/payment-config",
+        Some(&seller.token),
+        &json!({ "bitcoin_enabled": true, "paypal_merchant_email": "merchant@example.com" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "payment config: {body}");
+    paykit.set_claimed(&seller.pubky);
+    paykit.set_allocation_mode("exclusive");
+
+    let fx = Fixture {
+        app,
+        paykit,
+        seller,
+        buyer_country: "DE",
+        homeserver,
+        shop_country: "DE",
+    };
+
+    // Bring seller to 28 paid sales, then place the 29th SAT order, a USD
+    // PayPal order (for late fiat settlement), and a SAT order whose first
+    // Bitcoin attempt will be superseded and later settle late.
+    paid_sales(&fx, 28).await;
+    let twenty_ninth = placed(&fx, 201).await;
+    let released_order = placed(&fx, 202).await;
+
+    let paypal_buyer = new_actor(&fx.app).await;
+    let mut usd_checkout =
+        checkout_command_with_id(&fx.seller.pubky, &indexed_command_id(0x9300, 1));
+    usd_checkout["payload"]["lines"][0]["listing_aggregate_id"] =
+        json!(format!("listing:{}_boots_usd", fx.seller.pubky));
+    usd_checkout["payload"]["lines"][0]["expected_revision"] = json!(1);
+    usd_checkout["payload"]["buyer_country"] = json!("DE");
+    let (status, body) = execute(&fx.app, &paypal_buyer.token, &usd_checkout).await;
+    assert_eq!(status, StatusCode::OK, "usd checkout: {body}");
+    let paypal_order_id = body["result"]["orders"][0]["id"]
+        .as_str()
+        .expect("paypal order id")
+        .to_string();
+    let paypal_payment_id = body["result"]["payments"][0]["id"]
+        .as_str()
+        .expect("paypal payment id")
+        .to_string();
+
+    // Bind PayPal order and Bitcoin released_order before the 29th confirms.
+    let (status, body) = send(
+        fx.app.router.clone(),
+        "POST",
+        &format!("/v0/orders/{paypal_order_id}/payment-method"),
+        Some(&paypal_buyer.token),
+        &json!({ "method": "paypal" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "paypal bind: {body}");
+
+    let released_ref = bind_ok(&fx, &released_order).await;
+    // Supersede `released_order`'s first Bitcoin attempt by voiding/expiring
+    // and recording it in `paykit_superseded_attempts` via a second bind after
+    // clearing payment_method, then expire both orders.
+    let released_order_uuid = Uuid::parse_str(&released_order.order_id).expect("uuid");
+    let first_invoice_id: Uuid =
+        sqlx::query_scalar("SELECT paykit_invoice_id FROM orders WHERE id = $1")
+            .bind(released_order_uuid)
+            .fetch_one(&pool)
+            .await
+            .expect("first invoice id");
+    sqlx::query("UPDATE orders SET payment_method = NULL WHERE id = $1")
+        .bind(released_order_uuid)
+        .execute(&pool)
+        .await
+        .expect("unbind to trigger superseded attempt");
+    let _second_ref = bind_ok(&fx, &released_order).await;
+
+    // Confirm the 29th sale so the seller is now AT the 29-sale annual limit.
+    let twenty_ninth_ref = bind_ok(&fx, &twenty_ninth).await;
+    fx.paykit
+        .set_status(&twenty_ninth_ref, status_confirmed("exclusive", true, 2));
+    assert!(poll_now(&fx.app, fx.app.clock.now()).await >= 1);
+    assert_eq!(paid_events(&fx).await, 29);
+
+    // Expire both `paypal_order` and `released_order` so arriving settlements
+    // enter `apply_late_money`, hit `recheck_at_payment`, and return
+    // `LateMoneyOutcome::RefundRequired`.
+    fx.app.clock.advance_seconds(7_300);
+    seed_eur(&pool, fx.app.clock.now()).await;
+    let expired = expire_due_payment_windows(&fx.app.state, fx.app.clock.now())
+        .await
+        .expect("expire due windows");
+    assert!(expired >= 2, "both late orders expired: {expired}");
+
+    // Seed an out-of-order refund IPN for `paypal_order`'s `txn_id` so
+    // `gateway_refund_inbox` holds an `unknown_parent` row that `settle_gateway`
+    // will resolve with `outcome.processed_at()`.
+    let load_ipn = |name: &str, order_id: &str| -> Vec<u8> {
+        let path = format!(
+            "{}/tests/fixtures/paypal_ipn/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path).expect("fixture reads");
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in url::form_urlencoded::parse(text.trim_end().as_bytes()) {
+            let value = if v == "{{ORDER_ID}}" {
+                order_id.to_string()
+            } else {
+                v.into_owned()
+            };
+            ser.append_pair(&k, &value);
+        }
+        ser.finish().into_bytes()
+    };
+    let (status, _) = common::send_bytes(
+        fx.app.router.clone(),
+        "POST",
+        "/v0/paypal/ipn",
+        load_ipn("refund-full.ipn", &paypal_order_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pre-arrival refund IPN accepted");
+    let held_inbox: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM gateway_refund_inbox \
+         WHERE parent_txn_id = '7XP31449AB123456C' AND reason = 'unknown_parent' \
+           AND resolved_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("held inbox row");
+    assert_eq!(held_inbox, 1);
+
+    // --- Path 1: Fiat / PayPal late settlement blocked on seller advisory lock ---
+    let mut blocker_tx = pool.begin().await.expect("fiat advisory lock tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 6381))")
+        .bind(&fx.seller.pubky)
+        .execute(&mut *blocker_tx)
+        .await
+        .expect("lock seller advisory lock");
+
+    let ipn_router = fx.app.router.clone();
+    let completed_body = load_ipn("completed.ipn", &paypal_order_id);
+    let ipn_task = tokio::spawn(async move {
+        common::send_bytes(ipn_router, "POST", "/v0/paypal/ipn", completed_body).await
+    });
+
+    wait_for_advisory_lock_waiter(&pool).await;
+    fx.app.clock.advance_seconds(300);
+    let fiat_post_lock_now = fx.app.clock.now();
+    seed_eur(&pool, fiat_post_lock_now).await;
+    blocker_tx.rollback().await.expect("release fiat lock");
+
+    let (status, _) = ipn_task.await.expect("ipn task joins");
+    assert_eq!(status, StatusCode::OK, "late fiat IPN handled");
+    let (p_state, review_reason): (String, Option<String>) =
+        sqlx::query_as("SELECT state, review_reason FROM payments WHERE id = $1::uuid")
+            .bind(&paypal_payment_id)
+            .fetch_one(&pool)
+            .await
+            .expect("paypal payment row");
+    assert_eq!(p_state, "manual_review");
+    assert_eq!(review_reason.as_deref(), Some("refund_required"));
+    let refund_event_at: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT occurred_at FROM events \
+         WHERE aggregate_id = $1 AND kind = 'payment.manual_review' \
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(format!("payment:{paypal_payment_id}"))
+    .fetch_one(&pool)
+    .await
+    .expect("fiat manual_review event");
+    let inbox_resolved_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT resolved_at FROM gateway_refund_inbox \
+         WHERE parent_txn_id = '7XP31449AB123456C'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inbox resolved_at");
+    assert_eq!(refund_event_at, fiat_post_lock_now);
+    assert_eq!(
+        inbox_resolved_at,
+        Some(fiat_post_lock_now),
+        "gateway settlement must use LateMoneyOutcome::processed_at matching refund_required"
+    );
+
+    // --- Path 2: Released Paykit attempt blocked on seller advisory lock ---
+    let mut late_status = status_confirmed("exclusive", true, 2);
+    late_status["late_settlement"] = json!(true);
+    fx.paykit.set_status(&released_ref, late_status);
+
+    let mut blocker_tx2 = pool.begin().await.expect("attempt advisory lock tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 6381))")
+        .bind(&fx.seller.pubky)
+        .execute(&mut *blocker_tx2)
+        .await
+        .expect("lock seller advisory lock for released attempt");
+
+    let poll_state = fx.app.state.clone();
+    let pre_lock_poll_now = fx.app.clock.now();
+    let attempt_task = tokio::spawn(async move {
+        let client = poll_state
+            .payments
+            .as_ref()
+            .and_then(|payments| payments.paykit.as_ref())
+            .expect("paykit client");
+        marketplace_service::workers::verify_due_paykit_payments(
+            &poll_state,
+            client,
+            pre_lock_poll_now,
+        )
+        .await
+        .expect("released attempt poll")
+    });
+
+    wait_for_advisory_lock_waiter(&pool).await;
+    fx.app.clock.advance_seconds(300);
+    let attempt_post_lock_now = fx.app.clock.now();
+    seed_eur(&pool, attempt_post_lock_now).await;
+    blocker_tx2.rollback().await.expect("release attempt lock");
+
+    assert!(attempt_task.await.expect("attempt task joins") >= 1);
+    let (att_state, att_closed_at): (String, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT state, closed_at FROM paykit_superseded_attempts \
+         WHERE order_id = $1 AND invoice_id = $2",
+    )
+    .bind(released_order_uuid)
+    .bind(first_invoice_id)
+    .fetch_one(&pool)
+    .await
+    .expect("closed released attempt");
+    let attempt_event_at: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT occurred_at FROM events \
+         WHERE aggregate_id = $1 AND kind = 'payment.manual_review' \
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(format!("payment:{}", released_order.payment_id))
+    .fetch_one(&pool)
+    .await
+    .expect("attempt manual_review event");
+    assert_eq!(att_state, "late_money");
+    assert_eq!(attempt_event_at, attempt_post_lock_now);
+    assert_eq!(
+        att_closed_at,
+        Some(attempt_post_lock_now),
+        "released attempt closure must use LateMoneyOutcome::processed_at matching refund_required"
     );
 }

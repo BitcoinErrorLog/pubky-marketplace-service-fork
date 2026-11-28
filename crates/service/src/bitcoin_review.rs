@@ -614,6 +614,7 @@ pub(crate) async fn confirm_awaiting_payment(
             &"payment row missing for order",
         ));
     };
+    let now = keys.clock.map_or(now, |clock| now.max(clock.now()));
     // (3) The decision: one conditional UPDATE predicated on the state.
     // Zero rows means the order was never in it or the reaper won — the
     // same named error either way (A8: first committer wins, the loser
@@ -1445,7 +1446,7 @@ async fn apply_outcome_effects(
             // stays ahead of the listing locks the paid effects take.
             let fence_now = if let Some(modes) = state.config.region_policy().fence_modes() {
                 match crate::region_fence::recheck_at_payment(tx, modes, order.id, || {
-                    state.clock.now()
+                    now.max(state.clock.now())
                 })
                 .await
                 {
@@ -1461,17 +1462,17 @@ async fn apply_outcome_effects(
                     }
                 }
             } else {
-                now
+                now.max(state.clock.now())
             };
             apply_paid_effects(tx, state, order, payment, input, fence_now).await
         }
         "refunded" => {
-            let resolved_now = state.clock.now();
+            let resolved_now = now.max(state.clock.now());
             let updated = apply_refunded_effects(tx, order, payment, input, resolved_now).await?;
             Ok((updated, resolved_now))
         }
         _ => {
-            let resolved_now = state.clock.now();
+            let resolved_now = now.max(state.clock.now());
             let updated = apply_abandoned_effects(tx, order, input, resolved_now).await?;
             Ok((updated, resolved_now))
         }
@@ -1721,13 +1722,35 @@ pub const REFUND_REQUIRED_PAID_MESSAGE: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LateMoneyOutcome {
     CompletedOrder {
-        confirmed_at: DateTime<Utc>,
+        processed_at: DateTime<Utc>,
     },
-    RefundRequired,
-    HeldLateSettlement,
+    RefundRequired {
+        processed_at: DateTime<Utc>,
+    },
+    HeldLateSettlement {
+        processed_at: DateTime<Utc>,
+    },
     /// A free unit on a seller-confirmed order: the seller resolves it.
-    SellerReview,
-    AmountMismatch,
+    SellerReview {
+        processed_at: DateTime<Utc>,
+    },
+    AmountMismatch {
+        processed_at: DateTime<Utc>,
+    },
+}
+
+impl LateMoneyOutcome {
+    /// Authoritative post-lock timestamp at which this late-money outcome was
+    /// evaluated and persisted.
+    pub(crate) fn processed_at(self) -> DateTime<Utc> {
+        match self {
+            Self::CompletedOrder { processed_at }
+            | Self::RefundRequired { processed_at }
+            | Self::HeldLateSettlement { processed_at }
+            | Self::SellerReview { processed_at }
+            | Self::AmountMismatch { processed_at } => processed_at,
+        }
+    }
 }
 
 /// Whether a still-payable auction order lost its winning reservation to the
@@ -1790,6 +1813,8 @@ pub(crate) async fn apply_late_money(
             "the order is awaiting seller confirmation".into(),
         ));
     }
+    let post_lock_now = || keys.clock.map_or(now, |clock| now.max(clock.now()));
+    let now = post_lock_now();
     if amount_mismatch {
         let event_id = stamp_review_reason(
             tx,
@@ -1815,7 +1840,7 @@ pub(crate) async fn apply_late_money(
                 ResolutionFailure::Internal("review notification".into(), e.to_string())
             })?;
         }
-        return Ok(LateMoneyOutcome::AmountMismatch);
+        return Ok(LateMoneyOutcome::AmountMismatch { processed_at: now });
     }
     // A digital order the seller can no longer deliver takes the stock-gone
     // shape (digital delivery design §6 D3) before any other late-money
@@ -1835,12 +1860,12 @@ pub(crate) async fn apply_late_money(
             now,
         )
         .await?;
-        return Ok(LateMoneyOutcome::RefundRequired);
+        return Ok(LateMoneyOutcome::RefundRequired { processed_at: now });
     }
     let still_held = order.state == "pending_payment" && order.stock_held;
     if still_held {
         hold_late_settlement(tx, payment, order, command_id, event_actor, now).await?;
-        return Ok(LateMoneyOutcome::HeldLateSettlement);
+        return Ok(LateMoneyOutcome::HeldLateSettlement { processed_at: now });
     }
 
     // The EU seller limits (legal launch plan C4, annual limit and re-confirmation): late money that
@@ -1848,13 +1873,10 @@ pub(crate) async fn apply_late_money(
     // shape, like money whose unit is gone. Checked before the reacquire so
     // the per-seller counter lock stays ahead of the listing locks.
     let now = if let Some(modes) = keys.fence {
-        match crate::region_fence::recheck_at_payment(tx, modes, order.id, || {
-            keys.clock.map_or(now, crate::clock::Clock::now)
-        })
-        .await
-        {
+        match crate::region_fence::recheck_at_payment(tx, modes, order.id, post_lock_now).await {
             Ok(fence_now) => fence_now,
             Err(failure) if crate::region_fence::is_limit_at_payment(&failure) => {
+                let refused_at = post_lock_now();
                 refund_required(
                     tx,
                     payment,
@@ -1862,10 +1884,12 @@ pub(crate) async fn apply_late_money(
                     "seller annual limit reached",
                     command_id,
                     event_actor,
-                    keys.clock.map_or(now, crate::clock::Clock::now),
+                    refused_at,
                 )
                 .await?;
-                return Ok(LateMoneyOutcome::RefundRequired);
+                return Ok(LateMoneyOutcome::RefundRequired {
+                    processed_at: refused_at,
+                });
             }
             Err(failure) => {
                 return Err(ResolutionFailure::Internal(
@@ -1893,13 +1917,17 @@ pub(crate) async fn apply_late_money(
     .map_err(|e| ResolutionFailure::Internal("reacquire savepoint".into(), e.to_string()))?;
     match reacquired {
         Ok(()) if seller_decides => {
-            hold_late_settlement(tx, payment, order, command_id, event_actor, now).await?;
-            Ok(LateMoneyOutcome::SellerReview)
+            let review_at = post_lock_now();
+            hold_late_settlement(tx, payment, order, command_id, event_actor, review_at).await?;
+            Ok(LateMoneyOutcome::SellerReview {
+                processed_at: review_at,
+            })
         }
         Ok(()) => complete_late_order(tx, keys, payment, order, command_id, event_actor, now)
             .await
-            .map(|confirmed_at| LateMoneyOutcome::CompletedOrder { confirmed_at }),
+            .map(|processed_at| LateMoneyOutcome::CompletedOrder { processed_at }),
         Err(ResolutionFailure::StockUnavailable) => {
+            let refused_at = post_lock_now();
             refund_required(
                 tx,
                 payment,
@@ -1907,10 +1935,12 @@ pub(crate) async fn apply_late_money(
                 "payment window elapsed",
                 command_id,
                 event_actor,
-                now,
+                refused_at,
             )
             .await?;
-            Ok(LateMoneyOutcome::RefundRequired)
+            Ok(LateMoneyOutcome::RefundRequired {
+                processed_at: refused_at,
+            })
         }
         Err(other) => Err(other),
     }

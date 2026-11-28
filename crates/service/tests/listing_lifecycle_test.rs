@@ -24,7 +24,6 @@ use common::{
     set_command_mirror_record_state, test_app, test_app_with_homeserver, test_app_with_locks,
     test_app_with_payments, CommandMirrorHomeserver, TestActor, TestApp, OFFER_COMMAND_ID,
 };
-use marketplace_service::clock::Clock;
 use marketplace_service::workers::close_due_auctions;
 
 const NOT_ACTIVE_MESSAGE: &str = "The seller is not selling this listing right now.";
@@ -576,9 +575,13 @@ async fn a_removed_auction_refuses_the_close_command_and_the_worker_closes_it_un
     .await;
     assert_not_active(status, &body, "listing_removed");
 
-    let summary = close_due_auctions(&app.pool, app.state.homeserver.as_deref(), app.clock.now())
-        .await
-        .expect("close sweep");
+    let summary = close_due_auctions(
+        &app.pool,
+        app.state.homeserver.as_deref(),
+        app.state.clock.as_ref(),
+    )
+    .await
+    .expect("close sweep");
     assert_eq!(summary.closed, 1);
     let status: String =
         sqlx::query_scalar("SELECT auction->>'status' FROM listings WHERE seller_pubky = $1")

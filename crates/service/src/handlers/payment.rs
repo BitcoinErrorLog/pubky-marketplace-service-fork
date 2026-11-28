@@ -161,7 +161,7 @@ pub async fn advance(
     // awaiting_entitlement is the payment start, so it acquires the order's
     // inventory hold (or re-arms a drop claim's window) before anything
     // else moves.
-    let mut now = now;
+    let mut now = keys.clock.map_or(now, |clock| now.max(clock.now()));
     let order = if payment.state == "awaiting_entitlement" {
         if let Err(TermsNotRead) =
             crate::seller_terms::capture_for_order(tx, terms, order.id, &order.seller_pubky, now)
@@ -371,7 +371,7 @@ pub(crate) async fn confirm_order(
     // `payment.confirmed` in the exact same calendar-year policy window.
     let now = if let Some(modes) = keys.fence {
         match crate::region_fence::recheck_at_payment(tx, modes, order.id, || {
-            keys.clock.map_or(now, crate::clock::Clock::now)
+            keys.clock.map_or(now, |clock| now.max(clock.now()))
         })
         .await
         {
@@ -379,7 +379,7 @@ pub(crate) async fn confirm_order(
             Err(failure) => return Ok(Err(failure)),
         }
     } else {
-        now
+        keys.clock.map_or(now, |clock| now.max(clock.now()))
     };
     // The money rails route an undeliverable digital order to the refund
     // path before calling this (§6 D3); every other caller is refused

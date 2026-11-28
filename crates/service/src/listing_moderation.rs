@@ -24,7 +24,7 @@
 //! outage still fails open per call while known moderated listings stay
 //! refused.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -308,6 +308,12 @@ struct ModeratedEntry {
     recorded_seq: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct InFlightLookupState {
+    active_count: usize,
+    latest_moderated_seq: Option<u64>,
+}
+
 struct ModerationCache {
     /// `(seller_pubky, listing_id)` to the instant and sequence the index last
     /// said moderated. An entry past its TTL is not served as an answer, but
@@ -320,6 +326,35 @@ struct ModerationCache {
     /// Short bounded LRU of recently observed `Clear` listings, bypassed and
     /// invalidated on any `Moderated` or `Unavailable` response.
     clear: lru::LruCache<(String, String), Instant>,
+    /// Per-key sequence state retained only while at least one lookup for that
+    /// `(seller_pubky, listing_id)` is in flight, so a newer `Moderated`
+    /// verdict that gets evicted from `moderated` before an older `Clear`
+    /// completes still fences that same key's delayed `Clear` verdict to
+    /// `Moderated` without affecting unrelated keys.
+    in_flight: HashMap<(String, String), InFlightLookupState>,
+}
+
+/// Cancellation- and panic-safe guard that removes a key from
+/// `ModerationCache::in_flight` once its last concurrent lookup completes or
+/// is aborted.
+struct InFlightLookupGuard<'a> {
+    cache: &'a Mutex<ModerationCache>,
+    key: (String, String),
+}
+
+impl Drop for InFlightLookupGuard<'_> {
+    fn drop(&mut self) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = cache.in_flight.get_mut(&self.key) {
+            state.active_count = state.active_count.saturating_sub(1);
+            if state.active_count == 0 {
+                cache.in_flight.remove(&self.key);
+            }
+        }
+    }
 }
 
 pub struct ListingModerationGate {
@@ -376,6 +411,7 @@ impl ListingModerationGate {
                 clear: lru::LruCache::new(
                     NonZeroUsize::new(clear_capacity).expect("non-zero capacity"),
                 ),
+                in_flight: HashMap::new(),
             }),
         }
     }
@@ -430,7 +466,7 @@ impl ListingModerationGate {
 
     pub async fn check(&self, seller_pubky: &str, listing_id: &str) -> ModerationVerdict {
         let key = (seller_pubky.to_string(), listing_id.to_string());
-        let remembered = {
+        let (remembered, started_seq) = {
             let mut cache = self
                 .cache
                 .lock()
@@ -448,10 +484,31 @@ impl ListingModerationGate {
             {
                 return ModerationVerdict::Allowed;
             }
-            remembered
+            let started_seq = self.seq.fetch_add(1, Ordering::AcqRel);
+            let state = cache
+                .in_flight
+                .entry(key.clone())
+                .or_insert(InFlightLookupState {
+                    active_count: 0,
+                    latest_moderated_seq: remembered.map(|entry| entry.recorded_seq),
+                });
+            state.active_count += 1;
+            if let Some(mod_entry) = remembered {
+                state.latest_moderated_seq = Some(
+                    state
+                        .latest_moderated_seq
+                        .map_or(mod_entry.recorded_seq, |seq| {
+                            seq.max(mod_entry.recorded_seq)
+                        }),
+                );
+            }
+            (remembered, started_seq)
+        };
+        let _in_flight_guard = InFlightLookupGuard {
+            cache: &self.cache,
+            key: key.clone(),
         };
 
-        let started_seq = self.seq.fetch_add(1, Ordering::AcqRel);
         match self.client.lookup(seller_pubky, listing_id).await {
             ModerationLookup::Moderated => {
                 let mut cache = self
@@ -460,6 +517,13 @@ impl ListingModerationGate {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let recorded_seq = self.seq.fetch_add(1, Ordering::AcqRel);
                 cache.clear.pop(&key);
+                if let Some(state) = cache.in_flight.get_mut(&key) {
+                    state.latest_moderated_seq = Some(
+                        state
+                            .latest_moderated_seq
+                            .map_or(recorded_seq, |seq| seq.max(recorded_seq)),
+                    );
+                }
                 if let Some((evicted_key, evicted_entry)) = cache.moderated.push(
                     key.clone(),
                     ModeratedEntry {
@@ -481,14 +545,21 @@ impl ListingModerationGate {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 // Fence out delayed Clear completions that started before a
-                // Moderated verdict was recorded for this listing so an
-                // out-of-order response can never erase Moderated or poison
-                // the Clear cache.
-                if cache
+                // Moderated verdict was recorded for this listing (even if
+                // that Moderated entry was subsequently evicted from the
+                // bounded LRU while this lookup was still in flight) so an
+                // out-of-order response can neither authorize this command nor
+                // poison the Clear cache.
+                let fenced_by_cache = cache
                     .moderated
                     .peek(&key)
-                    .is_some_and(|entry| started_seq < entry.recorded_seq)
-                {
+                    .is_some_and(|entry| started_seq < entry.recorded_seq);
+                let fenced_by_in_flight = cache
+                    .in_flight
+                    .get(&key)
+                    .and_then(|state| state.latest_moderated_seq)
+                    .is_some_and(|recorded_seq| started_seq < recorded_seq);
+                if fenced_by_cache || fenced_by_in_flight {
                     cache.clear.pop(&key);
                     return ModerationVerdict::Moderated;
                 }
@@ -507,7 +578,13 @@ impl ListingModerationGate {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 cache.clear.pop(&key);
-                let still_remembered = remembered.is_some() || cache.moderated.peek(&key).is_some();
+                let still_remembered = remembered.is_some()
+                    || cache.moderated.peek(&key).is_some()
+                    || cache
+                        .in_flight
+                        .get(&key)
+                        .and_then(|state| state.latest_moderated_seq)
+                        .is_some();
                 drop(cache);
                 if still_remembered {
                     tracing::error!(
@@ -927,6 +1004,8 @@ mod tests {
             calls: AtomicUsize,
             clear_entered: Arc<tokio::sync::Notify>,
             release_clear: Arc<tokio::sync::Notify>,
+            unrelated_entered: Arc<tokio::sync::Notify>,
+            release_unrelated: Arc<tokio::sync::Notify>,
         }
 
         impl ListingModerationClient for EvictionRaceClient {
@@ -942,6 +1021,10 @@ mod tests {
                         self.clear_entered.notify_one();
                         self.release_clear.notified().await;
                         ModerationLookup::Clear
+                    } else if listing_id == "gloves" {
+                        self.unrelated_entered.notify_one();
+                        self.release_unrelated.notified().await;
+                        ModerationLookup::Clear
                     } else {
                         ModerationLookup::Moderated
                     }
@@ -951,10 +1034,14 @@ mod tests {
 
         let clear_entered = Arc::new(tokio::sync::Notify::new());
         let release_clear = Arc::new(tokio::sync::Notify::new());
+        let unrelated_entered = Arc::new(tokio::sync::Notify::new());
+        let release_unrelated = Arc::new(tokio::sync::Notify::new());
         let client = Arc::new(EvictionRaceClient {
             calls: AtomicUsize::new(0),
             clear_entered: Arc::clone(&clear_entered),
             release_clear: Arc::clone(&release_clear),
+            unrelated_entered: Arc::clone(&unrelated_entered),
+            release_unrelated: Arc::clone(&release_unrelated),
         });
         // Capacity 2 for the moderated LRU so two newer moderated listings
         // evict the earlier moderated entry for "boots".
@@ -966,15 +1053,20 @@ mod tests {
             16,
         ));
 
-        // 1. Lookup A for "boots" starts first (earliest started_seq) and stalls.
+        // 1. Lookup A for "boots" and an unrelated Clear lookup U for "gloves"
+        //    both start first (earliest started_seq) and stall.
         let gate_a = Arc::clone(&gate);
         let lookup_a = tokio::spawn(async move { gate_a.check("seller", "boots").await });
         clear_entered.notified().await;
 
-        // 2. While A is stalled, "boots" is observed Moderated, and then two
-        //    other moderated listings ("hat", "coat") evict "boots" from the
-        //    2-entry moderated LRU, advancing evicted_moderated_max_seq past
-        //    A's started_seq.
+        let gate_u = Arc::clone(&gate);
+        let lookup_u = tokio::spawn(async move { gate_u.check("seller", "gloves").await });
+        unrelated_entered.notified().await;
+
+        // 2. While A and U are stalled, "boots" is observed Moderated, and then
+        //    two other moderated listings ("hat", "coat") evict "boots" from
+        //    the 2-entry moderated LRU, advancing evicted_moderated_max_seq
+        //    past both A's and U's started_seq.
         assert_eq!(
             gate.check("seller", "boots").await,
             ModerationVerdict::Moderated
@@ -989,12 +1081,31 @@ mod tests {
         );
 
         // 3. Release A's delayed Clear completion. Even though "boots" was
-        //    evicted from cache.moderated, started_seq < evicted_moderated_max_seq
-        //    must prevent A from populating the 15 s Clear cache.
+        //    evicted from cache.moderated, same-key in-flight tracking must
+        //    return Moderated for A itself AND prevent populating the Clear cache.
         release_clear.notify_one();
-        let _ = lookup_a.await.expect("lookup A finishes");
+        assert_eq!(
+            lookup_a.await.expect("lookup A finishes"),
+            ModerationVerdict::Moderated,
+            "delayed Clear for same key whose newer Moderated entry was evicted must return Moderated"
+        );
 
-        // 4. The next check for "boots" must hit Nexus (not serve a stale 15 s
+        // 4. Release U's concurrent Clear for unrelated unmoderated "gloves":
+        //    same-key tracking must NOT false-positive unrelated keys.
+        release_unrelated.notify_one();
+        assert_eq!(
+            lookup_u.await.expect("lookup U finishes"),
+            ModerationVerdict::Allowed,
+            "unrelated unmoderated key must still return Allowed during same eviction sequence"
+        );
+
+        // 5. All in-flight entries are cleaned up after lookups complete.
+        assert!(
+            gate.cache.lock().expect("cache lock").in_flight.is_empty(),
+            "in_flight map must be empty once lookups finish"
+        );
+
+        // 6. The next check for "boots" must hit Nexus (not serve a stale 15 s
         //    cached Clear) and immediately observe Moderated.
         assert_eq!(
             gate.check("seller", "boots").await,
@@ -1003,7 +1114,7 @@ mod tests {
         );
         assert_eq!(
             client.calls.load(Ordering::SeqCst),
-            5,
+            6,
             "follow-up check bypassed clear cache and re-queried Nexus"
         );
     }

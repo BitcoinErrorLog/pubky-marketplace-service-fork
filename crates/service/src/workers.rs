@@ -504,8 +504,9 @@ pub async fn start_due_auctions(pool: &PgPool, now: DateTime<Utc>) -> anyhow::Re
 pub async fn close_due_auctions(
     pool: &PgPool,
     homeserver: Option<&dyn HomeserverListingClient>,
-    now: DateTime<Utc>,
+    clock: &dyn crate::clock::Clock,
 ) -> anyhow::Result<AuctionCloseBatchSummary> {
+    let sweep_now = clock.now();
     let due: Vec<String> = sqlx::query_scalar(
         "WITH classified AS MATERIALIZED ( \
              SELECT aggregate_id, \
@@ -535,7 +536,7 @@ pub async fn close_due_auctions(
          ) candidates \
          ORDER BY lane, ends_at, aggregate_id",
     )
-    .bind(now)
+    .bind(sweep_now)
     .bind(AUCTION_INSTANT)
     .bind(AUCTION_CLOSE_BATCH_SIZE)
     .fetch_all(pool)
@@ -543,7 +544,7 @@ pub async fn close_due_auctions(
 
     let mut summary = AuctionCloseBatchSummary::default();
     for aggregate_id in due {
-        match close_one_due_auction(pool, homeserver, &aggregate_id, now).await {
+        match close_one_due_auction(pool, homeserver, &aggregate_id, clock).await {
             Ok(Some(sold)) => {
                 tracing::info!(
                     aggregate_id = %aggregate_id,
@@ -570,7 +571,7 @@ async fn close_one_due_auction(
     pool: &PgPool,
     homeserver: Option<&dyn HomeserverListingClient>,
     aggregate_id: &str,
-    now: DateTime<Utc>,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<Option<bool>, sqlx::Error> {
     let withdrawn = match homeserver {
         Some(homeserver) => {
@@ -621,7 +622,7 @@ async fn close_one_due_auction(
     };
     let auction = parse_auction(&listing)
         .ok_or_else(|| sqlx::Error::Protocol("stored auction state is invalid".to_string()))?;
-    if auction.ends_at > now {
+    if auction.ends_at > clock.now() {
         tx.commit().await?;
         return Ok(None);
     }
@@ -633,7 +634,7 @@ async fn close_one_due_auction(
         &seller,
         Uuid::new_v4(),
         withdrawn,
-        || now,
+        || clock.now(),
     )
     .await?;
     tx.commit().await?;
@@ -2109,17 +2110,20 @@ async fn apply_completed_lifecycle(
             .await
             {
                 Ok(outcome) => {
-                    let (correlation_outcome, completed_at) = match outcome {
-                        LateMoneyOutcome::CompletedOrder { confirmed_at } => {
-                            ("payment_confirmed", confirmed_at)
-                        }
-                        LateMoneyOutcome::RefundRequired
-                        | LateMoneyOutcome::HeldLateSettlement
-                        | LateMoneyOutcome::SellerReview
-                        | LateMoneyOutcome::AmountMismatch => ("manual_review", now),
+                    let correlation_outcome = match outcome {
+                        LateMoneyOutcome::CompletedOrder { .. } => "payment_confirmed",
+                        LateMoneyOutcome::RefundRequired { .. }
+                        | LateMoneyOutcome::HeldLateSettlement { .. }
+                        | LateMoneyOutcome::SellerReview { .. }
+                        | LateMoneyOutcome::AmountMismatch { .. } => "manual_review",
                     };
-                    mark_correlation_completed(&mut tx, row.id, correlation_outcome, completed_at)
-                        .await?;
+                    mark_correlation_completed(
+                        &mut tx,
+                        row.id,
+                        correlation_outcome,
+                        outcome.processed_at(),
+                    )
+                    .await?;
                     tx.commit().await?;
                     tracing::info!(
                         payment_id = %payment.id,
@@ -3159,6 +3163,7 @@ async fn apply_shared_manual_observation(
         tx.rollback().await?;
         return apply_confirmed_paykit_payment(pool, row, settlement(false), keys, now).await;
     }
+    let now = keys.clock.map_or(now, |clock| now.max(clock.now()));
     let observation_doc = crate::bitcoin_review::observation_json(
         observed_state,
         amount_matched,
@@ -5933,7 +5938,12 @@ pub async fn run_once(
     if try_acquire_lease(&state.pool, TASK_AUCTION_CLOSE, holder, now, lease_seconds).await? {
         let result = async {
             let started = start_due_auctions(&state.pool, now).await?;
-            let closed = close_due_auctions(&state.pool, state.homeserver.as_deref(), now).await?;
+            let closed = close_due_auctions(
+                &state.pool,
+                state.homeserver.as_deref(),
+                state.clock.as_ref(),
+            )
+            .await?;
             anyhow::Ok((started, closed))
         }
         .await;
