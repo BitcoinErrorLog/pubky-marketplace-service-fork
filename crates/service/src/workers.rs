@@ -1959,15 +1959,45 @@ async fn apply_manual_review(
     pool: &PgPool,
     row: &ClaimedCorrelation,
     from_state: &str,
-    clock: Option<&dyn crate::clock::Clock>,
+    keys: crate::ConfirmKeys<'_>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT id FROM payments WHERE id = $1 FOR UPDATE")
-        .bind(row.payment_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let now = clock.map_or(now, |clock| now.max(clock.now()));
+    let payment: Option<PaymentRow> = sqlx::query_as(&format!(
+        "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(row.payment_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(payment) = payment else {
+        let now = keys.clock.map_or(now, |clock| now.max(clock.now()));
+        mark_correlation_completed(&mut tx, row.id, "none", now).await?;
+        tx.commit().await?;
+        return Ok(false);
+    };
+    let order = fetch_order_for_update(&mut tx, payment.order_id).await?;
+    let lapsed_auction_hold = match order.as_ref() {
+        Some(order) if payment.state == "awaiting_entitlement" => {
+            crate::bitcoin_review::materialize_lapsed_auction_hold(&mut tx, keys, order, || {
+                keys.clock.map_or(now, |clock| now.max(clock.now()))
+            })
+            .await
+            .map_err(|failure| {
+                anyhow::anyhow!(
+                    "auction hold check for correlation {} failed: {:?}",
+                    row.id,
+                    std::mem::discriminant(&failure)
+                )
+            })?
+        }
+        _ => false,
+    };
+    let fallback_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
+    if payment.state == "expired" || lapsed_auction_hold {
+        if let Some(order) = order {
+            return apply_late_locks_lifecycle(tx, row, keys, &payment, &order, fallback_now).await;
+        }
+    }
     let updated: Option<(i64, String)> = sqlx::query_as(
         "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
          manual_review_entered_at = $3, updated_at = $3 \
@@ -1975,7 +2005,7 @@ async fn apply_manual_review(
     )
     .bind(row.payment_id)
     .bind(from_state)
-    .bind(now)
+    .bind(fallback_now)
     .fetch_optional(&mut *tx)
     .await?;
     let applied = match updated {
@@ -1987,15 +2017,16 @@ async fn apply_manual_review(
                 revision,
                 &buyer_pubky,
                 "payment.manual_review",
-                now,
+                fallback_now,
             )
             .await?;
-            mark_correlation_completed(&mut tx, row.id, "manual_review", now).await?;
+            mark_correlation_completed(&mut tx, row.id, "manual_review", fallback_now).await?;
             true
         }
         None => {
-            // The payment moved concurrently; keep the completed fact.
-            mark_correlation_completed(&mut tx, row.id, "none", now).await?;
+            // The payment moved concurrently (e.g. confirmed or already under
+            // review); keep the completed fact.
+            mark_correlation_completed(&mut tx, row.id, "none", fallback_now).await?;
             false
         }
     };
@@ -2175,7 +2206,7 @@ async fn apply_completed_lifecycle(
                         code = ?failure.code(),
                         "verified locks completion could not confirm the order; routing to manual review"
                     );
-                    apply_manual_review(pool, row, "awaiting_entitlement", keys.clock, now).await
+                    apply_manual_review(pool, row, "awaiting_entitlement", keys, now).await
                 }
             }
         }
@@ -3130,12 +3161,117 @@ async fn apply_confirmed_paykit_payment(
                 "confirmed paykit payment could not confirm the order; routing to manual review"
             );
             let mut tx = pool.begin().await?;
-            sqlx::query("SELECT id FROM payments WHERE id = $1 FOR UPDATE")
-                .bind(payment.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-            let review_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
-            record_settlement_rail(&mut tx, row.id, observation, usdt, review_now).await?;
+            let payment: Option<PaymentRow> = sqlx::query_as(&format!(
+                "SELECT {PAYMENT_COLUMNS} FROM payments WHERE id = $1 FOR UPDATE"
+            ))
+            .bind(payment.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(payment) = payment else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            if order.paykit_request_state.as_deref() == Some("awaiting_seller_confirmation") {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let fallback_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
+            record_settlement_rail(&mut tx, row.id, observation, usdt, fallback_now).await?;
+            let lapsed_auction_hold = if payment.state == "awaiting_entitlement" {
+                crate::bitcoin_review::materialize_lapsed_auction_hold(
+                    &mut tx,
+                    keys,
+                    &order,
+                    || keys.clock.map_or(now, |clock| now.max(clock.now())),
+                )
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "auction hold check for {} failed: {:?}",
+                        row.id,
+                        std::mem::discriminant(&error)
+                    )
+                })?
+            } else {
+                false
+            };
+            let fallback_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
+            if payment.state == "expired" || lapsed_auction_hold {
+                if !resolution_pins_present {
+                    tx.rollback().await?;
+                    tracing::error!(
+                        order_id = %row.id,
+                        code = "paykit_resolution_pins_missing",
+                        "blocked late paykit manual-review entry for an unpinned legacy order"
+                    );
+                    return Ok(false);
+                }
+                let amount_mismatch =
+                    !amount_matched || observed_differs_from_offer(&order, observation);
+                match Box::pin(apply_late_money(
+                    &mut tx,
+                    keys,
+                    &payment,
+                    &order,
+                    amount_mismatch,
+                    order.seller_confirms_paykit_payment(),
+                    row.id,
+                    &row.buyer_pubky,
+                    fallback_now,
+                ))
+                .await
+                {
+                    Ok(outcome) => {
+                        let processed_at = outcome.processed_at();
+                        sqlx::query(
+                            "UPDATE orders SET paykit_request_state = 'confirmed', \
+                             paykit_seller_confirmation_entered_at = NULL, \
+                             paykit_seller_confirmation_deadline = NULL, \
+                             paykit_observation = $3, updated_at = $2 \
+                             WHERE id = $1",
+                        )
+                        .bind(row.id)
+                        .bind(processed_at)
+                        .bind(crate::bitcoin_review::observation_json(
+                            "confirmed",
+                            amount_matched,
+                            observation,
+                            processed_at,
+                            false,
+                        ))
+                        .execute(&mut *tx)
+                        .await?;
+                        freeze_paykit_observation(&mut tx, row.id, observation.observed_sats)
+                            .await?;
+                        tx.commit().await?;
+                        tracing::warn!(
+                            order_id = %row.id,
+                            ?outcome,
+                            "paykit payment expired before manual-review fallback; applied late-money fork"
+                        );
+                        return Ok(true);
+                    }
+                    Err(error) => {
+                        tx.rollback().await?;
+                        anyhow::bail!(
+                            "late paykit fallback for {} failed: {:?}",
+                            row.id,
+                            std::mem::discriminant(&error)
+                        );
+                    }
+                }
+            }
+            if payment.state != "awaiting_entitlement" {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let review_now = keys
+                .clock
+                .map_or(fallback_now, |clock| fallback_now.max(clock.now()));
             let updated: Option<(i64,)> = sqlx::query_as(
                 "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
                  manual_review_entered_at = $2, updated_at = $2 \

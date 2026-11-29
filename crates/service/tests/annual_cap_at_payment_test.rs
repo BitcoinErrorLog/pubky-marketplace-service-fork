@@ -1225,3 +1225,491 @@ async fn late_money_non_completion_after_advisory_lock_propagates_post_lock_time
         "released attempt closure must use LateMoneyOutcome::processed_at matching refund_required"
     );
 }
+
+async fn wait_for_advisory_waiter_blocked_by(pool: &PgPool, blocker_pid: i32) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() \
+               AND $1 = ANY(pg_blocking_pids(pid)) \
+               AND wait_event_type = 'Lock' \
+               AND wait_event = 'advisory'",
+        )
+        .bind(blocker_pid)
+        .fetch_one(pool)
+        .await
+        .expect("query pg_stat_activity blocking pids");
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for advisory lock waiter blocked by pid {blocker_pid}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn setup_paypal_order_at_annual_cap(
+    pool: PgPool,
+) -> (
+    Fixture,
+    common::FakePaypalIpn,
+    TestActor,
+    String,
+    String,
+    Vec<u8>,
+) {
+    let mut config = Config::for_tests();
+    config.eu_fence_enabled = true;
+    let (app, paykit, ipn) = test_app_with_payments_config(pool.clone(), config).await;
+    let homeserver = spawn_fake_homeserver().await;
+    let app = with_shop_homeserver(app, &homeserver);
+    seed_eur(&app.pool, app.clock.now()).await;
+    let seller = new_actor(&app).await;
+    homeserver.put_shop_record(&seller.pubky, shop_record(&seller, "DE", None));
+
+    let (status, body) = execute(
+        &app,
+        &seller.token,
+        &register_sat_command(&seller.pubky, 100),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register sat: {body}");
+    let mut reg_usd = common::register_command(&seller.pubky, 5);
+    reg_usd["command_id"] = json!(Uuid::new_v4().to_string());
+    reg_usd["aggregate_id"] = json!(format!("listing:{}_boots_usd", seller.pubky));
+    reg_usd["payload"]["listing_id"] = json!("boots_usd");
+    let (status, body) = execute(&app, &seller.token, &reg_usd).await;
+    assert_eq!(status, StatusCode::OK, "register usd: {body}");
+
+    let (status, body) = send(
+        app.router.clone(),
+        "PUT",
+        "/v0/sellers/me/payment-config",
+        Some(&seller.token),
+        &json!({ "bitcoin_enabled": true, "paypal_merchant_email": "merchant@example.com" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "payment config: {body}");
+    paykit.set_claimed(&seller.pubky);
+    paykit.set_allocation_mode("exclusive");
+
+    let fx = Fixture {
+        app,
+        paykit,
+        seller,
+        buyer_country: "DE",
+        homeserver,
+        shop_country: "DE",
+    };
+
+    paid_sales(&fx, 28).await;
+    let twenty_ninth = placed(&fx, 301).await;
+
+    let paypal_buyer = new_actor(&fx.app).await;
+    let mut usd_checkout =
+        checkout_command_with_id(&fx.seller.pubky, &indexed_command_id(0x9400, 1));
+    usd_checkout["payload"]["lines"][0]["listing_aggregate_id"] =
+        json!(format!("listing:{}_boots_usd", fx.seller.pubky));
+    usd_checkout["payload"]["lines"][0]["expected_revision"] = json!(1);
+    usd_checkout["payload"]["buyer_country"] = json!("DE");
+    let (status, body) = execute(&fx.app, &paypal_buyer.token, &usd_checkout).await;
+    assert_eq!(status, StatusCode::OK, "usd checkout: {body}");
+    let paypal_order_id = body["result"]["orders"][0]["id"]
+        .as_str()
+        .expect("paypal order id")
+        .to_string();
+    let paypal_payment_id = body["result"]["payments"][0]["id"]
+        .as_str()
+        .expect("paypal payment id")
+        .to_string();
+
+    let (status, body) = send(
+        fx.app.router.clone(),
+        "POST",
+        &format!("/v0/orders/{paypal_order_id}/payment-method"),
+        Some(&paypal_buyer.token),
+        &json!({ "method": "paypal" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "paypal bind: {body}");
+
+    // Confirm the 29th sale so the seller is now AT the 29-sale annual limit
+    // while `paypal_order_id` remains `awaiting_entitlement` / `pending_payment`.
+    let twenty_ninth_ref = bind_ok(&fx, &twenty_ninth).await;
+    fx.paykit
+        .set_status(&twenty_ninth_ref, status_confirmed("exclusive", true, 2));
+    assert!(poll_now(&fx.app, fx.app.clock.now()).await >= 1);
+    assert_eq!(paid_events(&fx).await, 29);
+
+    let path = format!(
+        "{}/tests/fixtures/paypal_ipn/completed.ipn",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&path).expect("completed.ipn reads");
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in url::form_urlencoded::parse(text.trim_end().as_bytes()) {
+        let value = if v == "{{ORDER_ID}}" {
+            paypal_order_id.clone()
+        } else {
+            v.into_owned()
+        };
+        ser.append_pair(&k, &value);
+    }
+    let completed_body = ser.finish().into_bytes();
+    (
+        fx,
+        ipn,
+        paypal_buyer,
+        paypal_order_id,
+        paypal_payment_id,
+        completed_body,
+    )
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn fiat_fallback_routes_inter_tx_expired_payment_through_late_money_and_preserves_provenance(
+    pool: PgPool,
+) {
+    use marketplace_service::workers::expire_due_payment_windows;
+    // Deterministically race `expire_due_payment_windows` between `apply_fiat_paid`'s
+    // initial confirmation rollback (annual-cap refusal) and its fallback
+    // transaction acquiring locks:
+    // 1. Hold seller advisory lock 6381 so Tx 1 locks PayPal 6361 + payment +
+    //    order and blocks inside `recheck_at_payment`.
+    // 2. Queue `inter_tx_gate` behind Tx 1 on PayPal advisory lock 6361.
+    // 3. Release 6381 so Tx 1 hits annual cap and rolls back; `inter_tx_gate`
+    //    immediately wins 6361, deterministically pausing Tx 2 before it locks
+    //    `payments`.
+    // 4. Run `expire_due_payment_windows` to commit `awaiting_entitlement` to
+    //    `expired` plus order cancellation.
+    // 5. Advance the clock and release `inter_tx_gate`: Tx 2 must inspect the
+    //    fresh `expired` state, route through `apply_late_money` (still
+    //    enforcing the annual cap into `refund_required`), persist
+    //    `fiat_transaction_ref`, `fiat_verified_by = 'gateway'`, `paypal_txn_id`,
+    //    events, and notifications at post-lock time, and project `gateway-notified`.
+    let (fx, _ipn, paypal_buyer, paypal_order_id, paypal_payment_id, completed_body) =
+        setup_paypal_order_at_annual_cap(pool.clone()).await;
+
+    // Advance past `hold_expires_at` without sweeping yet so Tx 1 sees
+    // `awaiting_entitlement` while `expire_due_payment_windows` is ready to fire.
+    fx.app.clock.advance_seconds(7_300);
+    seed_eur(&pool, fx.app.clock.now()).await;
+
+    let mut cap_blocker = pool.begin().await.expect("cap blocker tx");
+    let cap_blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *cap_blocker)
+        .await
+        .expect("cap blocker pid");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 6381))")
+        .bind(&fx.seller.pubky)
+        .execute(&mut *cap_blocker)
+        .await
+        .expect("lock seller advisory lock 6381");
+
+    let ipn_router = fx.app.router.clone();
+    let ipn_task = tokio::spawn(async move {
+        common::send_bytes(ipn_router, "POST", "/v0/paypal/ipn", completed_body).await
+    });
+
+    // Wait until Tx 1 holds PayPal 6361 + payment + order and blocks on 6381.
+    wait_for_advisory_waiter_blocked_by(&pool, cap_blocker_pid).await;
+
+    // Queue `inter_tx_gate` directly behind Tx 1 on PayPal advisory lock 6361.
+    let gate_pool = pool.clone();
+    let (gate_ready_tx, gate_ready_rx) = tokio::sync::oneshot::channel::<i32>();
+    let (gate_release_tx, gate_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate_task = tokio::spawn(async move {
+        let mut gate_tx = gate_pool.begin().await.expect("gate tx");
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate_tx)
+            .await
+            .expect("gate pid");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 6361))")
+            .bind("7XP31449AB123456C")
+            .execute(&mut *gate_tx)
+            .await
+            .expect("gate acquires paypal advisory lock 6361");
+        let _ = gate_ready_tx.send(gate_pid);
+        let _ = gate_release_rx.await;
+        gate_tx.rollback().await.expect("gate releases 6361");
+    });
+
+    // Wait until `inter_tx_gate` is queued behind Tx 1 on PayPal 6361.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() \
+               AND wait_event_type = 'Lock' \
+               AND wait_event = 'advisory' \
+               AND query LIKE '%6361%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("check gate queued on 6361");
+        if queued > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for gate to queue on 6361"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Release seller lock 6381: Tx 1 fails annual cap, rolls back, and hands
+    // 6361 directly to `inter_tx_gate`; Tx 2 then blocks on `inter_tx_gate`.
+    cap_blocker.rollback().await.expect("release seller 6381");
+    let gate_pid = gate_ready_rx.await.expect("gate acquired 6361");
+    wait_for_advisory_waiter_blocked_by(&pool, gate_pid).await;
+
+    // Expire the payment and cancel the order right in the inter-tx window.
+    let expired = expire_due_payment_windows(&fx.app.state, fx.app.clock.now())
+        .await
+        .expect("expire_due_payment_windows runs");
+    assert_eq!(expired, 1);
+    let pre_fallback_state: (String, String) = sqlx::query_as(
+        "SELECT o.state, p.state FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1::uuid",
+    )
+    .bind(&paypal_order_id)
+    .fetch_one(&pool)
+    .await
+    .expect("expired state before fallback");
+    assert_eq!(pre_fallback_state, ("cancelled".into(), "expired".into()));
+
+    // Advance clock before unblocking Tx 2 so post-lock timestamps are distinct.
+    fx.app.clock.advance_seconds(300);
+    let post_fallback_now = fx.app.clock.now();
+    seed_eur(&pool, post_fallback_now).await;
+    let _ = gate_release_tx.send(());
+    gate_task.await.expect("gate task joins");
+
+    let (status, _) = ipn_task.await.expect("ipn task joins");
+    assert_eq!(status, StatusCode::OK, "fallback IPN handled cleanly");
+
+    #[derive(sqlx::FromRow)]
+    struct FallbackFiatState {
+        order_state: String,
+        payment_state: String,
+        review_reason: Option<String>,
+        manual_review_entered_at: Option<DateTime<Utc>>,
+        paypal_txn_id: Option<String>,
+        fiat_transaction_ref: Option<String>,
+        fiat_verified_by: Option<String>,
+    }
+    let state_row: FallbackFiatState = sqlx::query_as(
+        "SELECT o.state AS order_state, p.state AS payment_state, \
+                p.review_reason, p.manual_review_entered_at, \
+                o.paypal_txn_id, o.fiat_transaction_ref, o.fiat_verified_by \
+         FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1::uuid",
+    )
+    .bind(&paypal_order_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fallback late-money state");
+    assert_eq!(state_row.order_state, "cancelled");
+    assert_eq!(state_row.payment_state, "manual_review");
+    assert_eq!(state_row.review_reason.as_deref(), Some("refund_required"));
+    assert_eq!(state_row.manual_review_entered_at, Some(post_fallback_now));
+    assert_eq!(
+        state_row.paypal_txn_id.as_deref(),
+        Some("7XP31449AB123456C")
+    );
+    assert_eq!(
+        state_row.fiat_transaction_ref.as_deref(),
+        Some("7XP31449AB123456C")
+    );
+    assert_eq!(state_row.fiat_verified_by.as_deref(), Some("gateway"));
+
+    let receipt_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM receipts WHERE order_id = $1::uuid")
+            .bind(&paypal_order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("receipt count");
+    assert_eq!(receipt_count, 0, "annual cap must not be bypassed");
+
+    let review_event_at: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT occurred_at FROM events \
+         WHERE aggregate_id = $1 AND kind = 'payment.manual_review' \
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(format!("payment:{paypal_payment_id}"))
+    .fetch_one(&pool)
+    .await
+    .expect("payment.manual_review event");
+    assert_eq!(review_event_at, post_fallback_now);
+
+    let notif_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox \
+         WHERE kind = 'notification.payment_refund_required' \
+           AND payload->>'aggregate_id' = $1 \
+           AND created_at = $2",
+    )
+    .bind(format!("order:{paypal_order_id}"))
+    .bind(post_fallback_now)
+    .fetch_one(&pool)
+    .await
+    .expect("refund notification count");
+    assert_eq!(notif_count, 2, "buyer and seller both notified");
+
+    let (view_status, view) = send(
+        fx.app.router.clone(),
+        "GET",
+        &format!("/v1/orders/{paypal_order_id}"),
+        Some(&paypal_buyer.token),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(view_status, StatusCode::OK, "order projection: {view}");
+    assert_eq!(view["fiat_verification"], json!("gateway-notified"));
+    assert_eq!(view["fiat_transaction_ref"], json!("7XP31449AB123456C"));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn fiat_fallback_concurrent_seller_confirmation_preserves_seller_provenance(pool: PgPool) {
+    // Pause IPN Tx 2 on PayPal advisory lock 6361 after Tx 1 rolls back on the
+    // annual cap, roll into the next calendar year so seller confirmation can
+    // legitimately win `awaiting_entitlement` to `confirmed`, then unblock IPN
+    // Tx 2: it must settle `paypal_txn_id` idempotently WITHOUT overwriting
+    // `fiat_verified_by = 'seller'` or `fiat_verification = 'seller-attested'`.
+    let (fx, _ipn, paypal_buyer, paypal_order_id, _paypal_payment_id, completed_body) =
+        setup_paypal_order_at_annual_cap(pool.clone()).await;
+
+    let mut cap_blocker = pool.begin().await.expect("cap blocker tx");
+    let cap_blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *cap_blocker)
+        .await
+        .expect("cap blocker pid");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 6381))")
+        .bind(&fx.seller.pubky)
+        .execute(&mut *cap_blocker)
+        .await
+        .expect("lock seller advisory lock 6381");
+
+    let ipn_router = fx.app.router.clone();
+    let ipn_task = tokio::spawn(async move {
+        common::send_bytes(ipn_router, "POST", "/v0/paypal/ipn", completed_body).await
+    });
+
+    wait_for_advisory_waiter_blocked_by(&pool, cap_blocker_pid).await;
+
+    let gate_pool = pool.clone();
+    let (gate_ready_tx, gate_ready_rx) = tokio::sync::oneshot::channel::<i32>();
+    let (gate_release_tx, gate_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate_task = tokio::spawn(async move {
+        let mut gate_tx = gate_pool.begin().await.expect("gate tx");
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate_tx)
+            .await
+            .expect("gate pid");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 6361))")
+            .bind("7XP31449AB123456C")
+            .execute(&mut *gate_tx)
+            .await
+            .expect("gate acquires paypal advisory lock 6361");
+        let _ = gate_ready_tx.send(gate_pid);
+        let _ = gate_release_rx.await;
+        gate_tx.rollback().await.expect("gate releases 6361");
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() \
+               AND wait_event_type = 'Lock' \
+               AND wait_event = 'advisory' \
+               AND query LIKE '%6361%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("check gate queued on 6361");
+        if queued > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for gate to queue on 6361"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    cap_blocker.rollback().await.expect("release seller 6381");
+    let gate_pid = gate_ready_rx.await.expect("gate acquired 6361");
+    wait_for_advisory_waiter_blocked_by(&pool, gate_pid).await;
+
+    // Advance into the next calendar year so the seller's concurrent
+    // confirmation succeeds while IPN Tx 2 is paused on PayPal lock 6361.
+    let next_year = DateTime::parse_from_rfc3339("2027-01-02T00:00:00Z")
+        .expect("next year timestamp")
+        .with_timezone(&Utc);
+    sqlx::query("UPDATE auth_sessions SET expires_at = $1 WHERE pubky IN ($2, $3)")
+        .bind(next_year + chrono::Duration::days(1))
+        .bind(&fx.seller.pubky)
+        .bind(&paypal_buyer.pubky)
+        .execute(&pool)
+        .await
+        .expect("extend test sessions across year boundary");
+    fx.app.clock.set(next_year);
+    seed_eur(&pool, next_year).await;
+
+    let (confirm_status, confirm_body) = send(
+        fx.app.router.clone(),
+        "POST",
+        &format!("/v0/orders/{paypal_order_id}/fiat/confirm-received"),
+        Some(&fx.seller.token),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(
+        confirm_status,
+        StatusCode::OK,
+        "seller confirm: {confirm_body}"
+    );
+
+    let _ = gate_release_tx.send(());
+    gate_task.await.expect("gate task joins");
+    let (ipn_status, _) = ipn_task.await.expect("ipn task joins");
+    assert_eq!(ipn_status, StatusCode::OK, "duplicate IPN handled cleanly");
+
+    let (o_state, p_state, txn_id, verified_by): (String, String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT o.state, p.state, o.paypal_txn_id, o.fiat_verified_by \
+             FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1::uuid",
+        )
+        .bind(&paypal_order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("seller-confirmed order state");
+    assert_eq!(o_state, "paid");
+    assert_eq!(p_state, "confirmed");
+    assert_eq!(txn_id.as_deref(), Some("7XP31449AB123456C"));
+    assert_eq!(
+        verified_by.as_deref(),
+        Some("seller"),
+        "fallback duplicate handling must not overwrite seller provenance"
+    );
+
+    let receipt_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM receipts WHERE order_id = $1::uuid")
+            .bind(&paypal_order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("receipt count");
+    assert_eq!(receipt_count, 1);
+
+    let (view_status, view) = send(
+        fx.app.router.clone(),
+        "GET",
+        &format!("/v1/orders/{paypal_order_id}"),
+        Some(&paypal_buyer.token),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(view_status, StatusCode::OK, "order projection: {view}");
+    assert_eq!(view["fiat_verification"], json!("seller-attested"));
+}

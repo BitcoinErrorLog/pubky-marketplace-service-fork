@@ -3474,68 +3474,21 @@ async fn apply_fiat_paid(
     let now = state.clock.now().max(now);
     if payment.state == "expired" || lapsed_auction_hold {
         let command_id = Uuid::new_v4();
-        match Box::pin(apply_late_money(
-            &mut tx,
-            state.confirm_keys(),
+        return apply_late_fiat_settlement(
+            tx,
+            state,
+            actor,
+            order_id,
             &payment,
             &order,
-            false,
-            false,
+            transaction_ref,
+            verified_by,
+            gateway,
+            release_digital,
             command_id,
-            actor,
             now,
-        ))
-        .await
-        {
-            Ok(outcome) => {
-                let settled_at = outcome.processed_at();
-                record_fiat_provenance(&mut tx, order_id, transaction_ref, verified_by).await?;
-                settle_gateway(&mut tx, state, order_id, gateway, settled_at).await?;
-                let Some(order) = fetch_order_for_update(&mut tx, order_id)
-                    .await
-                    .map_err(|error| internal("late fiat order re-read", &error))?
-                else {
-                    return Err(method_error(
-                        ErrorCode::NotFound,
-                        "order_not_found",
-                        "The order was not found.",
-                    ));
-                };
-                // A late order the confirmation paid releases like an on-time
-                // one; any other outcome leaves nothing waiting for release.
-                let order = if release_digital {
-                    crate::handlers::digital_manual::release_with_confirmation(
-                        &mut tx, order, actor, settled_at,
-                    )
-                    .await
-                    .map_err(|error| internal("digital release", &error))?
-                } else {
-                    order
-                };
-                let response = order_response(&mut tx, &order, "", json!({ "verified": true }))
-                    .await
-                    .map_err(|error| internal("order projection", &error))?;
-                tx.commit()
-                    .await
-                    .map_err(|error| internal("late fiat commit", &error))?;
-                tracing::warn!(
-                    order_id = %order_id,
-                    "applied late-money fork for fiat settlement after expiry"
-                );
-                return Ok(response);
-            }
-            Err(ResolutionFailure::Internal(context, error)) => {
-                let _ = tx.rollback().await;
-                return Err(internal(&context, &error));
-            }
-            Err(other) => {
-                let _ = tx.rollback().await;
-                return Err(internal(
-                    "late fiat settlement",
-                    &format!("{:?}", std::mem::discriminant(&other)),
-                ));
-            }
-        }
+        )
+        .await;
     }
     if payment.state != "awaiting_entitlement" {
         // Already confirmed (or under review): a duplicate verification has
@@ -3687,71 +3640,28 @@ async fn apply_fiat_paid(
             // downstream inventory locks inside `confirm_order`: materialize
             // the lapse once and route through `apply_late_money` identically
             // to an already-swept reservation, keeping durable gateway facts.
-            match Box::pin(apply_late_money(
-                &mut tx,
-                state.confirm_keys(),
+            apply_late_fiat_settlement(
+                tx,
+                state,
+                actor,
+                order_id,
                 &payment,
                 &order_for_refund,
-                false,
-                false,
+                transaction_ref,
+                verified_by,
+                gateway,
+                release_digital,
                 command_id,
-                actor,
                 now,
-            ))
+            )
             .await
-            {
-                Ok(outcome) => {
-                    let settled_at = outcome.processed_at();
-                    settle_gateway(&mut tx, state, order_id, gateway, settled_at).await?;
-                    let Some(order) = fetch_order_for_update(&mut tx, order_id)
-                        .await
-                        .map_err(|error| internal("expired auction order re-read", &error))?
-                    else {
-                        return Err(method_error(
-                            ErrorCode::NotFound,
-                            "order_not_found",
-                            "The order was not found.",
-                        ));
-                    };
-                    let order = if release_digital {
-                        crate::handlers::digital_manual::release_with_confirmation(
-                            &mut tx, order, actor, settled_at,
-                        )
-                        .await
-                        .map_err(|error| internal("digital release", &error))?
-                    } else {
-                        order
-                    };
-                    let response = order_response(&mut tx, &order, "", json!({ "verified": true }))
-                        .await
-                        .map_err(|error| internal("order projection", &error))?;
-                    tx.commit()
-                        .await
-                        .map_err(|error| internal("expired auction late commit", &error))?;
-                    tracing::warn!(
-                        order_id = %order_id,
-                        ?outcome,
-                        "verified fiat payment crossed auction reservation expiry; applied late-money fork"
-                    );
-                    Ok(response)
-                }
-                Err(ResolutionFailure::Internal(context, error)) => {
-                    let _ = tx.rollback().await;
-                    Err(internal(&context, &error))
-                }
-                Err(other) => {
-                    let _ = tx.rollback().await;
-                    Err(internal(
-                        "expired auction late settlement",
-                        &format!("{:?}", std::mem::discriminant(&other)),
-                    ))
-                }
-            }
         }
         Err(failure) => {
             // The money is real but the order can no longer confirm (e.g. an
-            // annual cap refusal): retain the fact under manual review,
-            // exactly like the Locks worker.
+            // annual cap refusal): roll back the confirmation attempt and
+            // re-read fresh locked payment/order state before deciding how to
+            // record the payment. Between rollback and lock acquisition, the
+            // payment window may expire or a concurrent confirmation may win.
             tx.rollback()
                 .await
                 .map_err(|error| internal("fiat confirmation rollback", &error))?;
@@ -3770,10 +3680,17 @@ async fn apply_fiat_paid(
                     .await
                     .map_err(|error| internal("paypal payment lock", &error))?;
             }
-            fetch_payment_for_order_update(&mut tx, order_id)
+            let payment = fetch_payment_for_order_update(&mut tx, order_id)
                 .await
-                .map_err(|error| internal("payment lookup", &error))?;
-            let _order = fetch_order_for_update(&mut tx, order_id)
+                .map_err(|error| internal("payment lookup", &error))?
+                .ok_or_else(|| {
+                    method_error(
+                        ErrorCode::NotFound,
+                        "order_not_found",
+                        "The order was not found.",
+                    )
+                })?;
+            let order = fetch_order_for_update(&mut tx, order_id)
                 .await
                 .map_err(|error| internal("order lookup", &error))?
                 .ok_or_else(|| {
@@ -3783,33 +3700,83 @@ async fn apply_fiat_paid(
                         "The order was not found.",
                     )
                 })?;
-            let review_now = state.clock.now();
-            let updated: Option<(i64,)> = sqlx::query_as(
-                "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
-                 manual_review_entered_at = $3, updated_at = $3 \
-                 WHERE id = $1 AND state = $2 RETURNING revision",
-            )
-            .bind(payment.id)
-            .bind("awaiting_entitlement")
-            .bind(review_now)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| internal("manual review update", &error))?;
-            if let Some((revision,)) = updated {
-                record_fiat_provenance(&mut tx, order_id, transaction_ref, verified_by).await?;
-                insert_event(
+            if verified_by == "seller"
+                && order.receipt_id.is_none()
+                && (order.external_refund.is_some() || order.payment_reversed_at.is_some())
+            {
+                let _ = tx.rollback().await;
+                return Err(method_error(
+                    ErrorCode::InvalidState,
+                    "payment_taken_back",
+                    "PayPal reports this payment refunded or reversed, so it cannot be confirmed as received.",
+                ));
+            }
+            let lapsed_auction_hold = payment.state == "awaiting_entitlement"
+                && crate::bitcoin_review::materialize_lapsed_auction_hold(
                     &mut tx,
-                    command_id,
-                    &ids::payment_aggregate_id(payment.id),
-                    revision,
-                    actor,
-                    "payment.manual_review",
-                    review_now,
+                    state.confirm_keys(),
+                    &order,
+                    || state.clock.now().max(now),
                 )
                 .await
-                .map_err(|error| internal("manual review event", &error))?;
+                .map_err(|error| {
+                    internal(
+                        "auction hold check",
+                        &format!("{:?}", std::mem::discriminant(&error)),
+                    )
+                })?;
+            let fallback_now = state.clock.now().max(now);
+            if payment.state == "expired" || lapsed_auction_hold {
+                return apply_late_fiat_settlement(
+                    tx,
+                    state,
+                    actor,
+                    order_id,
+                    &payment,
+                    &order,
+                    transaction_ref,
+                    verified_by,
+                    gateway,
+                    release_digital,
+                    command_id,
+                    fallback_now,
+                )
+                .await;
             }
-            settle_gateway(&mut tx, state, order_id, gateway, review_now).await?;
+            if payment.state == "awaiting_entitlement" {
+                let review_now = state.clock.now().max(fallback_now);
+                let updated: Option<(i64,)> = sqlx::query_as(
+                    "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
+                     manual_review_entered_at = $3, updated_at = $3 \
+                     WHERE id = $1 AND state = $2 RETURNING revision",
+                )
+                .bind(payment.id)
+                .bind("awaiting_entitlement")
+                .bind(review_now)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|error| internal("manual review update", &error))?;
+                if let Some((revision,)) = updated {
+                    record_fiat_provenance(&mut tx, order_id, transaction_ref, verified_by).await?;
+                    insert_event(
+                        &mut tx,
+                        command_id,
+                        &ids::payment_aggregate_id(payment.id),
+                        revision,
+                        actor,
+                        "payment.manual_review",
+                        review_now,
+                    )
+                    .await
+                    .map_err(|error| internal("manual review event", &error))?;
+                }
+                settle_gateway(&mut tx, state, order_id, gateway, review_now).await?;
+            } else {
+                // Already confirmed, under review, or resolved concurrently:
+                // keep duplicate handling idempotent without overwriting
+                // existing verification provenance (such as seller-attested).
+                settle_gateway(&mut tx, state, order_id, gateway, fallback_now).await?;
+            }
             let order = fetch_order_for_update(&mut tx, order_id)
                 .await
                 .map_err(|error| internal("manual review order re-read", &error))?
@@ -3827,6 +3794,86 @@ async fn apply_fiat_paid(
                 .await
                 .map_err(|error| internal("manual review commit", &error))?;
             Ok(response)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_late_fiat_settlement(
+    mut tx: Transaction<'_, Postgres>,
+    state: &AppState,
+    actor: &str,
+    order_id: Uuid,
+    payment: &PaymentRow,
+    order: &OrderRow,
+    transaction_ref: Option<&str>,
+    verified_by: &str,
+    gateway: Option<&paypal_refund::GatewayPayment<'_>>,
+    release_digital: bool,
+    command_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Response, Response> {
+    match Box::pin(apply_late_money(
+        &mut tx,
+        state.confirm_keys(),
+        payment,
+        order,
+        false,
+        false,
+        command_id,
+        actor,
+        now,
+    ))
+    .await
+    {
+        Ok(outcome) => {
+            let settled_at = outcome.processed_at();
+            record_fiat_provenance(&mut tx, order_id, transaction_ref, verified_by).await?;
+            settle_gateway(&mut tx, state, order_id, gateway, settled_at).await?;
+            let Some(order) = fetch_order_for_update(&mut tx, order_id)
+                .await
+                .map_err(|error| internal("late fiat order re-read", &error))?
+            else {
+                return Err(method_error(
+                    ErrorCode::NotFound,
+                    "order_not_found",
+                    "The order was not found.",
+                ));
+            };
+            // A late order the confirmation paid releases like an on-time
+            // one; any other outcome leaves nothing waiting for release.
+            let order = if release_digital {
+                crate::handlers::digital_manual::release_with_confirmation(
+                    &mut tx, order, actor, settled_at,
+                )
+                .await
+                .map_err(|error| internal("digital release", &error))?
+            } else {
+                order
+            };
+            let response = order_response(&mut tx, &order, "", json!({ "verified": true }))
+                .await
+                .map_err(|error| internal("order projection", &error))?;
+            tx.commit()
+                .await
+                .map_err(|error| internal("late fiat commit", &error))?;
+            tracing::warn!(
+                order_id = %order_id,
+                ?outcome,
+                "applied late-money fork for fiat settlement after expiry"
+            );
+            Ok(response)
+        }
+        Err(ResolutionFailure::Internal(context, error)) => {
+            let _ = tx.rollback().await;
+            Err(internal(&context, &error))
+        }
+        Err(other) => {
+            let _ = tx.rollback().await;
+            Err(internal(
+                "late fiat settlement",
+                &format!("{:?}", std::mem::discriminant(&other)),
+            ))
         }
     }
 }
