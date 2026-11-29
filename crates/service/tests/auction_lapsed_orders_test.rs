@@ -383,6 +383,8 @@ async fn bound_paypal_auction(app: &TestApp) -> (Auction, String) {
     )
 }
 
+const PAYPAL_TXN_ID: &str = "7XP31449AB123456C";
+
 async fn post_ipn(app: &TestApp, auction: &Auction, gross: &str) {
     let (status, _) = send_bytes(
         app.router.clone(),
@@ -392,6 +394,33 @@ async fn post_ipn(app: &TestApp, auction: &Auction, gross: &str) {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+async fn assert_gateway_fiat_provenance(app: &TestApp, auction: &Auction, expected_txn_id: &str) {
+    let (paypal_txn_id, fiat_ref, verified_by): (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT paypal_txn_id, fiat_transaction_ref, fiat_verified_by \
+             FROM orders WHERE id = $1",
+        )
+        .bind(auction.order_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("fiat provenance columns");
+    assert_eq!(paypal_txn_id.as_deref(), Some(expected_txn_id));
+    assert_eq!(fiat_ref.as_deref(), Some(expected_txn_id));
+    assert_eq!(verified_by.as_deref(), Some("gateway"));
+
+    let (status, view) = send(
+        app.router.clone(),
+        "GET",
+        &format!("/v1/orders/{}", auction.order_id),
+        Some(&auction.winner.token),
+        &serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "order projection failed: {view}");
+    assert_eq!(view["fiat_verification"], json!("gateway-notified"));
+    assert_eq!(view["fiat_transaction_ref"], json!(expected_txn_id));
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -418,6 +447,7 @@ async fn paypal_money_after_the_cancel_completes_the_auction_order_once(pool: Pg
         &reservation_status(&pool, &auction).await,
         receipts(&pool, &auction).await,
     );
+    assert_gateway_fiat_provenance(&app, &auction, PAYPAL_TXN_ID).await;
 
     post_ipn(&app, &auction, &gross).await;
     assert_eq!(
@@ -443,6 +473,7 @@ async fn on_time_paypal_money_seen_after_the_reservation_sweep_keeps_the_unit(po
         &reservation_status(&pool, &auction).await,
         receipts(&pool, &auction).await,
     );
+    assert_gateway_fiat_provenance(&app, &auction, PAYPAL_TXN_ID).await;
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -460,6 +491,7 @@ async fn on_time_paypal_money_for_a_unit_that_was_re_listed_names_refund_require
     assert_eq!(review_reason.as_deref(), Some("refund_required"));
     assert_eq!(receipts(&pool, &auction).await, 0);
     assert_no_reservation_left_over(&pool, &auction, after).await;
+    assert_gateway_fiat_provenance(&app, &auction, PAYPAL_TXN_ID).await;
 
     post_ipn(&app, &auction, &gross).await;
     assert_eq!(
@@ -637,13 +669,7 @@ async fn expired_unswept_reacquirable_auction_reservation_routes_paypal_through_
             .expect("subsequent sweep"),
         0
     );
-    let txn_id: Option<String> =
-        sqlx::query_scalar("SELECT paypal_txn_id FROM orders WHERE id = $1")
-            .bind(fiat_auction.order_id)
-            .fetch_one(&pool)
-            .await
-            .expect("paypal_txn_id");
-    assert_eq!(txn_id.as_deref(), Some("7XP31449AB123456C"));
+    assert_gateway_fiat_provenance(&fiat_app, &fiat_auction, PAYPAL_TXN_ID).await;
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -766,16 +792,14 @@ async fn expired_unswept_unreacquirable_auction_reservation_routes_paypal_to_ref
             .expect("subsequent sweep"),
         0
     );
-    let (txn_id, entered_at): (Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
-        "SELECT o.paypal_txn_id, p.manual_review_entered_at \
-         FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1",
-    )
-    .bind(fiat_auction.order_id)
-    .fetch_one(&pool)
-    .await
-    .expect("fiat gateway facts");
-    assert_eq!(txn_id.as_deref(), Some("7XP31449AB123456C"));
+    let entered_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT manual_review_entered_at FROM payments WHERE order_id = $1")
+            .bind(fiat_auction.order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fiat manual_review_entered_at");
     assert_eq!(entered_at, Some(fiat_after));
+    assert_gateway_fiat_provenance(&fiat_app, &fiat_auction, PAYPAL_TXN_ID).await;
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -1122,16 +1146,14 @@ async fn auction_reservation_lock_wait_crossing_expiry_routes_reacquirable_paypa
             .expect("sweep after fiat lock-crossing late confirm"),
         0
     );
-    let (txn_id, payment_updated_at): (Option<String>, DateTime<Utc>) = sqlx::query_as(
-        "SELECT o.paypal_txn_id, p.updated_at \
-         FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1",
-    )
-    .bind(fiat_auction.order_id)
-    .fetch_one(&pool)
-    .await
-    .expect("fiat post-lock facts");
-    assert_eq!(txn_id.as_deref(), Some("7XP31449AB123456C"));
+    let payment_updated_at: DateTime<Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM payments WHERE order_id = $1")
+            .bind(fiat_auction.order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fiat payment updated_at");
     assert_eq!(payment_updated_at, fiat_post_lock_now);
+    assert_gateway_fiat_provenance(&fiat_app, &fiat_auction, PAYPAL_TXN_ID).await;
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -1193,16 +1215,14 @@ async fn auction_reservation_lock_wait_crossing_expiry_routes_unreacquirable_pay
             .expect("sweep after fiat lock-crossing expiry"),
         0
     );
-    let (txn_id, entered_at): (Option<String>, Option<DateTime<Utc>>) = sqlx::query_as(
-        "SELECT o.paypal_txn_id, p.manual_review_entered_at \
-         FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1",
-    )
-    .bind(fiat_auction.order_id)
-    .fetch_one(&pool)
-    .await
-    .expect("fiat post-lock gateway facts");
-    assert_eq!(txn_id.as_deref(), Some("7XP31449AB123456C"));
+    let entered_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT manual_review_entered_at FROM payments WHERE order_id = $1")
+            .bind(fiat_auction.order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fiat post-lock manual_review_entered_at");
     assert_eq!(entered_at, Some(fiat_post_lock_now));
+    assert_gateway_fiat_provenance(&fiat_app, &fiat_auction, PAYPAL_TXN_ID).await;
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

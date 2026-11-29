@@ -3489,6 +3489,8 @@ async fn apply_fiat_paid(
         {
             Ok(outcome) => {
                 let settled_at = outcome.processed_at();
+                record_fiat_provenance(&mut tx, order_id, transaction_ref, verified_by).await?;
+                settle_gateway(&mut tx, state, order_id, gateway, settled_at).await?;
                 let Some(order) = fetch_order_for_update(&mut tx, order_id)
                     .await
                     .map_err(|error| internal("late fiat order re-read", &error))?
@@ -3499,7 +3501,6 @@ async fn apply_fiat_paid(
                         "The order was not found.",
                     ));
                 };
-                settle_gateway(&mut tx, state, order_id, gateway, settled_at).await?;
                 // A late order the confirmation paid releases like an on-time
                 // one; any other outcome leaves nothing waiting for release.
                 let order = if release_digital {
@@ -3548,20 +3549,7 @@ async fn apply_fiat_paid(
             .map_err(|error| internal("fiat confirmation commit", &error))?;
         return Ok(response);
     }
-    if let Some(reference) = transaction_ref {
-        sqlx::query("UPDATE orders SET fiat_transaction_ref = $2 WHERE id = $1")
-            .bind(order.id)
-            .bind(reference)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| internal("transaction reference update", &error))?;
-    }
-    sqlx::query("UPDATE orders SET fiat_verified_by = $2 WHERE id = $1")
-        .bind(order.id)
-        .bind(verified_by)
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| internal("verification provenance update", &error))?;
+    record_fiat_provenance(&mut tx, order.id, transaction_ref, verified_by).await?;
     let command_id = Uuid::new_v4();
     // A digital order the seller can no longer deliver never takes a
     // receipt: the payment routes to a seller refund (§6 D3).
@@ -3714,6 +3702,7 @@ async fn apply_fiat_paid(
             {
                 Ok(outcome) => {
                     let settled_at = outcome.processed_at();
+                    settle_gateway(&mut tx, state, order_id, gateway, settled_at).await?;
                     let Some(order) = fetch_order_for_update(&mut tx, order_id)
                         .await
                         .map_err(|error| internal("expired auction order re-read", &error))?
@@ -3724,7 +3713,6 @@ async fn apply_fiat_paid(
                             "The order was not found.",
                         ));
                     };
-                    settle_gateway(&mut tx, state, order_id, gateway, settled_at).await?;
                     let order = if release_digital {
                         crate::handlers::digital_manual::release_with_confirmation(
                             &mut tx, order, actor, settled_at,
@@ -3785,7 +3773,7 @@ async fn apply_fiat_paid(
             fetch_payment_for_order_update(&mut tx, order_id)
                 .await
                 .map_err(|error| internal("payment lookup", &error))?;
-            let order = fetch_order_for_update(&mut tx, order_id)
+            let _order = fetch_order_for_update(&mut tx, order_id)
                 .await
                 .map_err(|error| internal("order lookup", &error))?
                 .ok_or_else(|| {
@@ -3808,6 +3796,7 @@ async fn apply_fiat_paid(
             .await
             .map_err(|error| internal("manual review update", &error))?;
             if let Some((revision,)) = updated {
+                record_fiat_provenance(&mut tx, order_id, transaction_ref, verified_by).await?;
                 insert_event(
                     &mut tx,
                     command_id,
@@ -3821,6 +3810,16 @@ async fn apply_fiat_paid(
                 .map_err(|error| internal("manual review event", &error))?;
             }
             settle_gateway(&mut tx, state, order_id, gateway, review_now).await?;
+            let order = fetch_order_for_update(&mut tx, order_id)
+                .await
+                .map_err(|error| internal("manual review order re-read", &error))?
+                .ok_or_else(|| {
+                    method_error(
+                        ErrorCode::NotFound,
+                        "order_not_found",
+                        "The order was not found.",
+                    )
+                })?;
             let response = order_response(&mut tx, &order, "", json!({ "verified": true }))
                 .await
                 .map_err(|error| internal("order projection", &error))?;
@@ -3830,6 +3829,27 @@ async fn apply_fiat_paid(
             Ok(response)
         }
     }
+}
+
+async fn record_fiat_provenance(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    transaction_ref: Option<&str>,
+    verified_by: &str,
+) -> Result<(), Response> {
+    sqlx::query(
+        "UPDATE orders SET \
+         fiat_transaction_ref = COALESCE($2, fiat_transaction_ref), \
+         fiat_verified_by = $3 \
+         WHERE id = $1",
+    )
+    .bind(order_id)
+    .bind(transaction_ref)
+    .bind(verified_by)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| internal("verification provenance update", &error))?;
+    Ok(())
 }
 
 async fn settle_gateway(
