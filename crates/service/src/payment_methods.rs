@@ -1655,6 +1655,19 @@ pub async fn bind_payment_method(
     headers: axum::http::HeaderMap,
     Json(body): Json<BindPaymentMethodBody>,
 ) -> Response {
+    Box::pin(bind_payment_method_inner(
+        state, actor, order_id, headers, body,
+    ))
+    .await
+}
+
+async fn bind_payment_method_inner(
+    state: AppState,
+    actor: Actor,
+    order_id: Uuid,
+    headers: axum::http::HeaderMap,
+    body: BindPaymentMethodBody,
+) -> Response {
     let payments = match payments_runtime(&state) {
         Ok(payments) => payments,
         Err(response) => return *response,
@@ -3458,12 +3471,12 @@ async fn apply_fiat_paid(
     // fork: materialize the overdue reservation once in canonical lock order,
     // then re-take the unit when free or name `refund_required` otherwise.
     let lapsed_auction_hold = payment.state == "awaiting_entitlement"
-        && crate::bitcoin_review::materialize_lapsed_auction_hold(
+        && Box::pin(crate::bitcoin_review::materialize_lapsed_auction_hold(
             &mut tx,
             state.confirm_keys(),
             &order,
             || state.clock.now().max(now),
-        )
+        ))
         .await
         .map_err(|failure| {
             internal(
@@ -3474,7 +3487,7 @@ async fn apply_fiat_paid(
     let now = state.clock.now().max(now);
     if payment.state == "expired" || lapsed_auction_hold {
         let command_id = Uuid::new_v4();
-        return apply_late_fiat_settlement(
+        return Box::pin(apply_late_fiat_settlement(
             tx,
             state,
             actor,
@@ -3487,7 +3500,7 @@ async fn apply_fiat_paid(
             release_digital,
             command_id,
             now,
-        )
+        ))
         .await;
     }
     if payment.state != "awaiting_entitlement" {
@@ -3510,7 +3523,7 @@ async fn apply_fiat_paid(
         .await
         .map_err(|error| internal("digital pin check", &error))?;
     if undeliverable {
-        let (_, refund_now) = match crate::bitcoin_review::refund_required(
+        let (_, refund_now) = match Box::pin(crate::bitcoin_review::refund_required(
             &mut tx,
             &payment,
             &order,
@@ -3518,7 +3531,7 @@ async fn apply_fiat_paid(
             command_id,
             actor,
             || state.clock.now(),
-        )
+        ))
         .await
         {
             Ok(outcome) => outcome,
@@ -3554,7 +3567,7 @@ async fn apply_fiat_paid(
         return Ok(response);
     }
     let order_for_refund = order.clone();
-    match crate::handlers::payment::confirm_order(
+    match Box::pin(crate::handlers::payment::confirm_order(
         &mut tx,
         actor,
         command_id,
@@ -3562,7 +3575,7 @@ async fn apply_fiat_paid(
         order,
         state.confirm_keys(),
         now,
-    )
+    ))
     .await
     .map_err(|error| internal("order confirmation", &error))?
     {
@@ -3640,7 +3653,7 @@ async fn apply_fiat_paid(
             // downstream inventory locks inside `confirm_order`: materialize
             // the lapse once and route through `apply_late_money` identically
             // to an already-swept reservation, keeping durable gateway facts.
-            apply_late_fiat_settlement(
+            Box::pin(apply_late_fiat_settlement(
                 tx,
                 state,
                 actor,
@@ -3653,7 +3666,7 @@ async fn apply_fiat_paid(
                 release_digital,
                 command_id,
                 now,
-            )
+            ))
             .await
         }
         Err(failure) => {
@@ -3712,12 +3725,12 @@ async fn apply_fiat_paid(
                 ));
             }
             let lapsed_auction_hold = payment.state == "awaiting_entitlement"
-                && crate::bitcoin_review::materialize_lapsed_auction_hold(
+                && Box::pin(crate::bitcoin_review::materialize_lapsed_auction_hold(
                     &mut tx,
                     state.confirm_keys(),
                     &order,
                     || state.clock.now().max(now),
-                )
+                ))
                 .await
                 .map_err(|error| {
                     internal(
@@ -3727,7 +3740,7 @@ async fn apply_fiat_paid(
                 })?;
             let fallback_now = state.clock.now().max(now);
             if payment.state == "expired" || lapsed_auction_hold {
-                return apply_late_fiat_settlement(
+                return Box::pin(apply_late_fiat_settlement(
                     tx,
                     state,
                     actor,
@@ -3740,7 +3753,7 @@ async fn apply_fiat_paid(
                     release_digital,
                     command_id,
                     fallback_now,
-                )
+                ))
                 .await;
             }
             if payment.state == "awaiting_entitlement" {
@@ -4083,6 +4096,15 @@ pub async fn confirm_fiat_received(
     Path(order_id): Path<Uuid>,
     body: axum::body::Bytes,
 ) -> Response {
+    Box::pin(confirm_fiat_received_inner(state, actor, order_id, body)).await
+}
+
+async fn confirm_fiat_received_inner(
+    state: AppState,
+    actor: Actor,
+    order_id: Uuid,
+    body: axum::body::Bytes,
+) -> Response {
     // The body is optional: clients that predate `release_digital` send none,
     // `{}` or `null`.
     let release_digital = match serde_json::from_slice::<Option<ConfirmReceivedBody>>(&body) {
@@ -4128,7 +4150,7 @@ pub async fn confirm_fiat_received(
             "Receipt confirmation applies only to PayPal-bound orders.",
         );
     }
-    match apply_fiat_paid(
+    match Box::pin(apply_fiat_paid(
         &state,
         &actor.0,
         order_id,
@@ -4137,7 +4159,7 @@ pub async fn confirm_fiat_received(
         None,
         release_digital,
         state.clock.now(),
-    )
+    ))
     .await
     {
         Ok(response) | Err(response) => response,
@@ -4299,6 +4321,10 @@ fn parse_gateway_amount_minor(value: &str, exponent: i32) -> Option<i64> {
 /// `Reversed`, and `Canceled_Reversal` notifications are never dropped
 /// (`paypal_refund`, docs/paypal-refund-ipn.md).
 pub async fn paypal_ipn(State(state): State<AppState>, body: String) -> Response {
+    Box::pin(paypal_ipn_inner(state, body)).await
+}
+
+async fn paypal_ipn_inner(state: AppState, body: String) -> Response {
     // An unclaimed single-seller store has no orders and must not verify or
     // persist unmatched refund IPNs (`gateway_refund_inbox`) before claim.
     match state.store.refresh(&state.pool, false).await {
@@ -4333,7 +4359,7 @@ pub async fn paypal_ipn(State(state): State<AppState>, body: String) -> Response
     match payment_status {
         "Completed" => {}
         "Refunded" | "Reversed" | "Canceled_Reversal" => {
-            return paypal_refund::apply_refund_ipn(&state, &fields).await
+            return Box::pin(paypal_refund::apply_refund_ipn(&state, &fields)).await
         }
         _ => {
             // Pending, Denied, Voided etc.: retained in the logs, never a
@@ -4387,13 +4413,13 @@ pub async fn paypal_ipn(State(state): State<AppState>, body: String) -> Response
     let gateway = paypal_refund::paypal_transaction_id(txn_id)
         .map(|txn_id| paypal_refund::GatewayPayment::from_fields(txn_id, &merchant_email, &fields));
     if order.payment_confirmation.as_deref() == Some("seller") {
-        return match record_gateway_payment_seen(
+        return match Box::pin(record_gateway_payment_seen(
             &state,
             order_id,
             transaction_ref,
             gateway.as_ref(),
             state.clock.now(),
-        )
+        ))
         .await
         {
             Ok(()) => StatusCode::OK.into_response(),
@@ -4403,7 +4429,7 @@ pub async fn paypal_ipn(State(state): State<AppState>, body: String) -> Response
             }
         };
     }
-    let confirmed = match apply_fiat_paid(
+    let confirmed = match Box::pin(apply_fiat_paid(
         &state,
         PAYPAL_GATEWAY_ACTOR,
         order_id,
@@ -4412,7 +4438,7 @@ pub async fn paypal_ipn(State(state): State<AppState>, body: String) -> Response
         gateway.as_ref(),
         false,
         state.clock.now(),
-    )
+    ))
     .await
     {
         Ok(response) | Err(response) => response,

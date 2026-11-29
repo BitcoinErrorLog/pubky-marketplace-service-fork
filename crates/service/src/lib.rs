@@ -400,3 +400,92 @@ impl AppState {
         self
     }
 }
+
+#[cfg(test)]
+mod future_size_tests {
+    use super::*;
+    use std::future::Future;
+
+    fn assert_future_bounded<F: Future>(
+        name: &str,
+        max_bytes: usize,
+        _builder: impl FnOnce() -> F,
+    ) {
+        let size = std::mem::size_of::<F>();
+        println!("{name:46} = {size:7} bytes (limit {max_bytes})");
+        assert!(
+            size <= max_bytes,
+            "future {name} grew to {size} bytes (limit {max_bytes}); box inner awaits"
+        );
+    }
+
+    #[test]
+    #[allow(unreachable_code)]
+    fn handler_and_worker_futures_stay_stack_bounded() {
+        // Keep debug-mode Future state machines compact so Axum routes,
+        // workers, and deep test drivers stay well inside the default 2 MiB
+        // thread stack.
+        assert_future_bounded("workers::verify_due_paykit_payments", 8_192, || {
+            workers::verify_due_paykit_payments(unreachable!(), unreachable!(), unreachable!())
+        });
+        assert_future_bounded("workers::verify_due_locks_lifecycles", 4_096, || {
+            workers::verify_due_locks_lifecycles(unreachable!(), unreachable!(), unreachable!())
+        });
+        assert_future_bounded("workers::run_once", 16_384, || {
+            workers::run_once(unreachable!(), unreachable!(), unreachable!())
+        });
+        assert_future_bounded("payment_methods::paypal_ipn", 2_048, || {
+            payment_methods::paypal_ipn(axum::extract::State(unreachable!()), String::new())
+        });
+        assert_future_bounded("payment_methods::confirm_fiat_received", 2_048, || {
+            payment_methods::confirm_fiat_received(
+                axum::extract::State(unreachable!()),
+                axum::Extension(unreachable!()),
+                axum::extract::Path(unreachable!()),
+                axum::body::Bytes::new(),
+            )
+        });
+        assert_future_bounded("payment_methods::bind_payment_method", 2_048, || {
+            payment_methods::bind_payment_method(
+                axum::extract::State(unreachable!()),
+                axum::Extension(unreachable!()),
+                axum::extract::Path(unreachable!()),
+                axum::http::HeaderMap::new(),
+                axum::Json(unreachable!()),
+            )
+        });
+        assert_future_bounded("bitcoin_review::resolve_bitcoin_payment", 2_048, || {
+            bitcoin_review::resolve_bitcoin_payment(
+                axum::extract::State(unreachable!()),
+                axum::Extension(unreachable!()),
+                axum::extract::Path(unreachable!()),
+                axum::http::HeaderMap::new(),
+                axum::Json(unreachable!()),
+            )
+        });
+        assert_future_bounded("bitcoin_review::confirm_bitcoin_payment", 2_048, || {
+            bitcoin_review::confirm_bitcoin_payment(
+                axum::extract::State(unreachable!()),
+                axum::Extension(unreachable!()),
+                axum::extract::Path(unreachable!()),
+                None,
+            )
+        });
+        assert_future_bounded("bitcoin_review::apply_late_money", 4_096, || {
+            bitcoin_review::apply_late_money(
+                unreachable!(),
+                unreachable!(),
+                unreachable!(),
+                unreachable!(),
+                false,
+                false,
+                unreachable!(),
+                "a",
+                unreachable!(),
+            )
+        });
+        assert_future_bounded("executor::execute", 8_192, || {
+            executor::execute(unreachable!(), "a", unreachable!())
+        });
+    }
+}

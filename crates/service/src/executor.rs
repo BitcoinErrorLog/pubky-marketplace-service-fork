@@ -389,7 +389,7 @@ pub async fn execute_with_edge(
     }
 
     let now = state.clock.now();
-    let outcome = dispatch(
+    let outcome = Box::pin(dispatch(
         state,
         &mut tx,
         actor,
@@ -401,7 +401,7 @@ pub async fn execute_with_edge(
         &fence,
         &shipping,
         now,
-    )
+    ))
     .await;
     match outcome {
         Ok(Ok(success)) => {
@@ -997,7 +997,7 @@ async fn dispatch(
             crate::handlers::reserve_inventory::handle(tx, actor, command, payload, now).await
         }
         CommandPayload::CreateCheckout(payload) => {
-            crate::handlers::checkout::handle(
+            Box::pin(crate::handlers::checkout::handle(
                 tx,
                 actor,
                 command,
@@ -1012,7 +1012,7 @@ async fn dispatch(
                     fx: crate::fx::FxFeedAdmission::from_config(&state.config),
                 },
                 now,
-            )
+            ))
             .await
         }
         CommandPayload::CreateOffer(payload) => {
@@ -1062,7 +1062,7 @@ async fn dispatch(
                 .locks_payment_window_seconds
                 .max(state.config.fiat_payment_window_seconds)
                 .max(state.config.sandbox_payment_window_seconds);
-            crate::handlers::offer_checkout::handle(
+            Box::pin(crate::handlers::offer_checkout::handle(
                 tx,
                 actor,
                 command,
@@ -1072,7 +1072,7 @@ async fn dispatch(
                 state.config.require_encrypted_delivery_address,
                 crate::fx::FxFeedAdmission::from_config(&state.config),
                 fence,
-            )
+            ))
             .await
         }
         CommandPayload::RejectOffer(payload) => {
@@ -1108,7 +1108,7 @@ async fn dispatch(
                     "Sandbox payment commands are disabled on this deployment.",
                 )));
             }
-            crate::handlers::payment::advance(
+            Box::pin(crate::handlers::payment::advance(
                 tx,
                 actor,
                 command,
@@ -1117,22 +1117,22 @@ async fn dispatch(
                 &reads.terms,
                 state.confirm_keys(),
                 now,
-            )
+            ))
             .await
         }
         CommandPayload::RegisterLocks(payload) => {
-            crate::handlers::locks::register(
+            Box::pin(crate::handlers::locks::register(
                 tx,
                 actor,
                 command,
                 payload,
                 state.locks.as_deref(),
                 state.clock.as_ref(),
-            )
+            ))
             .await
         }
         CommandPayload::PrepareLocks(payload) => {
-            crate::handlers::locks::prepare(
+            Box::pin(crate::handlers::locks::prepare(
                 tx,
                 actor,
                 command,
@@ -1143,7 +1143,7 @@ async fn dispatch(
                 state.config.locks_payment_window_seconds,
                 state.config.region_policy().fence_modes(),
                 state.clock.as_ref(),
-            )
+            ))
             .await
         }
         CommandPayload::RequestCancellation(payload) => {

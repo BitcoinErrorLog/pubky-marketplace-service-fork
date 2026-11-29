@@ -185,13 +185,13 @@ pub async fn advance(
                 Err(failure) => return Ok(Err(failure)),
             }
         }
-        match crate::handlers::holds::acquire_payment_hold(
+        match Box::pin(crate::handlers::holds::acquire_payment_hold(
             tx,
             order,
             sandbox_payment_window_seconds,
             crate::handlers::holds::HOLD_SOURCE_SANDBOX,
             || keys.clock.map_or(now, crate::clock::Clock::now),
-        )
+        ))
         .await?
         {
             Ok(order) => order,
@@ -207,7 +207,7 @@ pub async fn advance(
     if payload.target == SandboxPaymentTarget::Confirmed
         && crate::handlers::digital_orders::unpinnable(tx, &order).await?
     {
-        let (event_id, _) = crate::bitcoin_review::refund_required(
+        let (event_id, _) = Box::pin(crate::bitcoin_review::refund_required(
             tx,
             &payment,
             &order,
@@ -215,7 +215,7 @@ pub async fn advance(
             command.command_id,
             actor,
             || keys.clock.map_or(now, |clock| now.max(clock.now())),
-        )
+        ))
         .await
         .map_err(|failure| {
             sqlx::Error::Protocol(format!(
@@ -245,77 +245,79 @@ pub async fn advance(
         }));
     }
 
-    let (updated_payment, updated_order, receipt, event_ids) = if payload.target
-        == SandboxPaymentTarget::Confirmed
-    {
-        let (confirmed_order, receipt, receipt_event_id, confirm_now) =
-            match confirm_order(tx, actor, command.command_id, &payment, order, keys, now).await? {
+    let (updated_payment, updated_order, receipt, event_ids) =
+        if payload.target == SandboxPaymentTarget::Confirmed {
+            let (confirmed_order, receipt, receipt_event_id, confirm_now) = match Box::pin(
+                confirm_order(tx, actor, command.command_id, &payment, order, keys, now),
+            )
+            .await?
+            {
                 Ok(confirmed) => confirmed,
                 Err(failure) => return Ok(Err(failure)),
             };
-        let updated_payment: PaymentRow = sqlx::query_as(&format!(
-            "UPDATE payments SET revision = revision + 1, state = $2, confirmations = $3, \
+            let updated_payment: PaymentRow = sqlx::query_as(&format!(
+                "UPDATE payments SET revision = revision + 1, state = $2, confirmations = $3, \
                  manual_review_entered_at = NULL, updated_at = $4 WHERE id = $1 \
                  RETURNING {PAYMENT_COLUMNS}"
-        ))
-        .bind(payment.id)
-        .bind(target)
-        .bind(i32::try_from(payload.confirmations).expect("confirmations validated to 0..=6"))
-        .bind(confirm_now)
-        .fetch_one(&mut **tx)
-        .await?;
-        let payment_event_id = insert_event(
-            tx,
-            command.command_id,
-            &command.aggregate_id,
-            updated_payment.revision,
-            actor,
-            "payment.confirmed",
-            confirm_now,
-        )
-        .await?;
-        insert_notification_intent(
-            tx,
-            payment_event_id,
-            "payment_confirmed",
-            &confirmed_order.seller_pubky,
-            actor,
-            &ids::order_aggregate_id(confirmed_order.id),
-            None,
-            confirm_now,
-        )
-        .await?;
-        (
-            updated_payment,
-            confirmed_order,
-            Some(receipt),
-            vec![payment_event_id, receipt_event_id],
-        )
-    } else {
-        let event_now = keys.clock.map_or(now, crate::clock::Clock::now);
-        let updated_payment: PaymentRow = sqlx::query_as(&format!(
-            "UPDATE payments SET revision = revision + 1, state = $2, confirmations = $3, \
+            ))
+            .bind(payment.id)
+            .bind(target)
+            .bind(i32::try_from(payload.confirmations).expect("confirmations validated to 0..=6"))
+            .bind(confirm_now)
+            .fetch_one(&mut **tx)
+            .await?;
+            let payment_event_id = insert_event(
+                tx,
+                command.command_id,
+                &command.aggregate_id,
+                updated_payment.revision,
+                actor,
+                "payment.confirmed",
+                confirm_now,
+            )
+            .await?;
+            insert_notification_intent(
+                tx,
+                payment_event_id,
+                "payment_confirmed",
+                &confirmed_order.seller_pubky,
+                actor,
+                &ids::order_aggregate_id(confirmed_order.id),
+                None,
+                confirm_now,
+            )
+            .await?;
+            (
+                updated_payment,
+                confirmed_order,
+                Some(receipt),
+                vec![payment_event_id, receipt_event_id],
+            )
+        } else {
+            let event_now = keys.clock.map_or(now, crate::clock::Clock::now);
+            let updated_payment: PaymentRow = sqlx::query_as(&format!(
+                "UPDATE payments SET revision = revision + 1, state = $2, confirmations = $3, \
                  manual_review_entered_at = CASE WHEN $2 = 'manual_review' THEN $4 ELSE NULL END, \
                  updated_at = $4 WHERE id = $1 RETURNING {PAYMENT_COLUMNS}"
-        ))
-        .bind(payment.id)
-        .bind(target)
-        .bind(i32::try_from(payload.confirmations).expect("confirmations validated to 0..=6"))
-        .bind(event_now)
-        .fetch_one(&mut **tx)
-        .await?;
-        let payment_event_id = insert_event(
-            tx,
-            command.command_id,
-            &command.aggregate_id,
-            updated_payment.revision,
-            actor,
-            &format!("payment.{target}"),
-            event_now,
-        )
-        .await?;
-        (updated_payment, order, None, vec![payment_event_id])
-    };
+            ))
+            .bind(payment.id)
+            .bind(target)
+            .bind(i32::try_from(payload.confirmations).expect("confirmations validated to 0..=6"))
+            .bind(event_now)
+            .fetch_one(&mut **tx)
+            .await?;
+            let payment_event_id = insert_event(
+                tx,
+                command.command_id,
+                &command.aggregate_id,
+                updated_payment.revision,
+                actor,
+                &format!("payment.{target}"),
+                event_now,
+            )
+            .await?;
+            (updated_payment, order, None, vec![payment_event_id])
+        };
 
     let reviews = fetch_order_reviews(tx, updated_order.id).await?;
     Ok(Ok(HandlerSuccess {

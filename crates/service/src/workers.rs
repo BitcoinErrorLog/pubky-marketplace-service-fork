@@ -1977,25 +1977,33 @@ async fn apply_manual_review(
     };
     let order = fetch_order_for_update(&mut tx, payment.order_id).await?;
     let lapsed_auction_hold = match order.as_ref() {
-        Some(order) if payment.state == "awaiting_entitlement" => {
+        Some(order) if payment.state == "awaiting_entitlement" => Box::pin(
             crate::bitcoin_review::materialize_lapsed_auction_hold(&mut tx, keys, order, || {
                 keys.clock.map_or(now, |clock| now.max(clock.now()))
-            })
-            .await
-            .map_err(|failure| {
-                anyhow::anyhow!(
-                    "auction hold check for correlation {} failed: {:?}",
-                    row.id,
-                    std::mem::discriminant(&failure)
-                )
-            })?
-        }
+            }),
+        )
+        .await
+        .map_err(|failure| {
+            anyhow::anyhow!(
+                "auction hold check for correlation {} failed: {:?}",
+                row.id,
+                std::mem::discriminant(&failure)
+            )
+        })?,
         _ => false,
     };
     let fallback_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
     if payment.state == "expired" || lapsed_auction_hold {
         if let Some(order) = order {
-            return apply_late_locks_lifecycle(tx, row, keys, &payment, &order, fallback_now).await;
+            return Box::pin(apply_late_locks_lifecycle(
+                tx,
+                row,
+                keys,
+                &payment,
+                &order,
+                fallback_now,
+            ))
+            .await;
         }
     }
     let updated: Option<(i64, String)> = sqlx::query_as(
@@ -2118,25 +2126,29 @@ async fn apply_completed_lifecycle(
             let Some(order) = fetch_order_for_update(&mut tx, payment.order_id).await? else {
                 anyhow::bail!("correlation {} references a missing order", row.id);
             };
-            let lapsed_auction_hold = crate::bitcoin_review::materialize_lapsed_auction_hold(
-                &mut tx,
-                keys,
-                &order,
-                || keys.clock.map_or(now, |clock| now.max(clock.now())),
-            )
-            .await
-            .map_err(|failure| {
-                anyhow::anyhow!(
-                    "auction hold check for correlation {} failed: {:?}",
-                    row.id,
-                    std::mem::discriminant(&failure)
-                )
-            })?;
+            let lapsed_auction_hold =
+                Box::pin(crate::bitcoin_review::materialize_lapsed_auction_hold(
+                    &mut tx,
+                    keys,
+                    &order,
+                    || keys.clock.map_or(now, |clock| now.max(clock.now())),
+                ))
+                .await
+                .map_err(|failure| {
+                    anyhow::anyhow!(
+                        "auction hold check for correlation {} failed: {:?}",
+                        row.id,
+                        std::mem::discriminant(&failure)
+                    )
+                })?;
             if lapsed_auction_hold {
-                return apply_late_locks_lifecycle(tx, row, keys, &payment, &order, now).await;
+                return Box::pin(apply_late_locks_lifecycle(
+                    tx, row, keys, &payment, &order, now,
+                ))
+                .await;
             }
             let order_for_refund = order.clone();
-            match confirm_order(
+            match Box::pin(confirm_order(
                 &mut tx,
                 &payment.buyer_pubky,
                 row.id,
@@ -2144,7 +2156,7 @@ async fn apply_completed_lifecycle(
                 order,
                 keys,
                 now,
-            )
+            ))
             .await?
             {
                 Ok((order, _receipt, _receipt_event_id, confirm_now)) => {
@@ -2191,8 +2203,15 @@ async fn apply_completed_lifecycle(
                     if failure.reason()
                         == Some(crate::handlers::payment::REASON_AUCTION_WINDOW_ENDED) =>
                 {
-                    apply_late_locks_lifecycle(tx, row, keys, &payment, &order_for_refund, now)
-                        .await
+                    Box::pin(apply_late_locks_lifecycle(
+                        tx,
+                        row,
+                        keys,
+                        &payment,
+                        &order_for_refund,
+                        now,
+                    ))
+                    .await
                 }
                 Err(failure) => {
                     // The entitlement is real but the order can no longer be
@@ -2206,7 +2225,14 @@ async fn apply_completed_lifecycle(
                         code = ?failure.code(),
                         "verified locks completion could not confirm the order; routing to manual review"
                     );
-                    apply_manual_review(pool, row, "awaiting_entitlement", keys, now).await
+                    Box::pin(apply_manual_review(
+                        pool,
+                        row,
+                        "awaiting_entitlement",
+                        keys,
+                        now,
+                    ))
+                    .await
                 }
             }
         }
@@ -2214,7 +2240,10 @@ async fn apply_completed_lifecycle(
             let Some(order) = fetch_order_for_update(&mut tx, payment.order_id).await? else {
                 anyhow::bail!("correlation {} references a missing order", row.id);
             };
-            apply_late_locks_lifecycle(tx, row, keys, &payment, &order, now).await
+            Box::pin(apply_late_locks_lifecycle(
+                tx, row, keys, &payment, &order, now,
+            ))
+            .await
         }
 
         _ => {
@@ -2363,7 +2392,7 @@ pub async fn verify_due_locks_lifecycles(
     let claimed = claim_due_correlations(&state.pool, now, state.config.locks_poll_seconds).await?;
     let mut applied = 0u64;
     for row in &claimed {
-        match apply_locks_lookup_outcome(state, locks, row, now).await {
+        match Box::pin(apply_locks_lookup_outcome(state, locks, row, now)).await {
             Ok(true) => applied += 1,
             Ok(false) => {}
             Err(error) => {
@@ -2759,12 +2788,12 @@ async fn apply_confirmed_paykit_payment(
     // reservation trapped active under `manual_review`.
     let lapsed_auction_hold = if payment.state == "awaiting_entitlement" {
         match fetch_order_for_update(&mut tx, row.id).await? {
-            Some(order) => crate::bitcoin_review::materialize_lapsed_auction_hold(
+            Some(order) => Box::pin(crate::bitcoin_review::materialize_lapsed_auction_hold(
                 &mut tx,
                 keys,
                 &order,
                 || keys.clock.map_or(now, |clock| now.max(clock.now())),
-            )
+            ))
             .await
             .map_err(|failure| {
                 anyhow::anyhow!(
@@ -2976,7 +3005,7 @@ async fn apply_confirmed_paykit_payment(
     // receipt: the money routes to a seller refund and the observation is
     // consumed, so no retry sits on money already taken (§6 D3).
     if crate::handlers::digital_orders::unpinnable(&mut tx, &order).await? {
-        let (_, refund_now) = crate::bitcoin_review::refund_required(
+        let (_, refund_now) = Box::pin(crate::bitcoin_review::refund_required(
             &mut tx,
             &payment,
             &order,
@@ -2984,7 +3013,7 @@ async fn apply_confirmed_paykit_payment(
             row.id,
             &row.buyer_pubky,
             || keys.clock.map_or(now, |clock| now.max(clock.now())),
-        )
+        ))
         .await
         .map_err(|failure| {
             anyhow::anyhow!(
@@ -3019,7 +3048,7 @@ async fn apply_confirmed_paykit_payment(
         return Ok(true);
     }
     let order_for_refund = order.clone();
-    match confirm_order(
+    match Box::pin(confirm_order(
         &mut tx,
         &row.buyer_pubky,
         row.id,
@@ -3027,7 +3056,7 @@ async fn apply_confirmed_paykit_payment(
         order,
         keys,
         now,
-    )
+    ))
     .await?
     {
         Ok((order, _receipt, _receipt_event_id, confirm_now)) => {
@@ -3182,12 +3211,12 @@ async fn apply_confirmed_paykit_payment(
             let fallback_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
             record_settlement_rail(&mut tx, row.id, observation, usdt, fallback_now).await?;
             let lapsed_auction_hold = if payment.state == "awaiting_entitlement" {
-                crate::bitcoin_review::materialize_lapsed_auction_hold(
+                Box::pin(crate::bitcoin_review::materialize_lapsed_auction_hold(
                     &mut tx,
                     keys,
                     &order,
                     || keys.clock.map_or(now, |clock| now.max(clock.now())),
-                )
+                ))
                 .await
                 .map_err(|error| {
                     anyhow::anyhow!(
@@ -3404,7 +3433,14 @@ async fn apply_shared_manual_observation(
         // manual_review; a detected one only advances the display state.
         tx.rollback().await?;
         if observed_state == "confirmed" {
-            return apply_confirmed_paykit_payment(pool, row, settlement(false), keys, now).await;
+            return Box::pin(apply_confirmed_paykit_payment(
+                pool,
+                row,
+                settlement(false),
+                keys,
+                now,
+            ))
+            .await;
         }
         if row.paykit_request_state != "detected" {
             sqlx::query(MARK_PAYKIT_DETECTED)
@@ -3422,7 +3458,14 @@ async fn apply_shared_manual_observation(
     // shown to the seller as waiting: it takes the amount-mismatch review.
     if usdt.is_some() && observed_differs_from_offer(&order, observation) {
         tx.rollback().await?;
-        return apply_confirmed_paykit_payment(pool, row, settlement(false), keys, now).await;
+        return Box::pin(apply_confirmed_paykit_payment(
+            pool,
+            row,
+            settlement(false),
+            keys,
+            now,
+        ))
+        .await;
     }
     // Lock any winning auction reservation before extending it to the
     // 24-hour seller-confirmation window so an expired-but-unswept reservation
@@ -3446,13 +3489,13 @@ async fn apply_shared_manual_observation(
                 None => {
                     if observed_state == "confirmed" {
                         tx.rollback().await?;
-                        return apply_confirmed_paykit_payment(
+                        return Box::pin(apply_confirmed_paykit_payment(
                             pool,
                             row,
                             settlement(false),
                             keys,
                             check_now,
-                        )
+                        ))
                         .await;
                     }
                     // Unconfirmed detection after the auction window ended:
@@ -4017,13 +4060,13 @@ async fn apply_paykit_status_outcome(
             apply_report_inside_seller_window(&state.pool, row, &outcome, now).await?;
         if usable
             && row.seller_confirms_payment()
-            && confirm_with_seller_wallet_receipt(state, source, row, now).await?
+            && Box::pin(confirm_with_seller_wallet_receipt(state, source, row, now)).await?
         {
             return Ok(true);
         }
         return Ok(changed);
     }
-    apply_status_outcome(state, row, outcome, now).await
+    Box::pin(apply_status_outcome(state, row, outcome, now)).await
 }
 
 /// Under `PAYMENT_CONFIRMATION=seller`, the Receipt the seller's wallet
@@ -4076,7 +4119,7 @@ async fn confirm_with_seller_wallet_receipt(
     }
     let receipt_doc = serde_json::to_value(&receipt)?;
     let seller_pubky = order.seller_pubky.clone();
-    match crate::bitcoin_review::confirm_awaiting_payment(
+    match Box::pin(crate::bitcoin_review::confirm_awaiting_payment(
         &mut tx,
         &seller_pubky,
         row.id,
@@ -4086,7 +4129,7 @@ async fn confirm_with_seller_wallet_receipt(
         Some(&receipt_doc),
         state.confirm_keys(),
         now,
-    )
+    ))
     .await
     {
         Ok(_) => {
@@ -4193,13 +4236,13 @@ async fn apply_status_outcome(
             // amount, a gone unit or a still-held order waits in durable
             // manual review; only an exact payment completes a free unit.
             if facts.late_settlement {
-                return apply_confirmed_paykit_payment(
+                return Box::pin(apply_confirmed_paykit_payment(
                     &state.pool,
                     row,
                     Settlement::bitcoin(amount_matched, &facts.observation, true),
                     state.confirm_keys(),
                     now,
-                )
+                ))
                 .await;
             }
             // The creator's CURRENT mode decides (§B.11.4 A3): a downgrade
@@ -4208,7 +4251,7 @@ async fn apply_status_outcome(
             // mode fails closed — no automatic paid handling, no entry.
             match facts.allocation_mode.as_str() {
                 "shared_manual" => {
-                    apply_shared_manual_observation(
+                    Box::pin(apply_shared_manual_observation(
                         &state.pool,
                         row,
                         "confirmed",
@@ -4217,17 +4260,17 @@ async fn apply_status_outcome(
                         None,
                         state.confirm_keys(),
                         now,
-                    )
+                    ))
                     .await
                 }
                 "exclusive" => {
-                    apply_confirmed_paykit_payment(
+                    Box::pin(apply_confirmed_paykit_payment(
                         &state.pool,
                         row,
                         Settlement::bitcoin(amount_matched, &facts.observation, false),
                         state.confirm_keys(),
                         now,
-                    )
+                    ))
                     .await
                 }
                 unknown => {
@@ -4252,13 +4295,13 @@ async fn apply_status_outcome(
                     "ALERT matched upstream money never reached an accepted request state; \
                      routing to manual review"
                 );
-                apply_confirmed_paykit_payment(
+                Box::pin(apply_confirmed_paykit_payment(
                     &state.pool,
                     row,
                     Settlement::bitcoin(true, &facts.observation, true),
                     state.confirm_keys(),
                     now,
-                )
+                ))
                 .await
             } else {
                 // Reconciliation may expose Bitcoin before request cursor.
@@ -4281,7 +4324,7 @@ async fn apply_status_outcome(
             }
             match facts.allocation_mode.as_str() {
                 "shared_manual" => {
-                    apply_shared_manual_observation(
+                    Box::pin(apply_shared_manual_observation(
                         &state.pool,
                         row,
                         "detected",
@@ -4290,7 +4333,7 @@ async fn apply_status_outcome(
                         None,
                         state.confirm_keys(),
                         now,
-                    )
+                    ))
                     .await
                 }
                 "exclusive" => mark_paykit_detected(&state.pool, row, now).await,
@@ -4339,7 +4382,7 @@ async fn apply_usdt_observation(
         // A seller-confirmed order's on-time matching transfer waits for the
         // seller like Bitcoin does; late or short money keeps its review route.
         if row.seller_confirms_payment() && usdt.amount_matched && usdt.paid_on_time {
-            return apply_shared_manual_observation(
+            return Box::pin(apply_shared_manual_observation(
                 &state.pool,
                 row,
                 "confirmed",
@@ -4348,10 +4391,10 @@ async fn apply_usdt_observation(
                 Some(usdt),
                 state.confirm_keys(),
                 now,
-            )
+            ))
             .await;
         }
-        return apply_confirmed_paykit_payment(
+        return Box::pin(apply_confirmed_paykit_payment(
             &state.pool,
             row,
             Settlement {
@@ -4362,7 +4405,7 @@ async fn apply_usdt_observation(
             },
             state.confirm_keys(),
             now,
-        )
+        ))
         .await;
     }
     mark_paykit_detected(&state.pool, row, now).await?;
@@ -4788,7 +4831,7 @@ pub async fn verify_due_paykit_payments(
         claim_due_paykit_orders(&state.pool, now, state.config.paykit_poll_seconds).await?;
     let mut applied = 0u64;
     for row in &claimed {
-        match apply_paykit_status_outcome(state, source, row, now).await {
+        match Box::pin(apply_paykit_status_outcome(state, source, row, now)).await {
             Ok(true) => applied += 1,
             Ok(false) => {}
             Err(error) => {
@@ -4801,7 +4844,11 @@ pub async fn verify_due_paykit_payments(
             }
         }
     }
-    match crate::paykit_attempts::verify_due_released_attempts(state, source, now).await {
+    match Box::pin(crate::paykit_attempts::verify_due_released_attempts(
+        state, source, now,
+    ))
+    .await
+    {
         Ok(routed) => applied += routed,
         Err(error) => tracing::error!(
             error = %error,
@@ -6263,11 +6310,11 @@ pub async fn run_once(
     if try_acquire_lease(&state.pool, TASK_AUCTION_CLOSE, holder, now, lease_seconds).await? {
         let result = async {
             let started = start_due_auctions(&state.pool, now).await?;
-            let closed = close_due_auctions(
+            let closed = Box::pin(close_due_auctions(
                 &state.pool,
                 state.homeserver.as_deref(),
                 state.clock.as_ref(),
-            )
+            ))
             .await?;
             anyhow::Ok((started, closed))
         }
@@ -6300,7 +6347,7 @@ pub async fn run_once(
         )
         .await?
         {
-            let result = verify_due_locks_lifecycles(state, locks, now).await;
+            let result = Box::pin(verify_due_locks_lifecycles(state, locks, now)).await;
             // The checkout-snapshot retention purge runs UNDER the same
             // lease — never after it is released — so concurrent
             // instances cannot purge simultaneously. Bounded at 500 rows
@@ -6333,13 +6380,13 @@ pub async fn run_once(
         )
         .await?
         {
-            let result = verify_due_paykit_payments(state, paykit, now).await;
+            let result = Box::pin(verify_due_paykit_payments(state, paykit, now)).await;
             release_lease(&state.pool, TASK_PAYKIT_VERIFICATION, holder, now).await?;
             summary.paykit_payments_applied = result?;
         }
     }
     if try_acquire_lease(&state.pool, TASK_PAYMENT_WINDOW, holder, now, lease_seconds).await? {
-        let result = expire_due_payment_windows(state, now).await;
+        let result = Box::pin(expire_due_payment_windows(state, now)).await;
         release_lease(&state.pool, TASK_PAYMENT_WINDOW, holder, now).await?;
         summary.payment_windows_expired = result?;
     }

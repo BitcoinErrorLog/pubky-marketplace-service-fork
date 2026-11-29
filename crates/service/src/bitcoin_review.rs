@@ -287,6 +287,15 @@ pub async fn confirm_bitcoin_payment(
     Path(order_id): Path<Uuid>,
     body: Option<Json<ConfirmBitcoinPaymentBody>>,
 ) -> Response {
+    Box::pin(confirm_bitcoin_payment_inner(state, actor, order_id, body)).await
+}
+
+async fn confirm_bitcoin_payment_inner(
+    state: AppState,
+    actor: Actor,
+    order_id: Uuid,
+    body: Option<Json<ConfirmBitcoinPaymentBody>>,
+) -> Response {
     let body = body
         .map(|body| body.0)
         .unwrap_or(ConfirmBitcoinPaymentBody {
@@ -387,7 +396,7 @@ pub async fn confirm_bitcoin_payment(
         txid: confirmed_txid,
         amount_sats: confirmed_amount_sats,
         confirmed_at,
-    } = match confirm_awaiting_payment(
+    } = match Box::pin(confirm_awaiting_payment(
         &mut tx,
         &actor.0,
         order_id,
@@ -397,7 +406,7 @@ pub async fn confirm_bitcoin_payment(
         None,
         state.confirm_keys(),
         now,
-    )
+    ))
     .await
     {
         Ok(confirmed) => confirmed,
@@ -688,7 +697,7 @@ pub(crate) async fn confirm_awaiting_payment(
     }
     // The fulfilment effects: paid, receipt exactly once, hold consumed.
     let (confirmed_order, _receipt, receipt_event_id, confirm_now) =
-        crate::handlers::payment::confirm_order(
+        Box::pin(crate::handlers::payment::confirm_order(
             tx,
             seller_pubky,
             order_id,
@@ -696,7 +705,7 @@ pub(crate) async fn confirm_awaiting_payment(
             order.clone(),
             keys,
             now,
-        )
+        ))
         .await
         .map_err(|error| Failure::internal("confirmation effects", &error))?
         .map_err(Failure::Effects)?;
@@ -934,6 +943,19 @@ pub async fn resolve_bitcoin_payment(
     Path(order_id): Path<Uuid>,
     headers: HeaderMap,
     Json(body): Json<ResolveBitcoinPaymentBody>,
+) -> Response {
+    Box::pin(resolve_bitcoin_payment_inner(
+        state, actor, order_id, headers, body,
+    ))
+    .await
+}
+
+async fn resolve_bitcoin_payment_inner(
+    state: AppState,
+    actor: Actor,
+    order_id: Uuid,
+    headers: HeaderMap,
+    body: ResolveBitcoinPaymentBody,
 ) -> Response {
     // Idempotency-Key is a UUID stored as `resolution_id`.
     let resolution_id = headers
@@ -1190,7 +1212,11 @@ pub async fn resolve_bitcoin_payment(
         request_hash: &request_hash,
         event_actor: &actor.0,
     };
-    match apply_manual_review_resolution(&state, order_id, &input, now).await {
+    match Box::pin(apply_manual_review_resolution(
+        &state, order_id, &input, now,
+    ))
+    .await
+    {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(ResolutionFailure::AlreadyResolved) => audited_resolve_refusal(
             &state,
@@ -1327,14 +1353,17 @@ pub(crate) async fn apply_manual_review_resolution(
     // stamping the payment row and `payment.confirmed` event so every written
     // timestamp matches the post-advisory-lock policy window. Any failure
     // rolls the whole transaction back cleanly.
-    let (updated_order, resolved_now) =
-        match apply_outcome_effects(&mut tx, state, &order, &payment, input, now).await {
-            Ok(outcome) => outcome,
-            Err(failure) => {
-                let _ = tx.rollback().await;
-                return Err(failure);
-            }
-        };
+    let (updated_order, resolved_now) = match Box::pin(apply_outcome_effects(
+        &mut tx, state, &order, &payment, input, now,
+    ))
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            let _ = tx.rollback().await;
+            return Err(failure);
+        }
+    };
 
     // The decision: exactly one UPDATE may pass this predicate, ever.
     let cas: Option<(i64,)> = sqlx::query_as(
@@ -1500,12 +1529,23 @@ async fn apply_outcome_effects(
             } else {
                 now.max(state.clock.now())
             };
-            apply_paid_effects(tx, state, order, payment, input, fence_now).await
+            Box::pin(apply_paid_effects(
+                tx, state, order, payment, input, fence_now,
+            ))
+            .await
         }
         "refunded" => {
-            apply_refunded_effects(tx, order, payment, input, || now.max(state.clock.now())).await
+            Box::pin(apply_refunded_effects(tx, order, payment, input, || {
+                now.max(state.clock.now())
+            }))
+            .await
         }
-        _ => apply_abandoned_effects(tx, order, input, || now.max(state.clock.now())).await,
+        _ => {
+            Box::pin(apply_abandoned_effects(tx, order, input, || {
+                now.max(state.clock.now())
+            }))
+            .await
+        }
     }
 }
 
@@ -1531,7 +1571,7 @@ async fn apply_paid_effects(
             // `confirm_order`'s strict post-lock expiry check permits this
             // explicit seller resolution.
             if !hold_present(tx, order).await? {
-                reacquire_hold(tx, order, sample_now).await?;
+                Box::pin(reacquire_hold(tx, order, sample_now)).await?;
             } else if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
                 let locked: Option<(Uuid,)> = sqlx::query_as(
                     "SELECT id FROM reservations \
@@ -1566,7 +1606,7 @@ async fn apply_paid_effects(
         "cancelled" => {
             // Late settlement after hold expiry / late first observation:
             // reacquire, then transition from cancelled to paid.
-            reacquire_hold(tx, order, sample_now).await?;
+            Box::pin(reacquire_hold(tx, order, sample_now)).await?;
         }
         _ => {
             return Err(ResolutionFailure::Internal(
@@ -1579,7 +1619,7 @@ async fn apply_paid_effects(
         .await
         .map_err(|e| ResolutionFailure::Internal("order re-read".into(), e.to_string()))?
         .expect("order locked above");
-    match crate::handlers::payment::confirm_order(
+    match Box::pin(crate::handlers::payment::confirm_order(
         tx,
         input.event_actor,
         input.resolution_id,
@@ -1587,7 +1627,7 @@ async fn apply_paid_effects(
         order_for_confirm,
         state.confirm_keys(),
         now,
-    )
+    ))
     .await
     .map_err(|e| ResolutionFailure::Internal("confirmation effects".into(), e.to_string()))?
     {
@@ -2001,7 +2041,13 @@ pub(crate) async fn apply_late_money(
     // order before evaluating mismatch, delivery, annual-cap, or reacquire
     // branches so swept and unswept expired reservations behave identically
     // and an expired reservation can never remain active under manual_review.
-    let _ = materialize_lapsed_auction_hold(tx, keys, order, post_lock_now).await?;
+    let _ = Box::pin(materialize_lapsed_auction_hold(
+        tx,
+        keys,
+        order,
+        post_lock_now,
+    ))
+    .await?;
     let now = post_lock_now();
     if amount_mismatch {
         let event_id = stamp_review_reason(
@@ -2038,7 +2084,7 @@ pub(crate) async fn apply_late_money(
         .await
         .map_err(|e| ResolutionFailure::Internal("digital pin check".into(), e.to_string()))?;
     if undeliverable {
-        let (_, refunded_at) = refund_required(
+        let (_, refunded_at) = Box::pin(refund_required(
             tx,
             payment,
             order,
@@ -2046,7 +2092,7 @@ pub(crate) async fn apply_late_money(
             command_id,
             event_actor,
             post_lock_now,
-        )
+        ))
         .await?;
         return Ok(LateMoneyOutcome::RefundRequired {
             processed_at: refunded_at,
@@ -2066,7 +2112,7 @@ pub(crate) async fn apply_late_money(
         match crate::region_fence::recheck_at_payment(tx, modes, order.id, post_lock_now).await {
             Ok(fence_now) => fence_now,
             Err(failure) if crate::region_fence::is_limit_at_payment(&failure) => {
-                let (_, refunded_at) = refund_required(
+                let (_, refunded_at) = Box::pin(refund_required(
                     tx,
                     payment,
                     order,
@@ -2074,7 +2120,7 @@ pub(crate) async fn apply_late_money(
                     command_id,
                     event_actor,
                     post_lock_now,
-                )
+                ))
                 .await?;
                 return Ok(LateMoneyOutcome::RefundRequired {
                     processed_at: refunded_at,
@@ -2098,7 +2144,10 @@ pub(crate) async fn apply_late_money(
     let mut reacquire = sqlx::Acquire::begin(&mut **tx)
         .await
         .map_err(|e| ResolutionFailure::Internal("reacquire savepoint".into(), e.to_string()))?;
-    let reacquired = reacquire_hold(&mut reacquire, order, || post_lock_now().max(now)).await;
+    let reacquired = Box::pin(reacquire_hold(&mut reacquire, order, || {
+        post_lock_now().max(now)
+    }))
+    .await;
     match reacquired {
         Ok(()) if !seller_decides => reacquire.commit().await,
         _ => reacquire.rollback().await,
@@ -2112,11 +2161,19 @@ pub(crate) async fn apply_late_money(
                 processed_at: review_at,
             })
         }
-        Ok(()) => complete_late_order(tx, keys, payment, order, command_id, event_actor, now)
-            .await
-            .map(|processed_at| LateMoneyOutcome::CompletedOrder { processed_at }),
+        Ok(()) => Box::pin(complete_late_order(
+            tx,
+            keys,
+            payment,
+            order,
+            command_id,
+            event_actor,
+            now,
+        ))
+        .await
+        .map(|processed_at| LateMoneyOutcome::CompletedOrder { processed_at }),
         Err(ResolutionFailure::StockUnavailable) => {
-            let (_, refunded_at) = refund_required(
+            let (_, refunded_at) = Box::pin(refund_required(
                 tx,
                 payment,
                 order,
@@ -2124,7 +2181,7 @@ pub(crate) async fn apply_late_money(
                 command_id,
                 event_actor,
                 post_lock_now,
-            )
+            ))
             .await?;
             Ok(LateMoneyOutcome::RefundRequired {
                 processed_at: refunded_at,
@@ -3028,7 +3085,7 @@ pub async fn watch_manual_reviews(
             request_hash: &request_hash,
             event_actor: SYSTEM_ACTOR,
         };
-        match apply_manual_review_resolution(state, order_id, &input, now).await {
+        match Box::pin(apply_manual_review_resolution(state, order_id, &input, now)).await {
             Ok(_) => {
                 abandoned += 1;
                 tracing::info!(
