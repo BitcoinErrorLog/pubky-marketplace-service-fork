@@ -639,7 +639,7 @@ async fn a_failed_feed_leaves_every_currency_unbound_with_no_side_effects(pool: 
         let seller = seller_in(&fixture, code).await;
         let order_id = checkout(&fixture.app, &seller, &buyer).await;
         let (status, body) = bind(&fixture.app, &buyer.token, &order_id, "bitcoin").await;
-        assert_eq!(status, StatusCode::CONFLICT, "{code}: {body}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{code}: {body}");
         assert_eq!(body["error"]["reason"], json!("fx_reference_unavailable"));
         assert_unbound_without_side_effects(&facts(&pool, &order_id).await, &fixture.paykit, code);
     }
@@ -723,7 +723,12 @@ async fn the_sampler_stores_one_sample_per_currency_from_one_fetch(pool: PgPool)
     assert_eq!(
         sample_fx_rate(&pool, url, now).await.unwrap(),
         0,
-        "the bucket constraint caps each currency at one sample"
+        "the bucket guard caps each 60s bucket at one fetch"
+    );
+    assert_eq!(
+        fixture.fx.fetch_count(),
+        1,
+        "second call in same 60s bucket skips outbound fetch"
     );
     assert_eq!(
         fixture.fx.fetch_count(),
@@ -734,12 +739,15 @@ async fn the_sampler_stores_one_sample_per_currency_from_one_fetch(pool: PgPool)
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn the_sampler_rejects_an_outlier_for_its_own_currency_only(pool: PgPool) {
+async fn the_sampler_admits_valid_volatility_while_isolating_missing_and_stale_tickers(
+    pool: PgPool,
+) {
     let fixture = fixture(pool.clone()).await;
     let now = fixture.app.clock.now();
     seed_all_references(&pool, now - Duration::seconds(60)).await;
     let url = &fixture.app.state.config.fx_feed_url;
-    // EUR jumps 10%; JPY carries no ticker; GBP is stale; the rest hold.
+    // EUR moves +10% (valid positive finite move, admitted so rolling median
+    // never freezes); JPY carries no ticker; GBP is stale; the rest hold.
     let current = now.timestamp_millis();
     let tickers: Vec<String> = PRICES
         .iter()
@@ -760,7 +768,7 @@ async fn the_sampler_rejects_an_outlier_for_its_own_currency_only(pool: PgPool) 
         .set_body(format!(r#"{{"tickers":[{}]}}"#, tickers.join(",")));
 
     let accepted = sample_fx_rate(&pool, url, now).await.unwrap();
-    assert_eq!(accepted, 4, "USD, CHF, CAD and AUD");
+    assert_eq!(accepted, 5, "AUD, CAD, CHF, EUR, and USD");
     let stored: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT currency::text FROM fx_rate_samples \
          WHERE accepted_at = $1 ORDER BY 1",
@@ -769,7 +777,7 @@ async fn the_sampler_rejects_an_outlier_for_its_own_currency_only(pool: PgPool) 
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(stored, ["AUD", "CAD", "CHF", "USD"]);
+    assert_eq!(stored, ["AUD", "CAD", "CHF", "EUR", "USD"]);
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
@@ -1549,4 +1557,83 @@ async fn the_currency_registry_refuses_before_the_listing_lifecycle_is_read(pool
         .await
         .unwrap();
     assert_eq!(bids, 0, "nothing was recorded");
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn partial_bucket_retries_missing_currencies_and_pruning_preserves_30d_fallback(
+    pool: PgPool,
+) {
+    let fixture = fixture(pool.clone()).await;
+    let now = fixture.app.clock.now();
+    let url = &fixture.app.state.config.fx_feed_url;
+
+    // 1. Partial bucket: first call only delivers USD (1 of 7 expected).
+    fixture
+        .fx
+        .set_body(fx_body(price_of("USD"), now.timestamp_millis()));
+    assert_eq!(sample_fx_rate(&pool, url, now).await.unwrap(), 1);
+    assert_eq!(fixture.fx.fetch_count(), 1);
+
+    // Same 60s bucket retries when the feed recovers and fills the remaining 6.
+    let full_body = |ts_ms: i64| {
+        let tickers: Vec<String> = PRICES
+            .iter()
+            .map(|(currency, price)| {
+                format!(
+                    r#"{{"symbol":"BTC{currency}","lastPrice":"{price}","base":"BTC","quote":"{currency}","lastUpdatedAt":{ts_ms}}}"#
+                )
+            })
+            .collect();
+        format!(r#"{{"tickers":[{}]}}"#, tickers.join(","))
+    };
+    fixture.fx.set_body(full_body(now.timestamp_millis()));
+    assert_eq!(
+        sample_fx_rate(&pool, url, now + Duration::seconds(10))
+            .await
+            .unwrap(),
+        6,
+        "partial bucket retried and populated the 6 missing currencies"
+    );
+    assert_eq!(fixture.fx.fetch_count(), 2);
+
+    // Once all 7 expected currencies exist in the bucket, another call in the
+    // same 60s bucket skips outbound HTTP completely.
+    assert_eq!(
+        sample_fx_rate(&pool, url, now + Duration::seconds(20))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(fixture.fx.fetch_count(), 2, "complete bucket skips fetch");
+
+    // 2. Per-currency >61m outage: seed 2 more full minutes so EUR has 3
+    //    historical samples, then run USD-only ticks 90 minutes later (which
+    //    execute DELETE FROM fx_rate_samples). EUR's latest 3 samples inside
+    //    30 days MUST survive pruning so eur_cents_reference keeps working.
+    for step in [1_i64, 2] {
+        let t = now + Duration::seconds(60 * step);
+        fixture.fx.set_body(full_body(t.timestamp_millis()));
+        assert_eq!(sample_fx_rate(&pool, url, t).await.unwrap(), 7);
+    }
+    let outage_t = now + Duration::minutes(90);
+    fixture
+        .fx
+        .set_body(fx_body(price_of("USD"), outage_t.timestamp_millis()));
+    assert_eq!(sample_fx_rate(&pool, url, outage_t).await.unwrap(), 1);
+
+    let eur_remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM fx_rate_samples WHERE currency = 'EUR'")
+            .fetch_one(&pool)
+            .await
+            .expect("eur sample count");
+    assert_eq!(
+        eur_remaining, 3,
+        "latest 3 EUR samples inside 30d window survive USD-driven pruning"
+    );
+    let mut conn = pool.acquire().await.expect("conn");
+    let eur_cents =
+        marketplace_service::fx::eur_cents_reference(&mut conn, Currency::Usd, 2, 10_000, outage_t)
+            .await
+            .expect("30-day EUR accounting fallback succeeds after 90-minute EUR outage");
+    assert!(eur_cents > 0);
 }

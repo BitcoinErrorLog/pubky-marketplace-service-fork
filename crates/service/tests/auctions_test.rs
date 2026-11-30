@@ -931,3 +931,97 @@ async fn unsold_close_notifies_the_bidders(pool: PgPool) {
         )]
     );
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn won_auction_populates_payment_merchandise_and_preserves_paypal_manual_review_reservation(
+    pool: PgPool,
+) {
+    let app = test_app(pool).await;
+    let seller = new_actor(&app).await;
+    let winner = new_actor(&app).await;
+    let runner_up = new_actor(&app).await;
+    let (status, body) = execute(
+        &app,
+        &seller.token,
+        &register_auction_command(&seller.pubky),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register: {body}");
+    let (status, body) = execute(
+        &app,
+        &winner.token,
+        &place_bid_command(&seller.pubky, 77, 10_000, 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bid 1: {body}");
+    let (status, body) = execute(
+        &app,
+        &runner_up.token,
+        &place_bid_command(&seller.pubky, 78, 8_000, 2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bid 2: {body}");
+    app.clock.advance_seconds(11 * 60);
+
+    let (status, body) = execute(
+        &app,
+        &seller.token,
+        &close_auction_command(&seller.pubky, 3, 991),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "close: {body}");
+    assert_eq!(body["result"]["outcome"], json!("sold"), "{body}");
+    let order_id = body["result"]["order"]["id"].as_str().expect("order id");
+    let payment_id = body["result"]["payment"]["id"]
+        .as_str()
+        .expect("payment id");
+    let total_minor = body["result"]["order"]["total"]["amount_minor"]
+        .as_i64()
+        .expect("total");
+
+    // 1. Auction payment persists merchandise_* columns cleanly.
+    let (merch_amount, merch_currency, merch_exp): (Option<i64>, Option<String>, Option<i32>) =
+        sqlx::query_as(
+            "SELECT merchandise_amount_minor, merchandise_currency, merchandise_exponent \
+             FROM payments WHERE id = $1::uuid",
+        )
+        .bind(payment_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("payment row");
+    assert_eq!(merch_amount, Some(total_minor));
+    assert_eq!(merch_currency.as_deref(), Some("USD"));
+    assert_eq!(merch_exp, Some(2));
+
+    // 2. PayPal auction reservation in manual_review is preserved by expiry sweep.
+    sqlx::query("UPDATE orders SET payment_method = 'paypal' WHERE id = $1::uuid")
+        .bind(order_id)
+        .execute(&app.pool)
+        .await
+        .expect("set paypal");
+    sqlx::query(
+        "UPDATE payments SET adapter = 'paypal', state = 'manual_review', \
+         manual_review_entered_at = $2 WHERE id = $1::uuid",
+    )
+    .bind(payment_id)
+    .bind(app.clock.now())
+    .execute(&app.pool)
+    .await
+    .expect("set manual_review");
+
+    app.clock.advance_seconds(48 * 3600);
+    let expired = marketplace_service::expiry::expire_due_reservations(&app.pool, app.clock.now())
+        .await
+        .expect("expiry sweep");
+    assert_eq!(
+        expired, 0,
+        "PayPal auction reservation in manual_review must be preserved"
+    );
+    let res_status: String =
+        sqlx::query_scalar("SELECT status FROM reservations WHERE buyer_pubky = $1 LIMIT 1")
+            .bind(&winner.pubky)
+            .fetch_one(&app.pool)
+            .await
+            .expect("reservation status");
+    assert_eq!(res_status, "active");
+}

@@ -1042,26 +1042,65 @@ impl AddressSearchRuntime {
     }
 }
 
-/// Builds the runtime from the environment. `None` when the kill switch is
-/// set: the route then answers `address_search_unavailable`.
+fn optional_non_empty_env(name: &str) -> anyhow::Result<Option<String>> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be valid UTF-8"),
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
+/// Builds the runtime from the environment. `None` when disabled via
+/// `ADDRESS_SEARCH_DISABLED=true` or `ADDRESS_SEARCH_ENABLED=false`; the route
+/// then answers `address_search_unavailable`.
 pub fn runtime_from_env() -> anyhow::Result<Option<Arc<AddressSearchRuntime>>> {
-    let disabled = matches!(
-        std::env::var(ENV_DISABLED).ok().as_deref().map(str::trim),
-        Some("1") | Some("true") | Some("TRUE") | Some("yes")
-    );
-    if disabled {
+    let parse_opt_bool = |name: &str| -> anyhow::Result<Option<bool>> {
+        let Some(trimmed) = optional_non_empty_env(name)? else {
+            return Ok(None);
+        };
+        if trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+            || trimmed == "1"
+        {
+            Ok(Some(true))
+        } else if trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("no")
+            || trimmed == "0"
+        {
+            Ok(Some(false))
+        } else {
+            anyhow::bail!("{name} must be a boolean (true/false/1/0/yes/no)")
+        }
+    };
+    let disabled = parse_opt_bool(ENV_DISABLED)?;
+    let enabled = parse_opt_bool("ADDRESS_SEARCH_ENABLED")?;
+    if disabled == Some(true) && enabled == Some(true) {
+        anyhow::bail!(
+            "{ENV_DISABLED} and ADDRESS_SEARCH_ENABLED cannot both be true at the same time"
+        );
+    }
+    if disabled == Some(true) || enabled == Some(false) {
         return Ok(None);
     }
-    let upstream = std::env::var(ENV_UPSTREAM_URL)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_UPSTREAM_URL.to_string());
-    let header = match std::env::var(ENV_CLIENT_IP_HEADER)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-    {
+    let explicit_upstream = optional_non_empty_env(ENV_UPSTREAM_URL)?;
+    let uses_default_upstream = explicit_upstream.is_none();
+    let upstream = explicit_upstream.unwrap_or_else(|| DEFAULT_UPSTREAM_URL.to_string());
+    if uses_default_upstream {
+        tracing::info!(
+            upstream = DEFAULT_UPSTREAM_URL,
+            "address search proxy using default public Photon upstream; set ADDRESS_SEARCH_UPSTREAM_URL to override or ADDRESS_SEARCH_DISABLED=true to disable"
+        );
+    }
+    let header = match optional_non_empty_env(ENV_CLIENT_IP_HEADER)? {
         Some(name) => Some(
-            HeaderName::from_bytes(name.trim().as_bytes())
+            HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| anyhow::anyhow!("{ENV_CLIENT_IP_HEADER} is not a header name"))?,
         ),
         None => None,
@@ -1074,10 +1113,9 @@ pub fn runtime_from_env() -> anyhow::Result<Option<Arc<AddressSearchRuntime>>> {
 }
 
 pub(crate) fn env_u32(name: &str, default: u32) -> anyhow::Result<u32> {
-    match std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+    match optional_non_empty_env(name)? {
         None => Ok(default),
         Some(raw) => raw
-            .trim()
             .parse::<u32>()
             .ok()
             .filter(|value| *value >= 1 && *value <= 10_000)
@@ -1315,5 +1353,65 @@ mod tests {
             bucket.take(t2 + Duration::seconds(90), rate, capacity),
             Ok(())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_address_search_env_vars_fail_closed() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::Mutex;
+
+        use super::{
+            runtime_from_env, ENV_CLIENT_IP_HEADER, ENV_CLIENT_PER_MINUTE, ENV_DISABLED,
+            ENV_UPSTREAM_PER_SECOND, ENV_UPSTREAM_URL,
+        };
+
+        struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (name, previous) in &self.0 {
+                    match previous {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let bad = OsStr::from_bytes(b"\xff\xfe");
+        let all_vars = [
+            ENV_DISABLED,
+            "ADDRESS_SEARCH_ENABLED",
+            ENV_UPSTREAM_URL,
+            ENV_CLIENT_IP_HEADER,
+            ENV_CLIENT_PER_MINUTE,
+            ENV_UPSTREAM_PER_SECOND,
+        ];
+        let _restore = EnvRestore(
+            all_vars
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect(),
+        );
+        for name in all_vars {
+            std::env::remove_var(name);
+        }
+        for tested in [
+            ENV_UPSTREAM_URL,
+            ENV_CLIENT_IP_HEADER,
+            ENV_CLIENT_PER_MINUTE,
+            ENV_UPSTREAM_PER_SECOND,
+        ] {
+            std::env::set_var(tested, bad);
+            let error = runtime_from_env().expect_err("non-UTF-8 address search env must fail");
+            std::env::remove_var(tested);
+            assert!(
+                error.to_string().contains("must be valid UTF-8"),
+                "{tested}: {error}"
+            );
+        }
     }
 }

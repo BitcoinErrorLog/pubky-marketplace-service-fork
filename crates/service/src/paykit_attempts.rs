@@ -988,3 +988,115 @@ pub async fn resolve_needs_review(
     }
     Ok(resolved.rows_affected() == 1)
 }
+
+/// Operator recovery for a paid USDT order whose `payment_finality` remained
+/// `pending` or `reverted` past the automatic 7-day polling cutoff: marks the
+/// order's `payment_finality = 'final'`, appends an audited
+/// `payment.finality_confirmed` event, and resolves any matching
+/// `usdt_finality_*` `needs_review` row in the same transaction so manual
+/// fulfillment and connector order pushes can proceed.
+pub async fn confirm_usdt_finality(
+    pool: &PgPool,
+    order_id: Uuid,
+    invoice_id: Uuid,
+    note: &str,
+    operator: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let note = note.trim();
+    let operator = operator.trim();
+    if note.is_empty() || note.chars().count() > 500 {
+        anyhow::bail!("the note must be 1 to 500 characters");
+    }
+    if operator.is_empty() || operator.chars().count() > 128 {
+        anyhow::bail!("the operator must be 1 to 128 characters");
+    }
+    let mut tx = pool.begin().await?;
+    let payment_state: Option<(String,)> =
+        sqlx::query_as("SELECT state FROM payments WHERE order_id = $1 FOR UPDATE")
+            .bind(order_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("confirmed") {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let Some(order) = fetch_order_for_update(&mut tx, order_id).await? else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    let poll_days = crate::workers::USDT_FINALITY_POLL_DAYS;
+    if order.payment_method.as_deref() != Some("paykit")
+        || order.payment_asset.as_deref() != Some("USDT")
+        || order.paykit_api.as_deref() != Some("upstream")
+        || order.paykit_request_state.as_deref() != Some("confirmed")
+        || order.paykit_invoice_id != Some(invoice_id)
+        || !matches!(
+            order.payment_finality.as_deref(),
+            Some("pending" | "reverted")
+        )
+        || order
+            .payment_finality_at
+            .is_none_or(|since| since + chrono::Duration::days(poll_days) > now)
+    {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let updated: Option<(i64,)> = sqlx::query_as(
+        "UPDATE orders SET payment_finality = 'final', payment_finality_at = $2, \
+         revision = revision + 1, updated_at = $2 \
+         WHERE id = $1 \
+           AND payment_method = 'paykit' \
+           AND payment_asset = 'USDT' \
+           AND paykit_api = 'upstream' \
+           AND paykit_request_state = 'confirmed' \
+           AND paykit_invoice_id = $3 \
+           AND payment_finality IN ('pending', 'reverted') \
+           AND payment_finality_at IS NOT NULL \
+           AND payment_finality_at + make_interval(days => $4) <= $2 \
+         RETURNING revision",
+    )
+    .bind(order_id)
+    .bind(now)
+    .bind(invoice_id)
+    .bind(i32::try_from(poll_days)?)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((revision,)) = updated else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    crate::executor::insert_event(
+        &mut tx,
+        Uuid::new_v4(),
+        &ids::order_aggregate_id(order_id),
+        revision,
+        operator,
+        "payment.finality_confirmed",
+        now,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE paykit_superseded_attempts SET state = 'resolved', \
+         resolution_outcome = 'dismissed', resolution_note = $3, \
+         resolved_by = $4, resolved_at = $5 \
+         WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' \
+         AND review_reason = 'detected_unconfirmed' \
+         AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')",
+    )
+    .bind(order_id)
+    .bind(invoice_id)
+    .bind(note)
+    .bind(operator)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    tracing::info!(
+        order_id = %order_id,
+        invoice_id = %invoice_id,
+        operator,
+        "operator confirmed USDT payment finality"
+    );
+    Ok(true)
+}

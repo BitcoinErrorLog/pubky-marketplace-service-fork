@@ -366,51 +366,68 @@ impl Config {
     }
 
     pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_env_with_refusal_audit(true)
+    }
+
+    /// Parses configuration for `connector-worker`, which never runs refusal
+    /// audit and does not require refusal-audit database logins, HMAC keys,
+    /// or compliance-attestation env vars.
+    pub fn from_env_for_connector_worker() -> anyhow::Result<Self> {
+        Self::from_env_with_refusal_audit(false)
+    }
+
+    fn from_env_with_refusal_audit(load_refusal_audit: bool) -> anyhow::Result<Self> {
         let database_url = std::env::var("DATABASE_URL")
             .map_err(|_| anyhow::anyhow!("DATABASE_URL must be set"))?;
-        let mut has_refusal_audit_setting = false;
-        for name in [
-            "REFUSAL_AUDIT_DATABASE_URL",
-            "REFUSAL_AUDIT_RETENTION_DATABASE_URL",
-            "REFUSAL_AUDIT_HMAC_ROOT_B64",
-            "REFUSAL_AUDIT_HMAC_KEY_EPOCH",
-            "REFUSAL_AUDIT_HMAC_PREVIOUS_ROOT_B64",
-            "REFUSAL_AUDIT_HMAC_PREVIOUS_KEY_EPOCH",
-        ] {
-            if optional_env(name)?.is_some() {
-                has_refusal_audit_setting = true;
-            }
-        }
         let (refusal_audit_database_url, refusal_audit_retention_database_url, refusal_audit_keys) =
-            if has_refusal_audit_setting {
-                let writer_url = required_postgres_url(
+            if load_refusal_audit {
+                let mut has_refusal_audit_setting = false;
+                for name in [
                     "REFUSAL_AUDIT_DATABASE_URL",
-                    crate::refusal_audit::WRITER_LOGIN,
-                )?;
-                let retention_url = required_postgres_url(
                     "REFUSAL_AUDIT_RETENTION_DATABASE_URL",
-                    crate::refusal_audit::RETENTION_LOGIN,
-                )?;
-                reject_audit_url_reuse(&database_url, &writer_url)?;
-                reject_audit_url_reuse(&database_url, &retention_url)?;
-                reject_audit_url_reuse(&writer_url, &retention_url)?;
-                let keys = refusal_audit_keys_from_env()?;
-                (Some(writer_url), Some(retention_url), Some(keys))
+                    "REFUSAL_AUDIT_HMAC_ROOT_B64",
+                    "REFUSAL_AUDIT_HMAC_KEY_EPOCH",
+                    "REFUSAL_AUDIT_HMAC_PREVIOUS_ROOT_B64",
+                    "REFUSAL_AUDIT_HMAC_PREVIOUS_KEY_EPOCH",
+                ] {
+                    if optional_env(name)?.is_some() {
+                        has_refusal_audit_setting = true;
+                    }
+                }
+                let audit = if has_refusal_audit_setting {
+                    let writer_url = required_postgres_url(
+                        "REFUSAL_AUDIT_DATABASE_URL",
+                        crate::refusal_audit::WRITER_LOGIN,
+                    )?;
+                    let retention_url = required_postgres_url(
+                        "REFUSAL_AUDIT_RETENTION_DATABASE_URL",
+                        crate::refusal_audit::RETENTION_LOGIN,
+                    )?;
+                    reject_audit_url_reuse(&database_url, &writer_url)?;
+                    reject_audit_url_reuse(&database_url, &retention_url)?;
+                    reject_audit_url_reuse(&writer_url, &retention_url)?;
+                    let keys = refusal_audit_keys_from_env()?;
+                    (Some(writer_url), Some(retention_url), Some(keys))
+                } else {
+                    (None, None, None)
+                };
+                // Compliance-attestation flags are optional; validate UTF-8 and
+                // boolean syntax whenever present (including blank or
+                // whitespace-only values) without blocking startup when unset
+                // or false.
+                for name in [
+                    "REFUSAL_AUDIT_BACKUP_EXPIRY_ATTESTED",
+                    "REFUSAL_AUDIT_REPLICA_EXPIRY_ATTESTED",
+                    "REFUSAL_AUDIT_RESIDUAL_RISK_ACCEPTED",
+                ] {
+                    if optional_env(name)?.is_some() {
+                        let _ = env_bool(name, false)?;
+                    }
+                }
+                audit
             } else {
                 (None, None, None)
             };
-        // Compliance-attestation flags are optional; validate UTF-8 and
-        // boolean syntax whenever present (including blank or whitespace-only
-        // values) without blocking startup when unset or false.
-        for name in [
-            "REFUSAL_AUDIT_BACKUP_EXPIRY_ATTESTED",
-            "REFUSAL_AUDIT_REPLICA_EXPIRY_ATTESTED",
-            "REFUSAL_AUDIT_RESIDUAL_RISK_ACCEPTED",
-        ] {
-            if optional_env(name)?.is_some() {
-                let _ = env_bool(name, false)?;
-            }
-        }
         let bind_addr = std::env::var("BIND_ADDR")
             .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
             .parse()?;
@@ -681,20 +698,12 @@ impl Config {
 
     /// Configuration used by the integration test harness.
     pub fn for_tests() -> Self {
-        let test_root =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]);
         Self {
             bind_addr: "127.0.0.1:0".parse().expect("valid test bind address"),
             database_url: String::new(),
-            refusal_audit_database_url: Some(
-                "postgres://writer@audit.test/refusal_audit".to_string(),
-            ),
-            refusal_audit_retention_database_url: Some(
-                "postgres://retention@audit.test/refusal_audit".to_string(),
-            ),
-            refusal_audit_keys: Some(
-                AuditKeys::parse(&test_root, "1", None, None).expect("test audit key parses"),
-            ),
+            refusal_audit_database_url: None,
+            refusal_audit_retention_database_url: None,
+            refusal_audit_keys: None,
             allowed_origins: vec![HeaderValue::from_static("http://localhost:3000")],
             auth_token_window_seconds: 120,
             session_ttl_seconds: 86_400,
@@ -2350,5 +2359,34 @@ mod tests {
     fn for_tests_defaults_paypal_checkout_to_live() {
         let config = Config::for_tests();
         assert_eq!(config.paypal_checkout_url, DEFAULT_PAYPAL_CHECKOUT_URL);
+        assert!(config.refusal_audit_database_url.is_none());
+        assert!(config.refusal_audit_retention_database_url.is_none());
+        assert!(config.refusal_audit_keys.is_none());
+    }
+
+    #[test]
+    fn connector_worker_config_ignores_refusal_audit_env_vars() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        // Even with partial or invalid refusal-audit settings in the environment,
+        // `connector-worker` boots without requiring refusal-audit credentials.
+        let _env = EnvGuard::set(&[
+            ("DATABASE_URL", Some("postgres://example.invalid/test")),
+            (
+                "REFUSAL_AUDIT_DATABASE_URL",
+                Some("postgres://partial@audit.invalid/db"),
+            ),
+            ("REFUSAL_AUDIT_RETENTION_DATABASE_URL", None),
+            ("REFUSAL_AUDIT_HMAC_ROOT_B64", None),
+            ("REFUSAL_AUDIT_HMAC_KEY_EPOCH", None),
+            ("REFUSAL_AUDIT_BACKUP_EXPIRY_ATTESTED", Some("false")),
+            ("FX_FEED_PROVIDER", None),
+            ("FX_FEED_URL", None),
+            ("STORE_SELLER_PUBKY", None),
+        ]);
+        let config =
+            Config::from_env_for_connector_worker().expect("connector worker ignores audit env");
+        assert!(config.refusal_audit_database_url.is_none());
+        assert!(config.refusal_audit_retention_database_url.is_none());
+        assert!(config.refusal_audit_keys.is_none());
     }
 }

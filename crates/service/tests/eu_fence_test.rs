@@ -1636,3 +1636,24 @@ async fn the_annual_limit_read_fails_closed_without_the_shop_record(pool: PgPool
     let (code, body) = annual_limit(&app, &seller.actor.token, &seller.actor).await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn stale_fx_samples_past_one_hour_still_allow_non_eur_eu_fence_checks(pool: PgPool) {
+    let (app, homeserver) = app_with_fence(pool, true).await;
+    // Seed USD & EUR reference samples, then advance clock 3 hours (past the
+    // 1-hour live BTC quoting window) to simulate a Blocktank outage.
+    seed_usd_and_eur(&app).await;
+    app.clock.advance_seconds(3 * 3600);
+
+    let seller = Seller::priced(&app, &homeserver, Some("private"), "IE", 10_000).await;
+    let buyer = new_actor(&app).await;
+    let created = buy(&app, &buyer, &seller.actor, 1, Some("IE")).await;
+    assert_accepted(&created);
+    let paid = pay(&app, &buyer, &payment_id_of(&created), 1).await;
+    assert_eq!(
+        paid.0,
+        StatusCode::OK,
+        "EU-fence check uses persisted fallback reference when 1h FX window is stale: {}",
+        paid.1
+    );
+}

@@ -1527,7 +1527,7 @@ impl PaykitClient {
             let bytes = response
                 .bytes()
                 .await
-                .map_err(|_| PaykitRequestError::Rejected)?;
+                .map_err(|_| PaykitRequestError::Unavailable)?;
             let prepared = match self.api {
                 PaykitApi::Fork => serde_json::from_slice::<ForkPrepared>(&bytes)
                     .ok()
@@ -1662,7 +1662,7 @@ impl PaykitClient {
             let bytes = response
                 .bytes()
                 .await
-                .map_err(|_| PaykitRequestError::Rejected)?;
+                .map_err(|_| PaykitRequestError::Unavailable)?;
             let prepared = serde_json::from_slice::<AssetsEcho>(&bytes)
                 .ok()
                 .filter(|echo| echo.state == "prepared")

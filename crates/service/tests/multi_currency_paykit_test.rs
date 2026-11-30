@@ -564,7 +564,7 @@ async fn a_conversion_with_an_unusable_leg_is_refused_before_paykit_is_called(po
     f.fx.set_status(500);
     let order = checkout(&f).await;
     let (status, body) = bind(&f, &order.order_id, "paykit").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["reason"], json!("fx_reference_unavailable"));
 }
 

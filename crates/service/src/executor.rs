@@ -357,7 +357,7 @@ pub async fn execute_with_edge(
             .await;
         }
         if reads_records {
-            reads = RecordReads::read(state, actor, &command).await?;
+            reads = Box::pin(RecordReads::read(state, actor, &command)).await?;
         }
         Some(flight)
     } else {
@@ -389,11 +389,19 @@ pub async fn execute_with_edge(
     }
 
     let now = state.clock.now();
+    // If pre-tx stale USDT finality recheck just promoted `payment_finality`
+    // to `final` from the caller's exact `expected_revision`, advance the
+    // dispatch command's `expected_revision` to that freshly bumped revision
+    // while keeping `command` (and `request_hash`) untouched for replay.
+    let mut dispatch_command = command.clone();
+    if let Some(new_revision) = reads.rechecked_order_revision {
+        dispatch_command.expected_revision = new_revision;
+    }
     let outcome = Box::pin(dispatch(
         state,
         &mut tx,
         actor,
-        &command,
+        &dispatch_command,
         &reads,
         &prefetched,
         &synced,
@@ -804,6 +812,8 @@ struct RecordReads {
     offer_record: crate::handlers::offers::RecordPrefetch,
     locks: crate::handlers::locks::LocksPrefetch,
     terms: crate::seller_terms::TermsRead,
+    refund_chain: Option<crate::handlers::returns::RefundChainPrefetch>,
+    rechecked_order_revision: Option<i64>,
 }
 
 impl RecordReads {
@@ -813,12 +823,14 @@ impl RecordReads {
             offer_record: crate::handlers::offers::RecordPrefetch::NotNeeded,
             locks: crate::handlers::locks::LocksPrefetch::NotNeeded,
             terms: crate::seller_terms::TermsRead::not_read(homeserver_configured),
+            refund_chain: None,
+            rechecked_order_revision: None,
         }
     }
 
-    /// Whether `command` reads any of them.
+    /// Whether `command` performs any pre-transaction external read.
     fn wanted(state: &AppState, command: &Command) -> bool {
-        state.homeserver.is_some()
+        let homeserver_wanted = state.homeserver.is_some()
             && match &command.payload {
                 CommandPayload::SyncDrop(_)
                 | CommandPayload::CreateOffer(_)
@@ -827,7 +839,22 @@ impl RecordReads {
                 | CommandPayload::PrepareLocks(_) => true,
                 CommandPayload::AdvanceSandboxPayment(_) => state.config.sandbox_payments_enabled,
                 _ => false,
-            }
+            };
+        let refund_chain_wanted = state.refund_chain.is_some()
+            && matches!(&command.payload, CommandPayload::RecordExternalRefund(_));
+        let finality_recheck_wanted = state
+            .payments
+            .as_ref()
+            .and_then(|payments| payments.paykit.as_ref())
+            .is_some()
+            && matches!(
+                &command.payload,
+                CommandPayload::ShipOrder(_)
+                    | CommandPayload::UpdateTracking(_)
+                    | CommandPayload::MarkReadyForPickup(_)
+                    | CommandPayload::ConfirmPickup(_)
+            );
+        homeserver_wanted || refund_chain_wanted || finality_recheck_wanted
     }
 
     /// Reads them, each only for a command that passes the checks its
@@ -836,12 +863,14 @@ impl RecordReads {
         let homeserver = state.homeserver.as_deref();
         let mut reads = Self::none(homeserver.is_some());
         match &command.payload {
-            CommandPayload::SyncDrop(_) => {
+            CommandPayload::SyncDrop(_) if homeserver.is_some() => {
                 reads.drop_record = crate::handlers::drops::prefetch(homeserver, command).await;
             }
             CommandPayload::CreateOffer(_)
             | CommandPayload::CounterOffer(_)
-            | CommandPayload::AcceptOffer(_) => {
+            | CommandPayload::AcceptOffer(_)
+                if homeserver.is_some() =>
+            {
                 reads.offer_record = crate::handlers::offers::record_prefetch(
                     &state.pool,
                     homeserver,
@@ -851,7 +880,7 @@ impl RecordReads {
                 )
                 .await?;
             }
-            CommandPayload::PrepareLocks(_) => {
+            CommandPayload::PrepareLocks(_) if homeserver.is_some() => {
                 reads.locks = crate::handlers::locks::prefetch(
                     &state.pool,
                     state.locks.as_deref(),
@@ -861,7 +890,9 @@ impl RecordReads {
                 )
                 .await?;
             }
-            CommandPayload::AdvanceSandboxPayment(payload) => {
+            CommandPayload::AdvanceSandboxPayment(payload)
+                if homeserver.is_some() && state.config.sandbox_payments_enabled =>
+            {
                 reads.terms = crate::handlers::payment::terms_read(
                     &state.pool,
                     homeserver,
@@ -870,6 +901,106 @@ impl RecordReads {
                     payload,
                 )
                 .await?;
+            }
+            CommandPayload::RecordExternalRefund(payload) => {
+                if let Some(chain) = state.refund_chain.as_deref() {
+                    reads.refund_chain = crate::handlers::returns::prefetch_refund_chain_check(
+                        &state.pool,
+                        actor,
+                        command,
+                        payload,
+                        chain,
+                    )
+                    .await?;
+                }
+            }
+            CommandPayload::ShipOrder(payload)
+                if command.aggregate_id
+                    == marketplace_domain::ids::order_aggregate_id(payload.order_id) =>
+            {
+                match crate::workers::recheck_stale_usdt_finality_once(
+                    state,
+                    payload.order_id,
+                    actor,
+                    false,
+                    Some(command.expected_revision),
+                    state.clock.now(),
+                )
+                .await
+                {
+                    Ok(new_revision) => reads.rechecked_order_revision = new_revision,
+                    Err(error) => tracing::warn!(
+                        order_id = %payload.order_id,
+                        %error,
+                        "on-demand stale USDT finality recheck failed"
+                    ),
+                }
+            }
+            CommandPayload::UpdateTracking(payload)
+                if command.aggregate_id
+                    == marketplace_domain::ids::order_aggregate_id(payload.order_id) =>
+            {
+                match crate::workers::recheck_stale_usdt_finality_once(
+                    state,
+                    payload.order_id,
+                    actor,
+                    false,
+                    Some(command.expected_revision),
+                    state.clock.now(),
+                )
+                .await
+                {
+                    Ok(new_revision) => reads.rechecked_order_revision = new_revision,
+                    Err(error) => tracing::warn!(
+                        order_id = %payload.order_id,
+                        %error,
+                        "on-demand stale USDT finality recheck failed"
+                    ),
+                }
+            }
+            CommandPayload::MarkReadyForPickup(payload)
+                if command.aggregate_id
+                    == marketplace_domain::ids::order_aggregate_id(payload.order_id) =>
+            {
+                match crate::workers::recheck_stale_usdt_finality_once(
+                    state,
+                    payload.order_id,
+                    actor,
+                    false,
+                    Some(command.expected_revision),
+                    state.clock.now(),
+                )
+                .await
+                {
+                    Ok(new_revision) => reads.rechecked_order_revision = new_revision,
+                    Err(error) => tracing::warn!(
+                        order_id = %payload.order_id,
+                        %error,
+                        "on-demand stale USDT finality recheck failed"
+                    ),
+                }
+            }
+            CommandPayload::ConfirmPickup(payload)
+                if command.aggregate_id
+                    == marketplace_domain::ids::order_aggregate_id(payload.order_id) =>
+            {
+                match crate::workers::recheck_stale_usdt_finality_once(
+                    state,
+                    payload.order_id,
+                    actor,
+                    true,
+                    Some(command.expected_revision),
+                    state.clock.now(),
+                )
+                .await
+                {
+                    Ok(new_revision) => reads.rechecked_order_revision = new_revision,
+                    Err(error) => tracing::warn!(
+                        order_id = %payload.order_id,
+                        %error,
+                        "on-demand stale USDT finality recheck failed"
+                    ),
+                }
             }
             _ => {}
         }
@@ -1259,7 +1390,8 @@ async fn dispatch(
                 command,
                 payload,
                 state.attestor.as_deref(),
-                state.refund_chain.as_deref(),
+                state.refund_chain.is_some(),
+                reads.refund_chain.as_ref(),
                 now,
             )
             .await

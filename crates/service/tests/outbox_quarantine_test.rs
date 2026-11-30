@@ -191,3 +191,56 @@ async fn a_malformed_notification_row_is_quarantined_alone(pool: PgPool) {
         0
     );
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn malformed_paykit_outbox_rows_quarantine_and_do_not_abort_run_once(pool: PgPool) {
+    let (app, _paykit) = test_app_with_payments(pool.clone()).await;
+    let (bad_activate_id, _) =
+        enqueue(&pool, "paykit.activate", |_| json!({ "broken": true })).await;
+    let (missing_order_id, _) = enqueue(&pool, "paykit.activate", |_| {
+        json!({
+            "invoice_id": Uuid::new_v4().to_string(),
+            "order_id": Uuid::new_v4().to_string(),
+            "activation_attempt": 1
+        })
+    })
+    .await;
+    let (bad_void_id, _) = enqueue(&pool, "paykit.void", |_| json!({ "invoice_id": "nope" })).await;
+    let (_, valid_event_id) = enqueue(&pool, "notification.order_created", |p| p).await;
+
+    let now = app.clock.now();
+    let summary = marketplace_service::workers::run_once(&app.state, Uuid::new_v4(), now)
+        .await
+        .expect("run_once completes cleanly past malformed paykit rows");
+    assert_eq!(
+        summary.outbox_delivered, 1,
+        "valid notification behind malformed paykit rows still delivered"
+    );
+    assert_eq!(
+        count(
+            &pool,
+            &format!("SELECT COUNT(*) FROM notifications WHERE event_id = '{valid_event_id}'")
+        )
+        .await,
+        1
+    );
+
+    for (row_id, expected_reason) in [
+        (bad_activate_id, "malformed_paykit_payload"),
+        (missing_order_id, "missing_paykit_order"),
+        (bad_void_id, "malformed_paykit_payload"),
+    ] {
+        let (quarantined, reason, delivered_at, lease): QuarantineFacts = sqlx::query_as(
+            "SELECT quarantined_at, quarantine_reason, delivered_at, lease_until \
+             FROM outbox WHERE id = $1",
+        )
+        .bind(row_id)
+        .fetch_one(&pool)
+        .await
+        .expect("quarantined row");
+        assert_eq!(quarantined, Some(now), "row {row_id}");
+        assert_eq!(reason.as_deref(), Some(expected_reason), "row {row_id}");
+        assert_eq!(delivered_at, None, "row {row_id}");
+        assert_eq!(lease, None, "row {row_id}");
+    }
+}

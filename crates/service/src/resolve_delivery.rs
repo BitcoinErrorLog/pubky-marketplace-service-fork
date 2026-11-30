@@ -147,9 +147,11 @@ async fn claim_due_resolve_rows(
     .await
 }
 
+const RESOLVE_DELIVERY_CONCURRENCY: usize = 8;
+
 /// One delivery pass: claims due rows and delivers each against its pinned
-/// endpoint. Returns the number of rows that reached a finished state
-/// (delivered or terminated) this pass.
+/// endpoint with bounded concurrency. Returns the number of rows that reached
+/// a finished state (delivered or terminated) this pass.
 pub async fn deliver_due_resolve_rows(
     state: &AppState,
     paykit: &PaykitClient,
@@ -157,11 +159,10 @@ pub async fn deliver_due_resolve_rows(
     lease_seconds: i64,
 ) -> anyhow::Result<u64> {
     let claimed = claim_due_resolve_rows(&state.pool, now, lease_seconds).await?;
-    let mut finished = 0u64;
-    for row in &claimed {
+    let outcomes = crate::run_bounded(&claimed, RESOLVE_DELIVERY_CONCURRENCY, |row| async move {
         match deliver_one_resolve_row(state, paykit, row, now).await {
-            Ok(true) => finished += 1,
-            Ok(false) => {}
+            Ok(true) => 1u64,
+            Ok(false) => 0u64,
             Err(error) => {
                 tracing::error!(
                     row_id = row.id,
@@ -169,10 +170,12 @@ pub async fn deliver_due_resolve_rows(
                     error = %error,
                     "resolve delivery failed for a claimed row; continuing the batch"
                 );
+                0u64
             }
         }
-    }
-    Ok(finished)
+    })
+    .await;
+    Ok(outcomes.into_iter().sum())
 }
 
 /// Stamps a row delivered: state change and `delivered_at` in one update.

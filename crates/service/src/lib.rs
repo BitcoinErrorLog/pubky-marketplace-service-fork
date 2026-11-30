@@ -401,6 +401,42 @@ impl AppState {
     }
 }
 
+/// Drives up to `max_concurrency` futures simultaneously without requiring
+/// `'static` lifetimes or external concurrency crates.
+pub(crate) async fn run_bounded<I, Fut, T>(
+    items: impl IntoIterator<Item = I>,
+    max_concurrency: usize,
+    mut make_future: impl FnMut(I) -> Fut,
+) -> Vec<T>
+where
+    Fut: std::future::Future<Output = T>,
+{
+    let limit = max_concurrency.max(1);
+    let mut pending = items.into_iter();
+    let mut active: Vec<std::pin::Pin<Box<Fut>>> = Vec::with_capacity(limit);
+    let mut results = Vec::new();
+    for item in pending.by_ref().take(limit) {
+        active.push(Box::pin(make_future(item)));
+    }
+    while !active.is_empty() {
+        let (index, output) = std::future::poll_fn(|cx| {
+            for (idx, fut) in active.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(out) = fut.as_mut().poll(cx) {
+                    return std::task::Poll::Ready((idx, out));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        active.swap_remove(index);
+        results.push(output);
+        if let Some(next) = pending.next() {
+            active.push(Box::pin(make_future(next)));
+        }
+    }
+    results
+}
+
 #[cfg(test)]
 mod future_size_tests {
     use super::*;

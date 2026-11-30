@@ -3084,6 +3084,18 @@ impl FakePaykit {
             Some((invoice_id, Arc::new(tokio::sync::Barrier::new(parties))));
     }
 
+    /// Installs a 2-party rendezvous barrier for `invoice_id` and returns the
+    /// barrier handle so a test can pause an in-flight status read, mutate DB
+    /// state concurrently, and then release it deterministically.
+    pub fn hold_marketplace_status(&self, invoice_id: uuid::Uuid) -> Arc<tokio::sync::Barrier> {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        self.state
+            .lock()
+            .expect("fake paykit lock")
+            .marketplace_status_rendezvous = Some((invoice_id, Arc::clone(&barrier)));
+        barrier
+    }
+
     /// Returns once `count` status requests for `invoice_id` have arrived.
     pub async fn wait_for_marketplace_status_requests(&self, invoice_id: uuid::Uuid, count: usize) {
         let wanted = serde_json::json!(invoice_id);

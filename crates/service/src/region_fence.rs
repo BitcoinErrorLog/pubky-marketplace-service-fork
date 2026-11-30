@@ -522,6 +522,43 @@ async fn eur_cents(
         })
 }
 
+async fn paid_sales_count(
+    conn: &mut PgConnection,
+    seller_pubky: &str,
+    from: DateTime<Utc>,
+    scope: Scope,
+    exclude_order: Option<Uuid>,
+) -> Result<i64, CommandFailure> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint \
+         FROM orders o \
+         WHERE o.seller_pubky = $1 \
+           AND ($3 = false OR o.buyer_country = ANY($4)) \
+           AND ($5::uuid IS NULL OR o.id <> $5) \
+           AND EXISTS ( \
+                SELECT 1 FROM payments p \
+                JOIN events e ON e.aggregate_id = 'payment:' || p.id::text \
+                 AND e.kind = 'payment.confirmed' \
+                WHERE p.order_id = o.id AND e.occurred_at >= $2)",
+    )
+    .bind(seller_pubky)
+    .bind(from)
+    .bind(scope == Scope::EuBuyers)
+    .bind(
+        EU_27
+            .iter()
+            .map(|code| code.to_string())
+            .collect::<Vec<_>>(),
+    )
+    .bind(exclude_order)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "eu fence could not count the seller's orders");
+        unavailable()
+    })
+}
+
 /// Applies C4 for one seller against `buyer_country`. `order` is the order
 /// being created; `None` asks whether the seller can take a sale at all (an
 /// offer or a bid). `Err` carries the refusal the caller returns as is.
@@ -539,6 +576,24 @@ pub async fn check_limits(
         && buyer_country.is_some_and(|country| modes.reconfirmation_applies(country));
     if !annual_limit && !reconfirmation {
         return Ok(());
+    }
+    // Check sales counts before consulting FX rates so a seller who has
+    // already hit the 29-sale cap is refused without needing FX conversion.
+    if annual_limit
+        && paid_sales_count(conn, seller_pubky, year_start(now), Scope::AllBuyers, None).await?
+            >= ANNUAL_SALES_LIMIT
+    {
+        return Err(limit_refusal(REASON_SALES_LIMIT));
+    }
+    if reconfirmation {
+        let from = facts
+            .status_confirmed_at
+            .map_or(year_start(now), |confirmed| confirmed.max(year_start(now)));
+        if paid_sales_count(conn, seller_pubky, from, Scope::EuBuyers, None).await?
+            >= ANNUAL_SALES_LIMIT
+        {
+            return Err(region_refusal(REASON_RECONFIRM, RECONFIRM_MESSAGE));
+        }
     }
     let new_cents = match &order {
         Some(order) => {
@@ -680,6 +735,59 @@ pub async fn recheck_at_payment(
             unavailable()
         })?;
     let now = sample_now();
+    // Short-circuit sales-count caps before requiring FX conversion so a
+    // seller at 29 sales is refused even when FX rates are unavailable.
+    if annual_limit {
+        let sales = paid_sales_count(
+            tx,
+            &order.seller_pubky,
+            year_start(now),
+            Scope::AllBuyers,
+            Some(order_id),
+        )
+        .await?;
+        if sales >= ANNUAL_SALES_LIMIT {
+            let failure = limit_refusal(REASON_SALES_LIMIT);
+            tracing::error!(
+                order_id = %order_id,
+                seller_pubky = %order.seller_pubky,
+                reason = REASON_SALES_LIMIT,
+                paid_sales = sales,
+                "ALERT eu_seller_limit_at_payment: a payment would cross an EU seller limit; it \
+                 is refused at payment start or sent to manual review at confirmation \
+                 (order_id={order_id} seller_pubky={})",
+                order.seller_pubky
+            );
+            return Err(failure);
+        }
+    }
+    if reconfirmation {
+        let from = order
+            .seller_status_confirmed_at
+            .map_or(year_start(now), |confirmed| confirmed.max(year_start(now)));
+        let sales = paid_sales_count(
+            tx,
+            &order.seller_pubky,
+            from,
+            Scope::EuBuyers,
+            Some(order_id),
+        )
+        .await?;
+        if sales >= ANNUAL_SALES_LIMIT {
+            let failure = region_refusal(REASON_RECONFIRM, RECONFIRM_MESSAGE);
+            tracing::error!(
+                order_id = %order_id,
+                seller_pubky = %order.seller_pubky,
+                reason = REASON_RECONFIRM,
+                paid_sales = sales,
+                "ALERT eu_seller_limit_at_payment: a payment would cross an EU seller limit; it \
+                 is refused at payment start or sent to manual review at confirmation \
+                 (order_id={order_id} seller_pubky={})",
+                order.seller_pubky
+            );
+            return Err(failure);
+        }
+    }
     let new_cents = eur_cents(tx, &order.currency, order.exponent, order.total_minor, now).await?;
     let refusal = if annual_limit {
         let annual = usage(
