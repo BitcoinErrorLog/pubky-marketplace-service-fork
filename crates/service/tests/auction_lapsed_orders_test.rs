@@ -1354,3 +1354,264 @@ async fn shared_manual_auction_seller_confirm_succeeds_in_pre_reaper_gap(pool: P
         receipts(&pool, &auction).await,
     );
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn refunding_lapsed_auction_leaves_same_buyers_second_reservation_active(pool: PgPool) {
+    // Once a winning auction hold expires and is swept, the same buyer can
+    // create a separate `inventory.reserve` on the same listing (also with
+    // `offer_award_id IS NULL`). Late-money `refund_required` and refund
+    // resolution on the old auction order must bind strictly to the auction
+    // close's reservation ID (`events.command_id` on `order.created`), leaving
+    // the second reservation active and its unit held (not returned to
+    // available stock) and not shielding it from its own expiry sweep.
+    let (app, paykit) = test_app_with_payments(pool.clone()).await;
+    let (auction, reference) = bound_bitcoin_auction(&app, &paykit).await;
+
+    let first_res_id: Uuid = sqlx::query_scalar(
+        "SELECT command_id FROM events \
+         WHERE aggregate_id = $1 AND revision = 1 AND kind = 'order.created'",
+    )
+    .bind(format!("order:{}", auction.order_id))
+    .fetch_one(&pool)
+    .await
+    .expect("auction order.created command_id");
+    let first_expiry: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM reservations WHERE id = $1")
+            .bind(first_res_id)
+            .fetch_one(&pool)
+            .await
+            .expect("first reservation expiry");
+    let after_first = first_expiry + chrono::Duration::seconds(1);
+    app.clock.set(after_first);
+    assert_eq!(
+        expire_due_reservations(&pool, after_first).await.unwrap(),
+        1
+    );
+    assert_eq!(listing_quantities(&pool, &auction).await, (1, 0, 0));
+
+    // Same buyer creates a separate `inventory.reserve` on the same listing.
+    let listing_rev: i64 =
+        sqlx::query_scalar("SELECT server_revision FROM listings WHERE aggregate_id = $1")
+            .bind(&auction.aggregate)
+            .fetch_one(&pool)
+            .await
+            .expect("listing server_revision");
+    let mut reserve_cmd = reserve_command(&auction.seller.pubky, 77, 1, listing_rev);
+    reserve_cmd["aggregate_id"] = json!(auction.aggregate);
+    let second_res_id = Uuid::parse_str(
+        reserve_cmd["command_id"]
+            .as_str()
+            .expect("reserve command_id"),
+    )
+    .expect("uuid");
+    assert_ne!(second_res_id, first_res_id);
+    let (status, body) = execute(&app, &auction.winner.token, &reserve_cmd).await;
+    assert_eq!(status, StatusCode::OK, "second reserve failed: {body}");
+    assert_eq!(listing_quantities(&pool, &auction).await, (0, 1, 0));
+
+    // Late Bitcoin payment arrives for the old auction order: the unit is held
+    // by the second reservation, so the old auction enters `refund_required`
+    // without touching the second reservation.
+    let total_sats: i64 = sqlx::query_scalar("SELECT paykit_total_sats FROM orders WHERE id = $1")
+        .bind(auction.order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("paykit_total_sats");
+    paykit.set_status(
+        &reference,
+        bitcoin_status_v2(
+            "confirmed",
+            true,
+            "exclusive",
+            Some(OBSERVED_TXID),
+            Some(total_sats as u64),
+            Some(2),
+        ),
+    );
+    let poll_at = after_first + chrono::Duration::seconds(10);
+    app.clock.set(poll_at);
+    assert!(poll_now(&app, poll_at).await >= 1);
+
+    let (o_state, _reason, p_state, review_reason) = order_payment(&pool, &auction).await;
+    assert_eq!(o_state, "cancelled");
+    assert_eq!(p_state, "manual_review");
+    assert_eq!(review_reason.as_deref(), Some("refund_required"));
+    assert_eq!(receipts(&pool, &auction).await, 0);
+
+    let first_status: String = sqlx::query_scalar("SELECT status FROM reservations WHERE id = $1")
+        .bind(first_res_id)
+        .fetch_one(&pool)
+        .await
+        .expect("first reservation status");
+    let second_status: String = sqlx::query_scalar("SELECT status FROM reservations WHERE id = $1")
+        .bind(second_res_id)
+        .fetch_one(&pool)
+        .await
+        .expect("second reservation status");
+    assert_eq!(first_status, "expired");
+    assert_eq!(
+        second_status, "active",
+        "refund_required on old auction must leave same buyer's second reservation active"
+    );
+    assert_eq!(
+        listing_quantities(&pool, &auction).await,
+        (0, 1, 0),
+        "second reservation's unit must remain reserved"
+    );
+
+    // Resolving the old auction's manual review as refunded also leaves the
+    // second reservation untouched.
+    let (status, body) = resolve_call(
+        &app,
+        &auction.seller.token,
+        &auction.order_id.to_string(),
+        Some(Uuid::new_v4()),
+        &json!({ "outcome": "refunded", "external_refund_reference": "tx-refund-second-res" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "refund resolution: {body}");
+    let second_status_after_refund: String =
+        sqlx::query_scalar("SELECT status FROM reservations WHERE id = $1")
+            .bind(second_res_id)
+            .fetch_one(&pool)
+            .await
+            .expect("second reservation status after refund");
+    assert_eq!(
+        second_status_after_refund, "active",
+        "refunding old auction must leave same buyer's second reservation active"
+    );
+    assert_eq!(listing_quantities(&pool, &auction).await, (0, 1, 0));
+
+    // When the second reservation's own TTL expires, `expire_due_reservations`
+    // sweeps it cleanly (never shielded by the old auction order).
+    let second_expiry: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM reservations WHERE id = $1")
+            .bind(second_res_id)
+            .fetch_one(&pool)
+            .await
+            .expect("second reservation expiry");
+    assert_eq!(
+        expire_due_reservations(&pool, second_expiry + chrono::Duration::seconds(1))
+            .await
+            .expect("second reservation expires on its own TTL"),
+        1
+    );
+    assert_eq!(listing_quantities(&pool, &auction).await, (1, 0, 0));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn lapsed_auction_bind_confirm_and_expiry_never_substitute_same_buyers_second_reservation(
+    pool: PgPool,
+) {
+    // After a winning auction reservation expires and is swept and the same
+    // buyer creates a new active `inventory.reserve` on the listing, neither
+    // payment-method bind, nor sandbox confirmation, nor payment-window expiry
+    // may bind to or disturb the second reservation.
+    let (app, paykit) = test_app_with_payments(pool.clone()).await;
+    let seller = new_actor(&app).await;
+    let winner = new_actor(&app).await;
+    let (order_id_str, aggregate) = auction_winning_order(&app, &seller, &winner, 9).await;
+    let order_id = Uuid::parse_str(&order_id_str).expect("order uuid");
+    enable_bitcoin(&app, &paykit, &seller).await;
+
+    let first_res_id: Uuid = sqlx::query_scalar(
+        "SELECT command_id FROM events \
+         WHERE aggregate_id = $1 AND revision = 1 AND kind = 'order.created'",
+    )
+    .bind(format!("order:{order_id}"))
+    .fetch_one(&pool)
+    .await
+    .expect("auction order.created command_id");
+    let first_expiry: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM reservations WHERE id = $1")
+            .bind(first_res_id)
+            .fetch_one(&pool)
+            .await
+            .expect("first reservation expiry");
+    let after_first = first_expiry + chrono::Duration::seconds(1);
+    app.clock.set(after_first);
+    assert_eq!(
+        expire_due_reservations(&pool, after_first).await.unwrap(),
+        1
+    );
+
+    let listing_rev: i64 =
+        sqlx::query_scalar("SELECT server_revision FROM listings WHERE aggregate_id = $1")
+            .bind(&aggregate)
+            .fetch_one(&pool)
+            .await
+            .expect("listing server_revision");
+    let mut reserve_cmd = reserve_command(&seller.pubky, 88, 1, listing_rev);
+    reserve_cmd["aggregate_id"] = json!(aggregate);
+    let second_res_id = Uuid::parse_str(
+        reserve_cmd["command_id"]
+            .as_str()
+            .expect("reserve command_id"),
+    )
+    .expect("uuid");
+    let (status, body) = execute(&app, &winner.token, &reserve_cmd).await;
+    assert_eq!(status, StatusCode::OK, "second reserve failed: {body}");
+
+    // 1. Binding a payment method on the old auction order must fail with
+    //    `auction_window_ended` rather than accepting the second reservation.
+    let (status, body) = send(
+        app.router.clone(),
+        "POST",
+        &format!("/v0/orders/{order_id}/payment-method"),
+        Some(&winner.token),
+        &winner_bind_body("bitcoin"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "bind should fail: {body}");
+    assert_eq!(body["error"]["reason"], json!("auction_window_ended"));
+
+    // 2. Sandbox confirmation on the old auction order must also fail closed
+    //    without converting the second reservation.
+    let payment_id: Uuid = sqlx::query_scalar("SELECT id FROM payments WHERE order_id = $1")
+        .bind(order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("payment id");
+    let (status, body) = execute(
+        &app,
+        &winner.token,
+        &payment_command(&payment_id.to_string(), 1, "confirmed", 1, 91_009),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "sandbox confirm: {body}");
+
+    // 3. Payment-window expiry sweeps the old auction order even while the
+    //    same buyer holds the second active reservation, and leaves the second
+    //    reservation active with its unit reserved.
+    assert_eq!(
+        expire_due_payment_windows(&app.state, after_first)
+            .await
+            .expect("expire old auction order"),
+        1
+    );
+    let (order_state, payment_state): (String, String) = sqlx::query_as(
+        "SELECT o.state, p.state FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.id = $1",
+    )
+    .bind(order_id)
+    .fetch_one(&pool)
+    .await
+    .expect("old order state");
+    assert_eq!(order_state, "cancelled");
+    assert_eq!(payment_state, "expired");
+
+    let second_status: String = sqlx::query_scalar("SELECT status FROM reservations WHERE id = $1")
+        .bind(second_res_id)
+        .fetch_one(&pool)
+        .await
+        .expect("second reservation status");
+    assert_eq!(second_status, "active");
+    let quantities: (i64, i64, i64) = sqlx::query_as(
+        "SELECT available_quantity, reserved_quantity, sold_quantity \
+         FROM listings WHERE aggregate_id = $1",
+    )
+    .bind(&aggregate)
+    .fetch_one(&pool)
+    .await
+    .expect("listing quantities");
+    assert_eq!(quantities, (0, 1, 0));
+}

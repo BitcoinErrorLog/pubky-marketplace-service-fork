@@ -1571,15 +1571,22 @@ async fn prefetch_bind_fx_snapshot(
         return Ok(None);
     };
     if let Some(auction_aggregate_id) = &row.auction_aggregate_id {
-        let active_end: Option<DateTime<Utc>> = sqlx::query_scalar(
-            "SELECT expires_at FROM reservations \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
-             ORDER BY expires_at DESC LIMIT 1",
-        )
-        .bind(auction_aggregate_id)
-        .bind(actor)
-        .fetch_optional(&state.pool)
-        .await?;
+        let active_end: Option<DateTime<Utc>> = if let Some(res_id) =
+            crate::handlers::auction_reservation_id(&state.pool, order_id).await?
+        {
+            sqlx::query_scalar(
+                "SELECT expires_at FROM reservations \
+                     WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                       AND status = 'active'",
+            )
+            .bind(res_id)
+            .bind(auction_aggregate_id)
+            .bind(actor)
+            .fetch_optional(&state.pool)
+            .await?
+        } else {
+            None
+        };
         if active_end.is_none_or(|end| end <= state.clock.now()) {
             return Ok(None);
         }
@@ -1967,18 +1974,28 @@ async fn bind_payment_method_inner(
         // reservation FOR UPDATE lock so a lock wait crossing expiry fails closed.
         let auction_hold_expires_at = match &order.auction_aggregate_id {
             Some(auction_aggregate_id) => {
-                let reservation_end: Option<DateTime<Utc>> = match sqlx::query_scalar(
-                    "SELECT expires_at FROM reservations \
-                     WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
-                     ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
-                )
-                .bind(auction_aggregate_id)
-                .bind(&order.buyer_pubky)
-                .fetch_optional(&mut *tx)
-                .await
+                let res_id = match crate::handlers::auction_reservation_id(&mut *tx, order.id).await
                 {
-                    Ok(end) => end,
-                    Err(error) => return internal("auction reservation lookup", &error),
+                    Ok(id) => id,
+                    Err(error) => return internal("auction reservation id lookup", &error),
+                };
+                let reservation_end: Option<DateTime<Utc>> = if let Some(res_id) = res_id {
+                    match sqlx::query_scalar(
+                        "SELECT expires_at FROM reservations \
+                         WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                           AND status = 'active' FOR UPDATE",
+                    )
+                    .bind(res_id)
+                    .bind(auction_aggregate_id)
+                    .bind(&order.buyer_pubky)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    {
+                        Ok(end) => end,
+                        Err(error) => return internal("auction reservation lookup", &error),
+                    }
+                } else {
+                    None
                 };
                 let post_lock_now = state.clock.now();
                 match reservation_end.filter(|end| *end > post_lock_now) {
@@ -2318,18 +2335,27 @@ async fn bind_payment_method_inner(
             .is_some_and(|paykit| paykit.api() == PaykitApi::Upstream)
     {
         if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
-            match sqlx::query_scalar(
-                "SELECT expires_at FROM reservations \
-                 WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 \
-                 AND status = 'active' FOR SHARE",
-            )
-            .bind(auction_aggregate_id)
-            .bind(&order.buyer_pubky)
-            .fetch_optional(&mut *tx)
-            .await
-            {
-                Ok(expires_at) => expires_at,
-                Err(error) => return internal("auction reservation", &error),
+            let res_id = match crate::handlers::auction_reservation_id(&mut *tx, order.id).await {
+                Ok(id) => id,
+                Err(error) => return internal("auction reservation id lookup", &error),
+            };
+            if let Some(res_id) = res_id {
+                match sqlx::query_scalar(
+                    "SELECT expires_at FROM reservations \
+                     WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                       AND status = 'active' FOR SHARE",
+                )
+                .bind(res_id)
+                .bind(auction_aggregate_id)
+                .bind(&order.buyer_pubky)
+                .fetch_optional(&mut *tx)
+                .await
+                {
+                    Ok(expires_at) => expires_at,
+                    Err(error) => return internal("auction reservation", &error),
+                }
+            } else {
+                None
             }
         } else {
             None
@@ -4227,16 +4253,22 @@ async fn record_gateway_payment_seen(
         .await?;
         if open {
             if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
-                let active: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
-                    "SELECT id, expires_at FROM reservations \
-                     WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
-                       AND offer_award_id IS NULL \
-                     ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
-                )
-                .bind(auction_aggregate_id)
-                .bind(&order.buyer_pubky)
-                .fetch_optional(&mut *tx)
-                .await?;
+                let active: Option<(Uuid, DateTime<Utc>)> = if let Some(res_id) =
+                    crate::handlers::auction_reservation_id(&mut *tx, order.id).await?
+                {
+                    sqlx::query_as(
+                        "SELECT id, expires_at FROM reservations \
+                             WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                               AND status = 'active' FOR UPDATE",
+                    )
+                    .bind(res_id)
+                    .bind(auction_aggregate_id)
+                    .bind(&order.buyer_pubky)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                } else {
+                    None
+                };
                 let post_lock_now = state.clock.now();
                 if let Some((res_id, _)) = active.filter(|(_, end)| *end > post_lock_now) {
                     let post_lock_deadline = post_lock_now

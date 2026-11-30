@@ -373,3 +373,41 @@ async fn ready_returns_200_with_warnings_when_secondary_diagnostics_or_feeds_deg
         json!(["refusal_audit_not_ready", "delivery_email_purge_overdue"])
     );
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn ready_returns_200_with_warning_promptly_when_delivery_emails_table_is_locked(
+    pool: PgPool,
+) {
+    // Holding an ACCESS EXCLUSIVE lock on `order_delivery_emails` must never
+    // stall `GET /ready` behind the retention diagnostic or leak blocked pool
+    // connections across repeated probes.
+    let app = test_app(pool.clone()).await;
+
+    let mut lock_tx = pool.begin().await.expect("begin lock tx");
+    sqlx::query("LOCK TABLE order_delivery_emails IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("lock order_delivery_emails");
+
+    for attempt in 1..=2 {
+        let started = std::time::Instant::now();
+        let (status, body) = send(app.router.clone(), "GET", "/ready", None, &Value::Null).await;
+        let elapsed = started.elapsed();
+        assert_eq!(status, StatusCode::OK, "attempt {attempt}: {body}");
+        assert_eq!(
+            body,
+            json!({ "status": "ready", "warnings": ["delivery_email_purge_check_failed"] }),
+            "attempt {attempt}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "attempt {attempt}: /ready took {elapsed:?} under table lock"
+        );
+    }
+
+    lock_tx.rollback().await.expect("release table lock");
+
+    let (status, body) = send(app.router.clone(), "GET", "/ready", None, &Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "status": "ready" }));
+}

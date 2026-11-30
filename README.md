@@ -3097,8 +3097,9 @@ commands, exactly as in the engine.
   addresses, no message bodies.
 - `/health` is liveness plus a capability summary; `/ready` answers 503 only
   when the core database probe fails, while reporting an unready refusal-audit
-  writer or overdue buyer delivery email retention as structured warnings on
-  the 200 OK response. The service publishes no version endpoint. `/health` carries
+  writer or overdue/timed-out buyer delivery email retention check (bounded by
+  a short lock and statement timeout) as structured warnings on the 200 OK
+  response. The service publishes no version endpoint. `/health` carries
   `commit`, the 12-character source SHA from the `GIT_COMMIT` image build arg
   (`unknown` when unset); the image digest and its
   `org.opencontainers.image.revision` label remain the authoritative record.

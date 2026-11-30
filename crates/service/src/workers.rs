@@ -1142,15 +1142,22 @@ async fn deliver_paykit_activation(
                 // one skew margin before the shown hold (reservation - one
                 // margin): Paykit's activation clock may run up to one
                 // margin ahead, and its deadline then still fits the hold.
-                let reservation_expires_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-                    "SELECT expires_at FROM reservations \
-                     WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 \
-                     AND status = 'active' FOR SHARE",
-                )
-                .bind(auction_aggregate_id)
-                .bind(&order.buyer_pubky)
-                .fetch_optional(&mut *tx)
-                .await?;
+                let reservation_expires_at: Option<DateTime<Utc>> = if let Some(res_id) =
+                    crate::handlers::auction_reservation_id(&mut *tx, order.id).await?
+                {
+                    sqlx::query_scalar(
+                        "SELECT expires_at FROM reservations \
+                             WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                               AND status = 'active' FOR SHARE",
+                    )
+                    .bind(res_id)
+                    .bind(auction_aggregate_id)
+                    .bind(&order.buyer_pubky)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                } else {
+                    None
+                };
                 match (reservation_expires_at, order.paykit_payment_window_seconds) {
                     (Some(deadline), Some(seconds)) => {
                         crate::payment_methods::upstream_auction_window_fits(
@@ -3473,16 +3480,22 @@ async fn apply_shared_manual_observation(
     // path instead.
     let locked_auction_res_id: Option<Uuid> =
         if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
-            let active: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
-                "SELECT id, expires_at FROM reservations \
-                 WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
-                   AND offer_award_id IS NULL \
-                 ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
-            )
-            .bind(auction_aggregate_id)
-            .bind(&order.buyer_pubky)
-            .fetch_optional(&mut *tx)
-            .await?;
+            let active: Option<(Uuid, DateTime<Utc>)> = if let Some(res_id) =
+                crate::handlers::auction_reservation_id(&mut *tx, order.id).await?
+            {
+                sqlx::query_as(
+                    "SELECT id, expires_at FROM reservations \
+                         WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                           AND status = 'active' FOR UPDATE",
+                )
+                .bind(res_id)
+                .bind(auction_aggregate_id)
+                .bind(&order.buyer_pubky)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else {
+                None
+            };
             let check_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
             match active.filter(|(_, end)| *end > check_now) {
                 Some((res_id, _)) => Some(res_id),
@@ -5188,19 +5201,20 @@ const HELD_DUE_ORDER: &str = "o.state = 'pending_payment' AND o.stock_held \
      AND o.paykit_request_state IS DISTINCT FROM 'awaiting_seller_confirmation'";
 
 /// The order half of the lapsed auction-winner predicate; `$1` is `now`. The
-/// winning reservation must be `expired` (swept) with no live one left, and
-/// the order must not be mid-activation or waiting on its seller.
+/// order's own winning reservation (`events.command_id` on `order.created`)
+/// must be `expired` (swept), and the order must not be mid-activation or
+/// waiting on its seller.
 const LAPSED_AUCTION_ORDER: &str = "o.state = 'pending_payment' \
      AND o.auction_aggregate_id IS NOT NULL \
      AND o.paykit_activation_state IS DISTINCT FROM 'preparing' \
      AND o.paykit_request_state IS DISTINCT FROM 'awaiting_seller_confirmation' \
-     AND EXISTS (SELECT 1 FROM reservations r \
-         WHERE r.listing_aggregate_id = o.auction_aggregate_id \
+     AND EXISTS (SELECT 1 FROM events e \
+         JOIN reservations r ON r.id = e.command_id \
+         WHERE e.aggregate_id = 'order:' || o.id::text \
+         AND e.revision = 1 AND e.kind = 'order.created' \
+         AND r.listing_aggregate_id = o.auction_aggregate_id \
          AND r.buyer_pubky = o.buyer_pubky \
-         AND r.status = 'expired' AND r.expires_at <= $1) \
-     AND NOT EXISTS (SELECT 1 FROM reservations r \
-         WHERE r.listing_aggregate_id = o.auction_aggregate_id \
-         AND r.buyer_pubky = o.buyer_pubky AND r.status = 'active')";
+         AND r.status = 'expired' AND r.expires_at <= $1)";
 
 /// The order half of the idle unbound-checkout predicate; `$1` is the
 /// creation cutoff.

@@ -783,6 +783,56 @@ pub async fn overdue_delivery_emails(
     Ok(overdue)
 }
 
+/// Readiness-safe variant of [`overdue_delivery_emails`] that bounds both
+/// PostgreSQL lock/statement waits (`lock_timeout` and `statement_timeout`
+/// scoped to a short transaction) and the outer Tokio deadline so a table lock
+/// on `order_delivery_emails` neither stalls `GET /ready` nor leaks blocked
+/// pool connections across repeated probes.
+pub async fn overdue_delivery_emails_bounded(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    retention_days: i64,
+    unpaid_retention_days: i64,
+    pg_timeout: std::time::Duration,
+    outer_timeout: std::time::Duration,
+) -> Result<i64, String> {
+    let pg_ms = pg_timeout.as_millis().clamp(1, 5_000);
+    let pg_setting = format!("{pg_ms}ms");
+    match tokio::time::timeout(outer_timeout, async {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "SELECT set_config('lock_timeout', $1, true), \
+                    set_config('statement_timeout', $1, true)",
+        )
+        .bind(&pg_setting)
+        .execute(&mut *tx)
+        .await?;
+        let (overdue,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM order_delivery_emails e JOIN orders o ON o.id = e.order_id \
+             WHERE e.email_ciphertext IS NOT NULL AND ( \
+               (o.receipt_id IS NOT NULL \
+                AND o.state IN ('completed', 'cancelled', 'refunded_external', 'closed') \
+                AND o.ended_at <= $1) \
+               OR (o.receipt_id IS NULL AND o.state = 'cancelled' AND o.ended_at <= $2))",
+        )
+        .bind(now - chrono::Duration::days(retention_days + PURGE_GRACE_DAYS))
+        .bind(now - chrono::Duration::days(unpaid_retention_days + PURGE_GRACE_DAYS))
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        Ok::<i64, sqlx::Error>(overdue)
+    })
+    .await
+    {
+        Ok(Ok(overdue)) => Ok(overdue),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!(
+            "retention diagnostic timed out after {}ms",
+            outer_timeout.as_millis()
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

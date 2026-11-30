@@ -670,17 +670,25 @@ pub(crate) async fn confirm_awaiting_payment(
         crate::region_fence::lock_seller_for_payment(tx, keys.fence, &order.seller_pubky)
             .await
             .map_err(|error| Failure::internal("seller lock", &error))?;
-        let locked: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM reservations \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
-               AND offer_award_id IS NULL \
-             ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
-        )
-        .bind(auction_aggregate_id)
-        .bind(&order.buyer_pubky)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| Failure::internal("reservation lock", &error))?;
+        let locked: Option<(Uuid,)> = if let Some(res_id) =
+            crate::handlers::auction_reservation_id(&mut **tx, order.id)
+                .await
+                .map_err(|error| Failure::internal("reservation id lookup", &error))?
+        {
+            sqlx::query_as(
+                "SELECT id FROM reservations \
+                     WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                       AND status = 'active' FOR UPDATE",
+            )
+            .bind(res_id)
+            .bind(auction_aggregate_id)
+            .bind(&order.buyer_pubky)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|error| Failure::internal("reservation lock", &error))?
+        } else {
+            None
+        };
         if let Some((res_id,)) = locked {
             let refresh_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
             sqlx::query(
@@ -1573,19 +1581,31 @@ async fn apply_paid_effects(
             if !hold_present(tx, order).await? {
                 Box::pin(reacquire_hold(tx, order, sample_now)).await?;
             } else if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
-                let locked: Option<(Uuid,)> = sqlx::query_as(
-                    "SELECT id FROM reservations \
-                     WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
-                       AND offer_award_id IS NULL \
-                     ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
-                )
-                .bind(auction_aggregate_id)
-                .bind(&order.buyer_pubky)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(|e| {
-                    ResolutionFailure::Internal("reservation lock".into(), e.to_string())
-                })?;
+                let locked: Option<(Uuid,)> = if let Some(res_id) =
+                    crate::handlers::auction_reservation_id(&mut **tx, order.id)
+                        .await
+                        .map_err(|e| {
+                            ResolutionFailure::Internal(
+                                "reservation id lookup".into(),
+                                e.to_string(),
+                            )
+                        })? {
+                    sqlx::query_as(
+                        "SELECT id FROM reservations \
+                         WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                           AND status = 'active' FOR UPDATE",
+                    )
+                    .bind(res_id)
+                    .bind(auction_aggregate_id)
+                    .bind(&order.buyer_pubky)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(|e| {
+                        ResolutionFailure::Internal("reservation lock".into(), e.to_string())
+                    })?
+                } else {
+                    None
+                };
                 if let Some((res_id,)) = locked {
                     let refresh_now = sample_now();
                     sqlx::query(
@@ -1656,10 +1676,20 @@ async fn hold_present(
     order: &OrderRow,
 ) -> Result<bool, ResolutionFailure> {
     if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+        let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id)
+            .await
+            .map_err(|e| {
+                ResolutionFailure::Internal("reservation id lookup".into(), e.to_string())
+            })?
+        else {
+            return Ok(false);
+        };
         let active: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM reservations \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active')",
+             WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+               AND status = 'active')",
         )
+        .bind(res_id)
         .bind(auction_aggregate_id)
         .bind(&order.buyer_pubky)
         .fetch_one(&mut **tx)
@@ -1684,12 +1714,20 @@ pub(crate) async fn reacquire_hold(
 ) -> Result<(), ResolutionFailure> {
     let locked_auction_reservation_id: Option<Uuid> =
         if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+            let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id)
+                .await
+                .map_err(|e| {
+                    ResolutionFailure::Internal("reservation id lookup".into(), e.to_string())
+                })?
+            else {
+                return Err(ResolutionFailure::StockUnavailable);
+            };
             let locked: Option<(Uuid,)> = sqlx::query_as(
                 "SELECT id FROM reservations \
-                 WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 \
-                   AND status IN ('expired', 'released') AND offer_award_id IS NULL \
-                 ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
+                 WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                   AND status IN ('expired', 'released') FOR UPDATE",
             )
+            .bind(res_id)
             .bind(auction_aggregate_id)
             .bind(&order.buyer_pubky)
             .fetch_optional(&mut **tx)
@@ -1916,12 +1954,15 @@ pub(crate) async fn auction_hold_lapsed(
     if order.state != "pending_payment" {
         return Ok(false);
     }
+    let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id).await? else {
+        return Ok(false);
+    };
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM reservations \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'expired') \
-         AND NOT EXISTS (SELECT 1 FROM reservations \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active')",
+         WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+           AND status = 'expired')",
     )
+    .bind(res_id)
     .bind(auction_aggregate_id)
     .bind(&order.buyer_pubky)
     .fetch_one(&mut **tx)
@@ -1954,14 +1995,20 @@ pub(crate) async fn materialize_lapsed_auction_hold(
     crate::region_fence::lock_seller_for_payment(tx, keys.fence, &order.seller_pubky)
         .await
         .map_err(|e| ResolutionFailure::Internal("seller lock".into(), e.to_string()))?;
+    let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id)
+        .await
+        .map_err(|e| ResolutionFailure::Internal("reservation id lookup".into(), e.to_string()))?
+    else {
+        return Ok(false);
+    };
     let active: Option<LockedAuctionReservation> = sqlx::query_as(
         "SELECT id, listing_aggregate_id, buyer_pubky, quantity, drop_aggregate_id, \
                 variant_id, expires_at \
          FROM reservations \
-         WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
-           AND offer_award_id IS NULL \
-         ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
+         WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+           AND status = 'active' FOR UPDATE",
     )
+    .bind(res_id)
     .bind(auction_aggregate_id)
     .bind(&order.buyer_pubky)
     .fetch_optional(&mut **tx)
@@ -2251,14 +2298,22 @@ async fn lock_release_rows(
         return Ok(None);
     }
     if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+        let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id)
+            .await
+            .map_err(|e| {
+                ResolutionFailure::Internal("reservation id lookup".into(), e.to_string())
+            })?
+        else {
+            return Ok(None);
+        };
         let active: Option<LockedAuctionReservation> = sqlx::query_as(
             "SELECT id, listing_aggregate_id, buyer_pubky, quantity, drop_aggregate_id, \
                     variant_id, expires_at \
              FROM reservations \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
-               AND offer_award_id IS NULL \
-             ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
+             WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+               AND status = 'active' FOR UPDATE",
         )
+        .bind(res_id)
         .bind(auction_aggregate_id)
         .bind(&order.buyer_pubky)
         .fetch_optional(&mut **tx)

@@ -386,22 +386,30 @@ pub(crate) async fn confirm_order(
         keys.clock.map_or(now, |clock| now.max(clock.now()))
     };
 
-    // Lock any winning auction reservation in canonical order and sample
+    // Lock this auction order's own winning reservation (identified by the
+    // `command_id` on its `order.created` event) in canonical order and sample
     // post-lock time before allowing direct conversion: an expired-but-unswept
     // reservation or one whose lock wait crossed `expires_at` must never
-    // convert directly.
+    // convert directly, and a separate `inventory.reserve` by the same buyer
+    // on the same listing can never be substituted for it.
     let mut locked_auction_reservation: Option<(Uuid, DateTime<Utc>)> = None;
     if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
-        let active: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT id, expires_at FROM reservations \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active' \
-               AND offer_award_id IS NULL \
-             ORDER BY expires_at DESC LIMIT 1 FOR UPDATE",
-        )
-        .bind(auction_aggregate_id)
-        .bind(&order.buyer_pubky)
-        .fetch_optional(&mut **tx)
-        .await?;
+        let active: Option<(Uuid, DateTime<Utc>)> = if let Some(res_id) =
+            crate::handlers::auction_reservation_id(&mut **tx, order.id).await?
+        {
+            sqlx::query_as(
+                "SELECT id, expires_at FROM reservations \
+                     WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                       AND status = 'active' FOR UPDATE",
+            )
+            .bind(res_id)
+            .bind(auction_aggregate_id)
+            .bind(&order.buyer_pubky)
+            .fetch_optional(&mut **tx)
+            .await?
+        } else {
+            None
+        };
         now = keys.clock.map_or(now, |clock| now.max(clock.now()));
         let Some((reservation_id, expires_at)) = active else {
             return Ok(Err(CommandFailure::refused(

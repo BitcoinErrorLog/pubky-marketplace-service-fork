@@ -567,6 +567,9 @@ fn short_commit(raw: Option<&str>) -> String {
     }
 }
 
+const READY_RETENTION_PG_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+const READY_RETENTION_OUTER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
 async fn ready(State(state): State<AppState>) -> Response {
     if let Err(error) = sqlx::query("SELECT 1").execute(&state.pool).await {
         tracing::error!(error = %error, "readiness probe failed");
@@ -587,11 +590,13 @@ async fn ready(State(state): State<AppState>) -> Response {
             warnings.push("refusal_audit_not_ready");
         }
     }
-    match crate::handlers::digital_manual::overdue_delivery_emails(
+    match crate::handlers::digital_manual::overdue_delivery_emails_bounded(
         &state.pool,
         state.clock.now(),
         state.config.buyer_email_retention_days,
         state.config.buyer_email_unpaid_retention_days,
+        READY_RETENTION_PG_TIMEOUT,
+        READY_RETENTION_OUTER_TIMEOUT,
     )
     .await
     {
