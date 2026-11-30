@@ -1601,6 +1601,7 @@ async fn schema_exhaustiveness_partitions_every_public_base_table(pool: PgPool) 
         "bids",
         "connector_alerts",
         "connector_app_credentials",
+        "connector_catalog_poll_state",
         "connector_credentials",
         "connector_inbound_events",
         "connector_order_actions",
