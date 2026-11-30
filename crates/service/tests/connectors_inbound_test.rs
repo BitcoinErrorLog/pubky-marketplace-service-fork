@@ -27,7 +27,14 @@ struct Shop {
 
 /// A connected, mapped store with one pushed (created) order.
 async fn shop(pool: PgPool) -> Shop {
-    let (app, store) = connector_app(pool).await;
+    shop_with_settings(pool, test_settings()).await
+}
+
+async fn shop_with_settings(
+    pool: PgPool,
+    settings: marketplace_service::connectors::config::ConnectorSettings,
+) -> Shop {
+    let (app, store) = connector_app_with(pool, test_keys(), settings).await;
     let seller = new_actor(&app).await;
     let buyer = new_actor(&app).await;
     let connection = connect_shop(&app, &seller, SHOP).await;
@@ -1079,4 +1086,218 @@ async fn a_shipment_the_marketplace_refuses_is_not_dropped_quietly(pool: PgPool)
         .await
         .expect("order");
     assert_eq!(state, "paid", "nothing was shipped");
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn stale_inbound_worker_cannot_overwrite_reclaimed_outcome(pool: PgPool) {
+    use std::time::Duration;
+
+    use marketplace_service::connectors::provider::{ProviderError, ResolvedStock};
+
+    let mut settings = test_settings();
+    settings.provider_timeout = Duration::from_secs(30);
+    settings.lease = Duration::from_secs(300);
+    let lease_secs = i64::try_from(settings.lease.as_secs()).expect("lease secs");
+    let prior_attempts = settings.max_attempts - 1;
+
+    let s = shop_with_settings(pool, settings).await;
+    webhook(
+        &s.app,
+        SHOP,
+        "evt-fenced-1",
+        "inventory_levels/update",
+        &json!({ "type": "inventory_changed", "item_id": "inv-1" }),
+    )
+    .await;
+    // Place the event at `max_attempts - 1` so worker 1's claim reaches
+    // `max_attempts` and would mark `failed` + raise `inbound_failed` if
+    // `AND attempts = $5` in `inbound::settle` were missing while worker 2
+    // still holds the row in `state = 'pending'`.
+    sqlx::query(
+        "UPDATE connector_inbound_events SET attempts = $1 WHERE provider_event_id = 'evt-fenced-1'",
+    )
+    .bind(prior_attempts)
+    .execute(&s.app.pool)
+    .await
+    .expect("seed attempts");
+
+    {
+        let mut results = s
+            .store
+            .inventory_results
+            .lock()
+            .expect("inventory results lock");
+        results.push_back(Err(ProviderError::Unknown(
+            "stale worker slow failure".into(),
+        )));
+        results.push_back(Ok(Some(ResolvedStock {
+            provider_product_id: "prod-1".to_string(),
+            provider_variant_id: "var-1".to_string(),
+            available: Some(6),
+            made_to_order: false,
+        })));
+    }
+    let gate1 = s.store.open_inventory_gate();
+    let state1 = s.app.state.clone();
+    let worker1 = tokio::spawn(async move { worker::drive_inbound(&state1, 10).await });
+    gate1.entered.notified().await;
+
+    // Advance past the lease and open a second gate BEFORE spawning worker 2
+    // so worker 2 reclaims (bumping `attempts`) and pauses while the row is
+    // still `state = 'pending'`.
+    s.app.clock.advance_seconds(lease_secs + 1);
+    let gate2 = s.store.open_inventory_gate();
+    let state2 = s.app.state.clone();
+    let worker2 = tokio::spawn(async move { worker::drive_inbound(&state2, 10).await });
+    gate2.entered.notified().await;
+
+    // Release worker 1 while worker 2 still holds the row in `pending`.
+    // Only `AND attempts = $5` in `inbound::settle` prevents worker 1 from
+    // overwriting `pending` to `failed` and raising `inbound_failed`.
+    gate1.release.notify_one();
+    let worker1_finished = worker1
+        .await
+        .expect("worker 1 join")
+        .expect("worker 1 returns Ok");
+    assert_eq!(
+        worker1_finished, 0,
+        "stale worker must be fenced out of settle while row is still pending at higher attempts"
+    );
+    assert_eq!(
+        inbound(&s.app, "evt-fenced-1").await.0,
+        "pending",
+        "stale worker must not mark worker 2's active pending row failed"
+    );
+    let (_, alerts) = api(
+        &s.app,
+        "GET",
+        "/v1/connectors/alerts?unresolved=true",
+        Some(&s.seller.token),
+        &json!(null),
+    )
+    .await;
+    let alerts = alerts["alerts"].as_array().expect("alerts");
+    assert!(
+        alerts.is_empty(),
+        "stale fenced worker must not raise an InboundFailed alert: {alerts:?}"
+    );
+
+    // Release worker 2 and verify it completes cleanly and updates stock.
+    gate2.release.notify_one();
+    let worker2_finished = worker2
+        .await
+        .expect("worker 2 join")
+        .expect("worker 2 returns Ok");
+    assert_eq!(worker2_finished, 1, "reclaiming worker settles the event");
+    assert_eq!(inbound(&s.app, "evt-fenced-1").await.0, "applied");
+    assert_eq!(listing_available(&s.app, &s.seller.pubky).await.0, 6);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn stale_inbound_worker_retry_cannot_clobber_reclaimed_lease(pool: PgPool) {
+    use std::time::Duration;
+
+    use chrono::{DateTime, Utc};
+    use marketplace_service::connectors::provider::{ProviderError, ResolvedStock};
+
+    let mut settings = test_settings();
+    settings.provider_timeout = Duration::from_secs(30);
+    settings.lease = Duration::from_secs(300);
+    let lease_secs = i64::try_from(settings.lease.as_secs()).expect("lease secs");
+
+    let s = shop_with_settings(pool, settings).await;
+    webhook(
+        &s.app,
+        SHOP,
+        "evt-fenced-retry-1",
+        "inventory_levels/update",
+        &json!({ "type": "inventory_changed", "item_id": "inv-1" }),
+    )
+    .await;
+
+    // Leave attempts at 0 (below max_attempts - 1) so worker 1's transient
+    // failure hits the non-terminal retry UPDATE (`AND attempts = $4`).
+    {
+        let mut results = s
+            .store
+            .inventory_results
+            .lock()
+            .expect("inventory results lock");
+        results.push_back(Err(ProviderError::Unknown(
+            "stale worker transient retry".into(),
+        )));
+        results.push_back(Ok(Some(ResolvedStock {
+            provider_product_id: "prod-1".to_string(),
+            provider_variant_id: "var-1".to_string(),
+            available: Some(4),
+            made_to_order: false,
+        })));
+    }
+
+    let gate1 = s.store.open_inventory_gate();
+    let state1 = s.app.state.clone();
+    let worker1 = tokio::spawn(async move { worker::drive_inbound(&state1, 10).await });
+    gate1.entered.notified().await;
+
+    s.app.clock.advance_seconds(lease_secs + 1);
+    let gate2 = s.store.open_inventory_gate();
+    let state2 = s.app.state.clone();
+    let worker2 = tokio::spawn(async move { worker::drive_inbound(&state2, 10).await });
+    gate2.entered.notified().await;
+
+    let before_stale_retry: (
+        String,
+        i32,
+        Option<DateTime<Utc>>,
+        DateTime<Utc>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT state, attempts, lease_until, next_attempt_at, outcome \
+         FROM connector_inbound_events WHERE provider_event_id = 'evt-fenced-retry-1'",
+    )
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("row held by worker 2");
+    assert_eq!(before_stale_retry.0, "pending");
+    assert_eq!(before_stale_retry.1, 2);
+    assert!(before_stale_retry.2.is_some());
+    assert_eq!(before_stale_retry.4, None);
+
+    // Release worker 1 while worker 2 still holds the row in `pending`.
+    // Worker 1's non-terminal retry UPDATE must match 0 rows and leave worker
+    // 2's lease_until, next_attempt_at, and outcome untouched.
+    gate1.release.notify_one();
+    let worker1_finished = worker1
+        .await
+        .expect("worker 1 join")
+        .expect("worker 1 returns Ok");
+    assert_eq!(worker1_finished, 0);
+
+    let after_stale_retry: (
+        String,
+        i32,
+        Option<DateTime<Utc>>,
+        DateTime<Utc>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT state, attempts, lease_until, next_attempt_at, outcome \
+         FROM connector_inbound_events WHERE provider_event_id = 'evt-fenced-retry-1'",
+    )
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("row after stale retry");
+    assert_eq!(
+        after_stale_retry, before_stale_retry,
+        "stale retry UPDATE must not clear lease_until or overwrite next_attempt_at/outcome"
+    );
+
+    // Release worker 2 and verify clean completion.
+    gate2.release.notify_one();
+    let worker2_finished = worker2
+        .await
+        .expect("worker 2 join")
+        .expect("worker 2 returns Ok");
+    assert_eq!(worker2_finished, 1);
+    assert_eq!(inbound(&s.app, "evt-fenced-retry-1").await.0, "applied");
+    assert_eq!(listing_available(&s.app, &s.seller.pubky).await.0, 4);
 }

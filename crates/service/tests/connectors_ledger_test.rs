@@ -33,7 +33,14 @@ struct Scenario {
 /// A connected store, a mapped listing and one paid order whose
 /// `payment.confirmed` event has not been consumed yet.
 async fn scenario(pool: PgPool) -> Scenario {
-    let (app, store) = connector_app(pool).await;
+    scenario_with_settings(pool, test_settings()).await
+}
+
+async fn scenario_with_settings(
+    pool: PgPool,
+    settings: marketplace_service::connectors::config::ConnectorSettings,
+) -> Scenario {
+    let (app, store) = connector_app_with(pool, test_keys(), settings).await;
     let seller = new_actor(&app).await;
     let buyer = new_actor(&app).await;
     let connection = connect_shop(&app, &seller, SHOP).await;
@@ -2190,7 +2197,8 @@ async fn paid_in_usdt0_for_a_eur_order(s: &Scenario, cents: Option<i64>) -> i64 
     sqlx::query(
         "UPDATE orders SET currency = 'EUR', payment_method = 'usdt', payment_asset = 'USDT', \
          payment_network = 'arbitrum-one', payment_amount_minor = $2, payment_exponent = 6, \
-         payment_quote_basis = 'usd-parity', paykit_total_sats = $2 WHERE id = $1::uuid",
+         payment_quote_basis = 'usd-parity', paykit_total_sats = $2, \
+         payment_finality = 'final', payment_finality_at = now() WHERE id = $1::uuid",
     )
     .bind(&s.order.order_id)
     .bind(payment_millionths)
@@ -2576,11 +2584,14 @@ async fn a_legacy_usdt_order_with_no_terms_to_convert_with_is_quarantined_not_se
     // refund is in USDT0 units by the rule main applies, and nothing here can
     // convert it.
     let s = scenario(pool).await;
-    sqlx::query("UPDATE orders SET currency = 'EUR', payment_method = 'usdt' WHERE id = $1::uuid")
-        .bind(&s.order.order_id)
-        .execute(&s.app.pool)
-        .await
-        .expect("a legacy USDT order");
+    sqlx::query(
+        "UPDATE orders SET currency = 'EUR', payment_method = 'usdt', \
+         payment_finality = 'final', payment_finality_at = now() WHERE id = $1::uuid",
+    )
+    .bind(&s.order.order_id)
+    .execute(&s.app.pool)
+    .await
+    .expect("a legacy USDT order");
     s.pass().await;
     assert_eq!(s.push().await.0, "created");
     record_a_usdt0_refund(&s, 1_000).await;
@@ -2603,7 +2614,8 @@ async fn a_usd_order_paid_in_usdt_records_in_the_order_currency(pool: PgPool) {
     sqlx::query(
         "UPDATE orders SET payment_method = 'usdt', payment_asset = 'USDT', \
          payment_network = 'arbitrum-one', payment_amount_minor = total_minor * 10000, \
-         payment_exponent = 6, payment_quote_basis = 'usd-parity' WHERE id = $1::uuid",
+         payment_exponent = 6, payment_quote_basis = 'usd-parity', \
+         payment_finality = 'final', payment_finality_at = now() WHERE id = $1::uuid",
     )
     .bind(&s.order.order_id)
     .execute(&s.app.pool)
@@ -2653,5 +2665,678 @@ async fn a_push_of_a_disconnected_connection_gets_no_mirror(pool: PgPool) {
         actions(&s).await,
         Vec::<(String, String, Option<String>)>::new(),
         "no mirror is queued behind a disconnected connection"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn unfinalized_usdt_order_push_is_deferred_until_payment_finality_is_final(pool: PgPool) {
+    let s = scenario(pool).await;
+    // Mark the paid order as a USDT payment whose finality is still pending.
+    sqlx::query(
+        "UPDATE orders SET payment_method = 'paykit', payment_asset = 'USDT', \
+         payment_network = 'arbitrum-one', payment_amount_minor = total_minor * 10000, \
+         payment_exponent = 6, payment_quote_basis = 'usd-parity', \
+         payment_finality = 'pending', payment_finality_at = $2 \
+         WHERE id = $1::uuid",
+    )
+    .bind(&s.order.order_id)
+    .bind(s.app.clock.now())
+    .execute(&s.app.pool)
+    .await
+    .expect("mark pending USDT finality");
+
+    // Pass consumes payment.confirmed and enqueues the ledger push, but does
+    // NOT push to Shopify/WooCommerce while payment_finality is pending.
+    s.pass().await;
+    assert_eq!(s.push().await.0, "pending", "pending finality defers push");
+    assert_eq!(
+        s.store.push_calls.load(Ordering::SeqCst),
+        0,
+        "nothing pushed to store"
+    );
+
+    // Same while finality is reverted.
+    sqlx::query(
+        "UPDATE orders SET payment_finality = 'reverted', payment_finality_at = $2 \
+         WHERE id = $1::uuid",
+    )
+    .bind(&s.order.order_id)
+    .bind(s.app.clock.now())
+    .execute(&s.app.pool)
+    .await
+    .expect("mark reverted USDT finality");
+    s.pass().await;
+    assert_eq!(s.push().await.0, "pending", "reverted finality defers push");
+    assert_eq!(
+        s.store.push_calls.load(Ordering::SeqCst),
+        0,
+        "still nothing pushed"
+    );
+
+    // NULL payment_finality on a USDT order (payment_asset = 'USDT' or
+    // payment_method = 'usdt') must ALSO be deferred, never bypassed.
+    sqlx::query(
+        "UPDATE orders SET payment_finality = NULL, payment_finality_at = NULL \
+         WHERE id = $1::uuid",
+    )
+    .bind(&s.order.order_id)
+    .execute(&s.app.pool)
+    .await
+    .expect("mark NULL USDT finality");
+    s.pass().await;
+    assert_eq!(
+        s.push().await.0,
+        "pending",
+        "NULL finality defers USDT push"
+    );
+    assert_eq!(
+        s.store.push_calls.load(Ordering::SeqCst),
+        0,
+        "NULL-finality USDT order must never push to store"
+    );
+
+    // Once payment_finality becomes final, the next pass pushes automatically.
+    sqlx::query(
+        "UPDATE orders SET payment_finality = 'final', payment_finality_at = $2 \
+         WHERE id = $1::uuid",
+    )
+    .bind(&s.order.order_id)
+    .bind(s.app.clock.now())
+    .execute(&s.app.pool)
+    .await
+    .expect("mark final USDT finality");
+    s.pass().await;
+    assert_eq!(
+        s.push().await.0,
+        "created",
+        "final USDT pushes automatically"
+    );
+    assert_eq!(s.store.push_calls.load(Ordering::SeqCst), 1);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn catalog_poll_persists_cursor_across_ticks_past_page_limit(pool: PgPool) {
+    use marketplace_service::connectors::provider::{CatalogProduct, CatalogVariant, Price};
+
+    let s = scenario(pool).await;
+    // Populate 55 single-product pages (> MAX_CATALOG_PAGES_PER_POLL = 50),
+    // placing the mapped boots product ("prod-1" / "var-1") on page 55 (index
+    // 54) so tick 1 cannot reach it without persistent cursor resumption.
+    let make_product = |pid: String, vid: String, title: String, stock: i64| CatalogProduct {
+        provider_product_id: pid,
+        handle: None,
+        title,
+        description: None,
+        url: None,
+        options: Vec::new(),
+        image_urls: Vec::new(),
+        categories: Vec::new(),
+        attributes: Vec::new(),
+        variants: vec![CatalogVariant {
+            provider_variant_id: vid,
+            sku: None,
+            title: Some("Default".to_string()),
+            option_values: Vec::new(),
+            price: Price {
+                amount_minor: 1_000,
+                currency: "USD".to_string(),
+                exponent: 2,
+            },
+            stock: Some(stock),
+            made_to_order: false,
+            image_url: None,
+        }],
+    };
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        catalog.clear();
+        for i in 0..54 {
+            catalog.push(make_product(
+                format!("prod-pad-{i}"),
+                format!("var-pad-{i}"),
+                format!("Padding {i}"),
+                1,
+            ));
+        }
+        catalog.push(make_product(
+            "prod-1".to_string(),
+            "var-1".to_string(),
+            "Boots".to_string(),
+            7,
+        ));
+    }
+
+    // Tick 1 walks 50 pages and saves cursor "50" in connector_catalog_poll_state.
+    let changed1 = worker::poll_stock(&s.app.state).await.expect("poll 1");
+    assert_eq!(changed1, 0, "product on page 55 not reached on tick 1");
+    let saved_cursor: Option<String> = sqlx::query_scalar(
+        "SELECT next_page FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_optional(&s.app.pool)
+    .await
+    .expect("cursor lookup")
+    .flatten();
+    assert_eq!(
+        saved_cursor.as_deref(),
+        Some("50"),
+        "walk cursor persisted at page 50"
+    );
+
+    // Tick 2 resumes from page 50, reaches page 55, applies stock level 7,
+    // and clears connector_catalog_poll_state upon completing the full walk.
+    let changed2 = worker::poll_stock(&s.app.state).await.expect("poll 2");
+    assert_eq!(changed2, 1, "product on page 55 updated on tick 2");
+    let remaining_cursor: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("cursor cleared");
+    assert_eq!(remaining_cursor, 0, "cursor cleared after full walk");
+    let available: i64 =
+        sqlx::query_scalar("SELECT available_quantity FROM listings WHERE listing_id = 'boots_01'")
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("listing stock");
+    assert_eq!(available, 7, "stock updated from page 55");
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn multi_tick_catalog_walk_defers_on_503_clears_on_rejected_and_does_not_starve_refresh(
+    pool: PgPool,
+) {
+    use marketplace_service::connectors::provider::{CatalogProduct, CatalogVariant, Price};
+
+    let s = scenario(pool).await;
+    let make_product = |pid: String, vid: String, stock: i64| CatalogProduct {
+        provider_product_id: pid,
+        handle: None,
+        title: "Item".to_string(),
+        description: None,
+        url: None,
+        options: Vec::new(),
+        image_urls: Vec::new(),
+        categories: Vec::new(),
+        attributes: Vec::new(),
+        variants: vec![CatalogVariant {
+            provider_variant_id: vid,
+            sku: None,
+            title: Some("Default".to_string()),
+            option_values: Vec::new(),
+            price: Price {
+                amount_minor: 1_000,
+                currency: "USD".to_string(),
+                exponent: 2,
+            },
+            stock: Some(stock),
+            made_to_order: false,
+            image_url: None,
+        }],
+    };
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        catalog.clear();
+        for i in 0..54 {
+            catalog.push(make_product(
+                format!("prod-pad-{i}"),
+                format!("var-pad-{i}"),
+                1,
+            ));
+        }
+        catalog.push(make_product("prod-1".to_string(), "var-1".to_string(), 9));
+    }
+
+    // Tick 1: poll_stock pauses seller1 at page 50.
+    worker::poll_stock(&s.app.state).await.expect("poll 1");
+
+    // Second seller connected with NO pending catalog cursor: should NEVER be
+    // polled during a fast continuation tick for seller 1, yet MUST still be
+    // refreshed when requested via stock_refresh_requested_at.
+    let seller2 = new_actor(&s.app).await;
+    let conn2 = connect_shop(&s.app, &seller2, "second.test-store.example").await;
+    let (status, body) = execute(
+        &s.app,
+        &seller2.token,
+        &common::register_command(&seller2.pubky, 3),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register seller2: {body}");
+    map_listing(&s.app, &seller2, conn2, "boots_01", "prod-1", "var-1").await;
+    sqlx::query("UPDATE connector_connections SET stock_refresh_requested_at = NULL WHERE id = $1")
+        .bind(conn2)
+        .execute(&s.app.pool)
+        .await
+        .expect("clear seller2 refresh");
+
+    // Inject transient 503 at page 50 for seller1: continue_pending_stock_walks
+    // saves cursor with future backoff `updated_at > now`, so immediate next
+    // continuation tick does ZERO catalog calls instead of fast-tick storming.
+    *s.store.catalog_fault_at_page.lock().expect("fault lock") = Some((50, CatalogFault::Unknown));
+    let calls_before_err = s.store.catalog_calls.load(Ordering::SeqCst);
+    worker::continue_pending_stock_walks(&s.app.state)
+        .await
+        .expect("continue hitting 503");
+    assert_eq!(
+        s.store.catalog_calls.load(Ordering::SeqCst),
+        calls_before_err + 1,
+        "only seller1's cursor connection was polled, never unrelated seller2"
+    );
+
+    let calls_after_err = s.store.catalog_calls.load(Ordering::SeqCst);
+    worker::continue_pending_stock_walks(&s.app.state)
+        .await
+        .expect("fast tick while deferred");
+    assert_eq!(
+        s.store.catalog_calls.load(Ordering::SeqCst),
+        calls_after_err,
+        "errored cursor is deferred instead of fast-tick hammering"
+    );
+
+    // Meanwhile, a mapping-save refresh requested on seller2 runs independently.
+    sqlx::query("UPDATE connector_connections SET stock_refresh_requested_at = $2 WHERE id = $1")
+        .bind(conn2)
+        .bind(s.app.clock.now())
+        .execute(&s.app.pool)
+        .await
+        .expect("request refresh on seller2");
+    worker::refresh_requested_stock(&s.app.state)
+        .await
+        .expect("refresh runs independently");
+    let seller2_refresh_left: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT stock_refresh_requested_at FROM connector_connections WHERE id = $1",
+    )
+    .bind(conn2)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("refresh cleared");
+    assert!(
+        seller2_refresh_left.is_none(),
+        "refresh_requested_stock completed without starvation"
+    );
+
+    // After backoff elapses, a Rejected cursor error clears connector_catalog_poll_state.
+    *s.store.catalog_fault_at_page.lock().expect("fault lock") =
+        Some((50, CatalogFault::Rejected("invalid_cursor")));
+    s.app.clock.advance_seconds(3_600);
+    worker::continue_pending_stock_walks(&s.app.state)
+        .await
+        .expect("continue hitting Rejected");
+    let rows_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("cursor row count");
+    assert_eq!(
+        rows_left, 0,
+        "Rejected cursor clears connector_catalog_poll_state immediately"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn multi_tick_catalog_walk_verifies_shifted_live_product_and_removes_deleted_one(
+    pool: PgPool,
+) {
+    use marketplace_service::connectors::provider::{CatalogProduct, CatalogVariant, Price};
+
+    let s = scenario(pool).await;
+    // Register a second listing mapped to a product we will genuinely delete.
+    let mut second_listing = common::register_listing_command(&s.seller.pubky, "hat_01", 5, 9001);
+    second_listing["payload"]["listing_id"] = json!("hat_01");
+    let (status, body) = execute(&s.app, &s.seller.token, &second_listing).await;
+    assert_eq!(status, StatusCode::OK, "register hat_01: {body}");
+    // Map BOTH boots_01 (prod-shifted, live on page 51 -> shifts to page 50)
+    // and hat_01 (prod-deleted, genuinely deleted between tick 1 and tick 2).
+    let (status, body) = api(
+        &s.app,
+        "PUT",
+        &format!("/v1/connectors/{}/mappings", s.connection),
+        Some(&s.seller.token),
+        &json!({
+            "mappings": [
+                {
+                    "listing_id": "boots_01",
+                    "variant_id": "",
+                    "provider_product_id": "prod-shifted",
+                    "provider_variant_id": "var-shifted",
+                    "sku": "BOOTS"
+                },
+                {
+                    "listing_id": "hat_01",
+                    "variant_id": "",
+                    "provider_product_id": "prod-deleted",
+                    "provider_variant_id": "var-deleted",
+                    "sku": "HAT"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "save mappings: {body}");
+
+    let make_product = |pid: String, vid: String, stock: i64| CatalogProduct {
+        provider_product_id: pid,
+        handle: None,
+        title: "Item".to_string(),
+        description: None,
+        url: None,
+        options: Vec::new(),
+        image_urls: Vec::new(),
+        categories: Vec::new(),
+        attributes: Vec::new(),
+        variants: vec![CatalogVariant {
+            provider_variant_id: vid,
+            sku: None,
+            title: Some("Default".to_string()),
+            option_values: Vec::new(),
+            price: Price {
+                amount_minor: 1_000,
+                currency: "USD".to_string(),
+                exponent: 2,
+            },
+            stock: Some(stock),
+            made_to_order: false,
+            image_url: None,
+        }],
+    };
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        catalog.clear();
+        // Pages 0..50: padding products (including prod-lower-0 at index 0).
+        for i in 0..50 {
+            catalog.push(make_product(
+                format!("prod-lower-{i}"),
+                format!("var-lower-{i}"),
+                1,
+            ));
+        }
+        // Page 50 (index 50): live linked product `prod-shifted` with stock 4.
+        catalog.push(make_product(
+            "prod-shifted".to_string(),
+            "var-shifted".to_string(),
+            4,
+        ));
+        // Page 51 (index 51): `prod-deleted`.
+        catalog.push(make_product(
+            "prod-deleted".to_string(),
+            "var-deleted".to_string(),
+            2,
+        ));
+    }
+
+    // Seed baseline snapshots for both linked products by completing an initial
+    // full walk (2 ticks) first.
+    worker::poll_stock(&s.app.state).await.expect("seed tick 1");
+    worker::continue_pending_stock_walks(&s.app.state)
+        .await
+        .expect("seed tick 2");
+
+    // Start a fresh multi-tick walk: tick 1 reads pages 0..50 and pauses at
+    // page 50.
+    worker::poll_stock(&s.app.state)
+        .await
+        .expect("shift walk tick 1");
+
+    // Between tick 1 and tick 2, delete `prod-lower-0` from index 0 (shifting
+    // live `prod-shifted` from index 50 -> index 49, so tick 2 starting at
+    // page 50 skips it!) AND delete `prod-deleted` completely. Also update
+    // `prod-shifted`'s stock to 6.
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        catalog.remove(0); // shifts index 50 -> 49
+        catalog.retain(|p| p.provider_product_id != "prod-deleted");
+        if let Some(shifted) = catalog
+            .iter_mut()
+            .find(|p| p.provider_product_id == "prod-shifted")
+        {
+            shifted.variants[0].stock = Some(6);
+        }
+    }
+
+    // Tick 2 resumes at page 50, sees end-of-catalog without seeing either
+    // `prod-shifted` or `prod-deleted`, and verifies both via `fetch_product`.
+    worker::continue_pending_stock_walks(&s.app.state)
+        .await
+        .expect("shift walk tick 2");
+
+    assert!(
+        s.store.fetch_product_calls.load(Ordering::SeqCst) >= 2,
+        "missing candidates on multi-tick walk verified via fetch_product"
+    );
+    // Live shifted product `prod-shifted` MUST NOT have a removal change queued,
+    // and its updated stock (6) MUST be applied!
+    let shifted_removed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connector_product_changes \
+         WHERE connection_id = $1 AND provider_product_id = 'prod-shifted' \
+           AND field_group = 'status' AND state = 'pending'",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("shifted changes");
+    assert_eq!(
+        shifted_removed, 0,
+        "live product shifted across page offset must NEVER be marked removed"
+    );
+    let shifted_stock: i64 =
+        sqlx::query_scalar("SELECT available_quantity FROM listings WHERE listing_id = 'boots_01'")
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("shifted stock");
+    assert_eq!(
+        shifted_stock, 6,
+        "live shifted product stock updated via fetch_product"
+    );
+
+    // Genuinely deleted product `prod-deleted` MUST be marked removed.
+    let deleted_removed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connector_product_changes \
+         WHERE connection_id = $1 AND provider_product_id = 'prod-deleted' \
+           AND field_group = 'status' AND state = 'pending'",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("deleted changes");
+    assert_eq!(
+        deleted_removed, 1,
+        "genuinely deleted product confirmed via fetch_product is marked removed"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn missing_product_verification_breaks_on_transient_error_and_never_bypasses_on_invalid(
+    pool: PgPool,
+) {
+    use marketplace_service::connectors::provider::{CatalogProduct, CatalogVariant, Price};
+
+    let s = scenario(pool).await;
+    let mut second_listing = common::register_listing_command(&s.seller.pubky, "hat_01", 5, 9002);
+    second_listing["payload"]["listing_id"] = json!("hat_01");
+    let (status, body) = execute(&s.app, &s.seller.token, &second_listing).await;
+    assert_eq!(status, StatusCode::OK, "register hat_01: {body}");
+    let (status, body) = api(
+        &s.app,
+        "PUT",
+        &format!("/v1/connectors/{}/mappings", s.connection),
+        Some(&s.seller.token),
+        &json!({
+            "mappings": [
+                {
+                    "listing_id": "boots_01",
+                    "variant_id": "",
+                    "provider_product_id": "prod-a",
+                    "provider_variant_id": "var-a",
+                    "sku": "A"
+                },
+                {
+                    "listing_id": "hat_01",
+                    "variant_id": "",
+                    "provider_product_id": "prod-b",
+                    "provider_variant_id": "var-b",
+                    "sku": "B"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "save mappings: {body}");
+
+    let make_product = |pid: &str, vid: &str| CatalogProduct {
+        provider_product_id: pid.to_string(),
+        handle: None,
+        title: pid.to_string(),
+        description: None,
+        url: None,
+        options: Vec::new(),
+        image_urls: Vec::new(),
+        categories: Vec::new(),
+        attributes: Vec::new(),
+        variants: vec![CatalogVariant {
+            provider_variant_id: vid.to_string(),
+            sku: None,
+            title: Some("Default".to_string()),
+            option_values: Vec::new(),
+            price: Price {
+                amount_minor: 1_000,
+                currency: "USD".to_string(),
+                exponent: 2,
+            },
+            stock: Some(3),
+            made_to_order: false,
+            image_url: None,
+        }],
+    };
+    // Seed baseline snapshots for both linked products.
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-a", "var-a"),
+            make_product("prod-b", "var-b"),
+        ];
+    }
+    worker::poll_stock(&s.app.state).await.expect("seed poll");
+
+    // Now simulate a fresh 2-page walk (`pages_fetched == 2`, `!resumed_walk`)
+    // where neither linked product appears on the 2 pages.
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-other-1", "var-other-1"),
+            make_product("prod-other-2", "var-other-2"),
+        ];
+    }
+
+    // 1. On RateLimited, Unknown, or Invalid during fetch_product verification,
+    //    break after the FIRST candidate (no fan-out across remaining missing
+    //    products) and mark ZERO products removed.
+    for (label, fault) in [
+        ("RateLimited", FetchProductFault::RateLimited),
+        ("Unknown", FetchProductFault::Unknown),
+        ("Invalid", FetchProductFault::Invalid),
+    ] {
+        *s.store.fetch_product_fault.lock().expect("fault lock") = Some(fault);
+        let calls_before = s.store.fetch_product_calls.load(Ordering::SeqCst);
+        worker::poll_stock(&s.app.state)
+            .await
+            .expect("poll with fetch_product fault");
+        assert_eq!(
+            s.store.fetch_product_calls.load(Ordering::SeqCst),
+            calls_before + 1,
+            "verification loop breaks after first {label} instead of fanning out across all missing products"
+        );
+        let removed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM connector_product_changes \
+             WHERE connection_id = $1 AND field_group = 'status' AND state = 'pending'",
+        )
+        .bind(s.connection)
+        .fetch_one(&s.app.pool)
+        .await
+        .expect("count pending removals");
+        assert_eq!(removed, 0, "no removals queued on {label}");
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn process_push_yields_without_calling_push_order_when_lease_within_provider_timeout(
+    pool: PgPool,
+) {
+    let mut settings = test_settings();
+    settings.provider_timeout = Duration::from_secs(30);
+    settings.lease = Duration::from_secs(300);
+    let lease_secs = i64::try_from(settings.lease.as_secs()).expect("lease secs");
+    let timeout_secs = i64::try_from(settings.provider_timeout.as_secs()).expect("timeout secs");
+
+    let s = scenario_with_settings(pool, settings).await;
+    settled_consume(&s.app).await;
+    // Claim once so the row is `sending`. The next drive reclaims it with
+    // lookup_first and pauses inside find_pushed_order, before push_order.
+    let claim = ledger::claim_next_push(
+        &s.app.pool,
+        s.app.clock.now(),
+        Duration::from_secs(300),
+        &["shopify".to_string()],
+    )
+    .await
+    .expect("claim")
+    .expect("a due push");
+    assert!(!claim.lookup_first);
+    assert_eq!(s.push().await.0, "sending");
+
+    s.after(lease_secs + 1);
+    let gate = s.store.open_find_gate();
+    let state = s.app.state.clone();
+    let retry_worker = tokio::spawn(async move { worker::drive_pushes(&state, 10).await });
+    gate.entered.notified().await;
+
+    let claimed_lease_until: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT lease_until FROM connector_order_push WHERE pubky_order_id = $1::uuid",
+    )
+    .bind(&s.order.order_id)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("claimed lease_until");
+    assert!(
+        claimed_lease_until.is_some(),
+        "reclaimed push must hold an active lease"
+    );
+
+    // The reclaim sets lease_until = now + lease while provider_timeout is 30s.
+    // Advancing (lease - provider_timeout) leaves exactly provider_timeout
+    // before the lease ends, so the guard before push_order yields without
+    // triggering a real Tokio timeout or release_unknown.
+    s.after(lease_secs - timeout_secs);
+    gate.release.notify_one();
+    retry_worker
+        .await
+        .expect("join retry worker")
+        .expect("retry worker yields cleanly");
+
+    assert_eq!(s.store.find_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        s.store.pushes(),
+        0,
+        "process_push must yield without calling push_order when lease_until - now <= provider_timeout"
+    );
+    assert_eq!(s.push().await.0, "sending");
+    let (lease_after, last_error): (Option<chrono::DateTime<chrono::Utc>>, Option<String>) =
+        sqlx::query_as(
+            "SELECT lease_until, last_error FROM connector_order_push \
+             WHERE pubky_order_id = $1::uuid",
+        )
+        .bind(&s.order.order_id)
+        .fetch_one(&s.app.pool)
+        .await
+        .expect("push row after yield");
+    assert_eq!(
+        last_error, None,
+        "lease yield must not run release_unknown or record a timeout error"
+    );
+    assert_eq!(
+        lease_after, claimed_lease_until,
+        "lease yield must leave the claimed lease_until intact"
     );
 }

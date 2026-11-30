@@ -652,6 +652,57 @@ impl ConnectorProvider for WooCommerceProvider {
             .await
     }
 
+    async fn fetch_product(
+        &self,
+        connection: &ConnectionContext,
+        provider_product_id: &str,
+    ) -> Result<Option<CatalogProduct>, ProviderError> {
+        let id: i64 = provider_product_id
+            .parse()
+            .map_err(|_| ProviderError::Invalid("invalid WooCommerce product id".into()))?;
+        if id <= 0 {
+            return Err(ProviderError::Invalid(
+                "invalid WooCommerce product id".into(),
+            ));
+        }
+        let session = Session::open(self, connection)?;
+        let currency = self.store_currency(&session).await?;
+        let exponent = money::exponent_for(&currency);
+        let reply = match session
+            .api(&self.http)
+            .get(
+                &format!("/products/{id}"),
+                &[("_fields", PRODUCT_FIELDS.into())],
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(ProviderError::Rejected { ref code, .. })
+                if code == "http_404"
+                    || code == "product_invalid_id"
+                    || code == "invalid_product_id" =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let item = reply.json()?;
+        if !catalog::is_sellable_type(&item) {
+            return Ok(None);
+        }
+        let variations = if catalog::is_variable(&item) && !has_empty_variations_list(&item) {
+            fetch_variations(&self.http, &session, id).await?
+        } else {
+            Vec::new()
+        };
+        Ok(catalog::normalize_product(
+            &item,
+            &variations,
+            &currency,
+            exponent,
+        ))
+    }
+
     async fn push_order(
         &self,
         connection: &ConnectionContext,

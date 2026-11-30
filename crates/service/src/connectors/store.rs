@@ -1047,21 +1047,38 @@ pub async fn replace_mappings(
         .bind(connection.id)
         .execute(&mut *tx)
         .await?;
-    for mapping in mappings {
+    if !mappings.is_empty() {
+        let mut ids = Vec::with_capacity(mappings.len());
+        let mut listing_col = Vec::with_capacity(mappings.len());
+        let mut variant_col = Vec::with_capacity(mappings.len());
+        let mut provider_product_col = Vec::with_capacity(mappings.len());
+        let mut provider_variant_col = Vec::with_capacity(mappings.len());
+        let mut sku_col: Vec<Option<&str>> = Vec::with_capacity(mappings.len());
+        for mapping in mappings {
+            ids.push(Uuid::new_v4());
+            listing_col.push(mapping.listing_id.as_str());
+            variant_col.push(mapping.variant_id.as_str());
+            provider_product_col.push(mapping.provider_product_id.as_str());
+            provider_variant_col.push(mapping.provider_variant_id.as_str());
+            sku_col.push(mapping.sku.as_deref());
+        }
         let inserted = sqlx::query(
             "INSERT INTO connector_variant_map \
              (id, connection_id, listing_id, variant_id, provider_product_id, \
               provider_variant_id, sku, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+             SELECT u.id, $1, u.listing_id, u.variant_id, u.provider_product_id, \
+                    u.provider_variant_id, u.sku, $2, $2 \
+             FROM UNNEST($3::uuid[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[]) \
+                  AS u(id, listing_id, variant_id, provider_product_id, provider_variant_id, sku)",
         )
-        .bind(Uuid::new_v4())
         .bind(connection.id)
-        .bind(&mapping.listing_id)
-        .bind(&mapping.variant_id)
-        .bind(&mapping.provider_product_id)
-        .bind(&mapping.provider_variant_id)
-        .bind(&mapping.sku)
         .bind(now)
+        .bind(&ids)
+        .bind(&listing_col)
+        .bind(&variant_col)
+        .bind(&provider_product_col)
+        .bind(&provider_variant_col)
+        .bind(&sku_col)
         .execute(&mut *tx)
         .await;
         match inserted {
@@ -1398,4 +1415,121 @@ pub async fn resolve_alert(
     .await?
     .rows_affected();
     Ok(changed > 0)
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct CatalogPollState {
+    pub next_page: Option<String>,
+    pub walk_started_at: DateTime<Utc>,
+    pub seen_product_ids: Vec<String>,
+}
+
+pub async fn load_catalog_poll_state(
+    pool: &PgPool,
+    connection_id: Uuid,
+) -> Result<Option<CatalogPollState>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT next_page, walk_started_at, seen_product_ids \
+         FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(connection_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn save_catalog_poll_state(
+    pool: &PgPool,
+    connection_id: Uuid,
+    next_page: Option<&str>,
+    walk_started_at: DateTime<Utc>,
+    seen_product_ids: &[String],
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO connector_catalog_poll_state \
+         (connection_id, next_page, walk_started_at, seen_product_ids, updated_at) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (connection_id) DO UPDATE \
+         SET next_page = EXCLUDED.next_page, \
+             walk_started_at = EXCLUDED.walk_started_at, \
+             seen_product_ids = EXCLUDED.seen_product_ids, \
+             updated_at = EXCLUDED.updated_at",
+    )
+    .bind(connection_id)
+    .bind(next_page)
+    .bind(walk_started_at)
+    .bind(seen_product_ids)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn clear_catalog_poll_state(
+    pool: &PgPool,
+    connection_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM connector_catalog_poll_state WHERE connection_id = $1")
+        .bind(connection_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_stale_or_orphaned_catalog_poll_states(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    max_age_hours: i64,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "DELETE FROM connector_catalog_poll_state s \
+         WHERE s.next_page IS NULL \
+            OR s.walk_started_at + make_interval(hours => $2) <= $1 \
+            OR NOT EXISTS ( \
+                SELECT 1 FROM connector_connections c \
+                WHERE c.id = s.connection_id \
+                  AND c.status IN ('connected', 'needs_attention') \
+            ) \
+            OR NOT EXISTS ( \
+                SELECT 1 FROM connector_variant_map m \
+                WHERE m.connection_id = s.connection_id \
+            )",
+    )
+    .bind(now)
+    .bind(i32::try_from(max_age_hours).unwrap_or(24))
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+/// Returns only connections that currently have a due (`updated_at <= now`),
+/// unexpired (`walk_started_at + max_age_hours > now`), active-mapped pending
+/// catalog cursor so multi-tick continuations never poll unrelated stores or
+/// fast-tick retry errored connections.
+pub async fn connections_with_due_catalog_cursor(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    max_age_hours: i64,
+) -> Result<Vec<ConnectionRow>, sqlx::Error> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT c.id FROM connector_connections c \
+         JOIN connector_catalog_poll_state s ON s.connection_id = c.id \
+         WHERE c.status IN ('connected', 'needs_attention') \
+           AND s.next_page IS NOT NULL \
+           AND s.updated_at <= $1 \
+           AND s.walk_started_at + make_interval(hours => $2) > $1 \
+           AND EXISTS (SELECT 1 FROM connector_variant_map m WHERE m.connection_id = c.id) \
+         ORDER BY s.updated_at, c.id",
+    )
+    .bind(now)
+    .bind(i32::try_from(max_age_hours).unwrap_or(24))
+    .fetch_all(pool)
+    .await?;
+    let mut connections = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(connection) = get(pool, id).await? {
+            connections.push(connection);
+        }
+    }
+    Ok(connections)
 }
