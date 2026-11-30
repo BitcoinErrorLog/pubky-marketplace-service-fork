@@ -32,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(env_filter())
         .init();
 
-    let config = Config::from_env()?;
+    let config = Config::from_env_for_connector_worker()?;
     let grant_session = marketplace_service::grant_session::GrantSessionConfig::from_env(
         config.public_service_origin.as_deref(),
     )?;
@@ -67,8 +67,13 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = PgPoolOptions::new()
         .max_connections(10)
-        .connect(&config.database_url)
-        .await?;
+        .acquire_timeout(marketplace_service::migrations::POOL_ACQUIRE_WAIT)
+        .connect_lazy(&config.database_url)?;
+    marketplace_service::migrations::wait_for_database(
+        &pool,
+        marketplace_service::migrations::BOOT_DATABASE_WAIT,
+    )
+    .await?;
     marketplace_service::migrations::run(&pool).await?;
     let store = marketplace_service::store_seller::resolve_worker_store(
         &pool,

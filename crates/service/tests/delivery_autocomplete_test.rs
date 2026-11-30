@@ -456,3 +456,57 @@ async fn malformed_shipment_timestamp_is_skipped_and_valid_rows_still_transition
         "poison row stays shipped"
     );
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn full_batch_of_null_or_malformed_timestamps_does_not_starve_valid_orders(pool: PgPool) {
+    let app = test_app(pool).await;
+    // Create 3 poisoned shipped orders (exceeding batch_size = 2) and 1 valid
+    // shipped order, then ensure assume_due_deliveries with batch_size = 2
+    // skips the poisoned rows in SQL and still transitions the valid order.
+    let mut poison_ids = Vec::new();
+    for idx in 0..3u64 {
+        let seller = new_actor(&app).await;
+        let buyer = new_actor(&app).await;
+        let order = create_paid_order(&app, &seller, &buyer).await;
+        ship(&app, &seller.token, &order.order_id, 1_710 + idx).await;
+        let query = if idx == 0 {
+            "UPDATE orders SET shipment = shipment - 'shipped_at' WHERE id = $1::uuid"
+        } else {
+            "UPDATE orders SET shipment = jsonb_set(shipment, '{shipped_at}', \
+             to_jsonb('2026-99-99T00:00:00Z'::text)) WHERE id = $1::uuid"
+        };
+        sqlx::query(query)
+            .bind(&order.order_id)
+            .execute(&app.pool)
+            .await
+            .expect("poison shipped_at");
+        poison_ids.push(order.order_id);
+    }
+
+    let valid_seller = new_actor(&app).await;
+    let valid_buyer = new_actor(&app).await;
+    let valid = create_paid_order(&app, &valid_seller, &valid_buyer).await;
+    ship(&app, &valid_seller.token, &valid.order_id, 1_720).await;
+
+    app.clock
+        .advance_seconds(DEFAULT_DELIVERY_ASSUME_DAYS * DAY_SECONDS);
+    let assumed = marketplace_service::workers::assume_due_deliveries(
+        &app.pool,
+        app.clock.now(),
+        DEFAULT_DELIVERY_ASSUME_DAYS,
+        2,
+        10,
+    )
+    .await
+    .expect("assume sweep runs");
+    assert_eq!(
+        assumed, 1,
+        "valid order transitions past full batch of bad timestamps"
+    );
+    let (state, assumed_flag, _) = order_state(&app.pool, &valid.order_id).await;
+    assert_eq!((state.as_str(), assumed_flag), ("delivered", true));
+    for poison_id in poison_ids {
+        let (pstate, _, _) = order_state(&app.pool, &poison_id).await;
+        assert_eq!(pstate, "shipped");
+    }
+}

@@ -5,13 +5,14 @@
 //! paykit-attempts-admin list
 //! paykit-attempts-admin resolve <order_id> <invoice_id> refunded <refund reference>
 //! paykit-attempts-admin resolve <order_id> <invoice_id> dismissed <reason>
+//! paykit-attempts-admin confirm-finality <order_id> <invoice_id> <note>
 //! ```
 //!
 //! `DATABASE_URL` names the database; `PAYKIT_ADMIN_OPERATOR` names the
 //! operator recorded on a resolution.
 
 use marketplace_service::paykit_attempts::{
-    list_needs_review, resolve_needs_review, ReviewOutcome,
+    confirm_usdt_finality, list_needs_review, resolve_needs_review, ReviewOutcome,
 };
 use uuid::Uuid;
 
@@ -57,9 +58,29 @@ async fn main() -> anyhow::Result<()> {
             println!("resolved");
             Ok(())
         }
+        ["confirm-finality", order_id, invoice_id, note] => {
+            let operator = std::env::var("PAYKIT_ADMIN_OPERATOR")
+                .map_err(|_| anyhow::anyhow!("PAYKIT_ADMIN_OPERATOR is required"))?;
+            let confirmed = confirm_usdt_finality(
+                &pool,
+                order_id.parse::<Uuid>()?,
+                invoice_id.parse::<Uuid>()?,
+                note,
+                &operator,
+                chrono::Utc::now(),
+            )
+            .await?;
+            if !confirmed {
+                anyhow::bail!(
+                    "no confirmed Paykit USDT order with pending or reverted finality matched that order and invoice"
+                );
+            }
+            println!("finality_confirmed");
+            Ok(())
+        }
         _ => anyhow::bail!(
             "usage: paykit-attempts-admin list | resolve <order_id> <invoice_id> \
-             <refunded|dismissed> <note>"
+             <refunded|dismissed> <note> | confirm-finality <order_id> <invoice_id> <note>"
         ),
     }
 }

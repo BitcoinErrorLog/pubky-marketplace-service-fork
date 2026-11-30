@@ -1209,3 +1209,95 @@ async fn two_records_of_one_hash_at_once_record_it_once(pool: PgPool) {
         .count();
     assert_eq!(recorded, 1, "{first_status} {second_status}");
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn arbitrum_refund_check_runs_outside_postgres_transaction(pool: PgPool) {
+    use marketplace_service::refund_chain::{RefundChain, RefundChainOutcome};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    struct BarrierChain {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl RefundChain for BarrierChain {
+        fn check<'a>(
+            &'a self,
+            _tx_hash: &'a str,
+            _recipient: &'a str,
+        ) -> Pin<Box<dyn Future<Output = RefundChainOutcome> + Send + 'a>> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                RefundChainOutcome::Transferred { units: 137_000_000 }
+            })
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let base = test_app(pool.clone()).await;
+    // Build a 1-connection pool pointed at the exact same test database so
+    // holding a Postgres connection across RefundChain::check would deadlock
+    // any concurrent query on the pool.
+    let single_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("single-connection pool");
+    let mut state = base.state.clone();
+    state.pool = single_pool.clone();
+    let state = state.with_refund_chain(Some(Arc::new(BarrierChain {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    })));
+    let app = TestApp {
+        router: marketplace_service::http::build_router(state.clone()),
+        pool: single_pool.clone(),
+        clock: base.clock.clone(),
+        state,
+    };
+
+    let (seller, order_id) = cancelled_usdt_order_with_destination(&app).await;
+    let hash = tx_hash(12);
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM orders WHERE id = $1::uuid")
+        .bind(&order_id)
+        .fetch_one(&single_pool)
+        .await
+        .expect("order revision");
+    let cmd = order_command(
+        "refund.record_external",
+        &order_id,
+        revision,
+        json!({
+            "amount_minor": ORDER_TOTAL_CENTS,
+            "transaction_id": hash,
+        }),
+        next_command_number(),
+    );
+    let router = app.router.clone();
+    let seller_token = seller.token.clone();
+    let task = tokio::spawn(async move {
+        send(router, "POST", "/v1/commands", Some(&seller_token), &cmd).await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("ArbitrumRpc::check entered cleanly");
+    // While ArbitrumRpc::check is suspended, the sole pool connection MUST be
+    // free (proving zero Postgres transaction or connection is held across RPC).
+    let probe: i32 = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sqlx::query_scalar("SELECT 1").fetch_one(&single_pool),
+    )
+    .await
+    .expect("pool connection must NOT be held during ArbitrumRpc::check")
+    .expect("SELECT 1");
+    assert_eq!(probe, 1);
+
+    release.notify_one();
+    let (status, body) = task.await.expect("record task");
+    assert_eq!(status, StatusCode::OK, "record failed: {body}");
+}

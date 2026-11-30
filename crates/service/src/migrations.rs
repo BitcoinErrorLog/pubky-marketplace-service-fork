@@ -17,13 +17,40 @@
 //! known versions are still verified.
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use sqlx::migrate::{Migrate, Migrator};
 use sqlx::{PgConnection, PgPool};
 
 const OWNER_CREATED_BY: i64 = 32;
 
+/// How long a process waits at boot for the first database connection.
+pub const BOOT_DATABASE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a request or worker pass waits for a pooled connection.
+pub const POOL_ACQUIRE_WAIT: Duration = Duration::from_secs(15);
+
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// Waits up to `budget` for the first connection. Each attempt is bounded by
+/// the pool's acquire timeout, so only `PoolTimedOut` is retried: sqlx already
+/// retries a refused or still-starting server within one attempt, and any
+/// other error (a wrong password or URL) fails boot immediately.
+pub async fn wait_for_database(pool: &PgPool, budget: Duration) -> Result<(), sqlx::Error> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        match pool.acquire().await {
+            Ok(connection) => {
+                drop(connection);
+                return Ok(());
+            }
+            Err(sqlx::Error::PoolTimedOut) if std::time::Instant::now() < deadline => {
+                tracing::warn!("database not reachable yet; retrying");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
     let mut connection = pool.acquire().await?;

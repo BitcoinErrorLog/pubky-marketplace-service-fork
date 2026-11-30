@@ -187,6 +187,27 @@ impl FxFeedProvider {
             Self::Bitstamp => "USD, EUR, GBP, BTC, SAT",
         }
     }
+
+    /// The fiat currencies a full response from `self` at `feed_url` is
+    /// expected to supply. Used by the FX sampler's per-bucket skip guard so
+    /// partial buckets retry while single-pair or subset endpoints do not
+    /// refetch every tick.
+    pub fn expected_currencies(self, feed_url: &str) -> Vec<Currency> {
+        match self {
+            Self::Bitstamp => match bitstamp_single_pair_currency(feed_url) {
+                Some(currency) => vec![currency],
+                None => vec![Currency::Usd, Currency::Eur, Currency::Gbp],
+            },
+            Self::Coinbase => match coinbase_single_pair_currency(feed_url) {
+                Some(currency) => vec![currency],
+                None => Currency::FIAT.to_vec(),
+            },
+            Self::Kraken => {
+                kraken_query_currencies(feed_url).unwrap_or_else(|| Currency::FIAT.to_vec())
+            }
+            Self::Blocktank | Self::Mempool => Currency::FIAT.to_vec(),
+        }
+    }
 }
 
 /// Human-readable refusal message when `currency_code` is in the marketplace
@@ -909,6 +930,7 @@ pub struct RateSample {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FxError {
     Malformed,
+    Unavailable,
     MissingReference,
     Stale,
     Future,
@@ -1136,6 +1158,83 @@ fn parse_kraken_envelope(body: &[u8]) -> Result<HashMap<String, Box<RawValue>>, 
         return Err(FxError::Malformed);
     }
     payload.result.map(|obj| obj.0).ok_or(FxError::Malformed)
+}
+
+fn percent_decode_path_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            let hi = *bytes.get(idx + 1)?;
+            let lo = *bytes.get(idx + 2)?;
+            let hex_nibble = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            decoded.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
+            idx += 3;
+        } else {
+            decoded.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Derives the fiat currency from a Coinbase single-pair spot URL path
+/// (`/v2/prices/BTC-<CCY>/spot` or percent-encoded equivalents).
+fn coinbase_single_pair_currency(feed_url: &str) -> Option<Currency> {
+    let parsed = Url::parse(feed_url).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let prices_idx = segments
+        .iter()
+        .position(|segment| segment.eq_ignore_ascii_case("prices"))?;
+    let raw_pair = segments.get(prices_idx + 1)?;
+    let decoded_pair = percent_decode_path_segment(raw_pair)?;
+    let (base, quote) = decoded_pair.split_once('-')?;
+    if !base.eq_ignore_ascii_case("BTC") {
+        return None;
+    }
+    Currency::FIAT
+        .into_iter()
+        .find(|currency| currency.code().eq_ignore_ascii_case(quote))
+}
+
+/// Derives the requested fiat currencies from a Kraken `?pair=...` query
+/// parameter subset. Returns `None` when no `pair=` query is present or no
+/// supported BTC fiat pairs match, falling back to `Currency::FIAT`.
+fn kraken_query_currencies(feed_url: &str) -> Option<Vec<Currency>> {
+    let parsed = Url::parse(feed_url).ok()?;
+    let mut matched = Vec::new();
+    for (key, value) in parsed.query_pairs() {
+        if !key.eq_ignore_ascii_case("pair") {
+            continue;
+        }
+        for raw_token in value.split(',') {
+            let normalized: String = raw_token
+                .trim()
+                .chars()
+                .filter(|c| *c != '/' && *c != '-' && *c != '_')
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            if normalized.is_empty() {
+                continue;
+            }
+            for currency in Currency::FIAT {
+                let btc_pair = format!("BTC{}", currency.code());
+                if (kraken_pair_keys(currency).contains(&normalized.as_str())
+                    || normalized == btc_pair)
+                    && !matched.contains(&currency)
+                {
+                    matched.push(currency);
+                }
+            }
+        }
+    }
+    (!matched.is_empty()).then_some(matched)
 }
 
 fn parse_kraken_trade_entry(fields: &[Box<RawValue>]) -> Result<(Decimal, DateTime<Utc>), FxError> {
@@ -1989,8 +2088,53 @@ pub fn usd_cents_for(
 /// (10^exponent * BTC<CCY>))`, the arithmetic of [`usd_cents_for`] with the
 /// euro ticker on top. A euro total is already in euro cents; a Bitcoin
 /// total is converted with the euro ticker alone, one bitcoin being 1 and one
+/// Maximum age of persisted FX samples acceptable as a fallback reference
+/// for annual EU-fence EUR accounting when the 1-hour live quoting window has
+/// expired during an upstream FX outage.
+const EUR_ACCOUNTING_FALLBACK_DAYS: i64 = 30;
+
+async fn eur_accounting_reference(
+    conn: &mut sqlx::PgConnection,
+    currency: Currency,
+    now: DateTime<Utc>,
+) -> Result<Decimal, FxError> {
+    match reference_median(&mut *conn, currency, now).await {
+        Ok(rate) => Ok(rate),
+        Err(FxError::MissingReference) => {
+            let cutoff = now - Duration::days(EUR_ACCOUNTING_FALLBACK_DAYS);
+            let rates: Vec<(String,)> = sqlx::query_as(
+                "SELECT rate::text FROM fx_rate_samples \
+                 WHERE currency = $1 AND accepted_at <= $2 AND accepted_at >= $3 \
+                 ORDER BY accepted_at DESC LIMIT 3",
+            )
+            .bind(currency.code())
+            .bind(now)
+            .bind(cutoff)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|_| FxError::MissingReference)?;
+            let parsed: Vec<Decimal> = rates
+                .into_iter()
+                .map(|(rate,)| Decimal::parse(&rate).ok_or(FxError::MissingReference))
+                .collect::<Result<Vec<_>, _>>()?;
+            if parsed.is_empty() {
+                return Err(FxError::MissingReference);
+            }
+            if let Some(med) = median(parsed.clone()) {
+                Ok(med)
+            } else {
+                Ok(parsed[0].clone())
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// satoshi 10^-8 of it. Used by the EU annual-limit guard, which compares
-/// an amount against a threshold and has no payment to quote.
+/// an amount against a threshold and has no payment to quote. Falls back to
+/// the latest persisted reference rate (up to 30 days) when the 1-hour live
+/// quoting window is empty during a Blocktank outage, while still failing
+/// closed when no reference samples exist at all.
 pub async fn eur_cents_reference(
     conn: &mut sqlx::PgConnection,
     currency: Currency,
@@ -2005,7 +2149,7 @@ pub async fn eur_cents_reference(
     if currency == Currency::Eur {
         return Ok(total);
     }
-    let eur_rate = reference_median(&mut *conn, Currency::Eur, now).await?;
+    let eur_rate = eur_accounting_reference(&mut *conn, Currency::Eur, now).await?;
     let currency_rate = match currency {
         Currency::Btc => Decimal {
             mantissa: 1,
@@ -2015,7 +2159,7 @@ pub async fn eur_cents_reference(
             mantissa: 100_000_000,
             scale: 0,
         },
-        fiat => reference_median(&mut *conn, fiat, now).await?,
+        fiat => eur_accounting_reference(&mut *conn, fiat, now).await?,
     };
     usd_cents_for(total_minor, exponent, &eur_rate, &currency_rate)
 }
@@ -2586,7 +2730,7 @@ async fn fetch_body_with_client(
 ) -> Result<FetchedFeed, FxError> {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return Err(FxError::Malformed);
+        return Err(FxError::Unavailable);
     }
 
     let mut response = tokio::time::timeout_at(
@@ -2598,9 +2742,13 @@ async fn fetch_body_with_client(
             .send(),
     )
     .await
-    .map_err(|_| FxError::Malformed)?
-    .map_err(|_| FxError::Malformed)?;
-    if response.status() != reqwest::StatusCode::OK {
+    .map_err(|_| FxError::Unavailable)?
+    .map_err(|_| FxError::Unavailable)?;
+    let status = response.status();
+    if status != reqwest::StatusCode::OK {
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(FxError::Unavailable);
+        }
         return Err(FxError::Malformed);
     }
     validate_http_age(response.headers())?;
@@ -2613,7 +2761,7 @@ async fn fetch_body_with_client(
     }
     let body = tokio::time::timeout_at(deadline, async {
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| FxError::Malformed)? {
+        while let Some(chunk) = response.chunk().await.map_err(|_| FxError::Unavailable)? {
             if body
                 .len()
                 .checked_add(chunk.len())
@@ -2626,7 +2774,7 @@ async fn fetch_body_with_client(
         Ok(body)
     })
     .await
-    .map_err(|_| FxError::Malformed)??;
+    .map_err(|_| FxError::Unavailable)??;
     Ok(FetchedFeed { body, header_date })
 }
 
@@ -2639,7 +2787,7 @@ async fn fetch_body_with_timeout(
     budget: StdDuration,
 ) -> Result<FetchedFeed, FxError> {
     if budget.is_zero() {
-        return Err(FxError::Malformed);
+        return Err(FxError::Unavailable);
     }
     let deadline = tokio::time::Instant::now() + budget;
     let (parsed, client) = prepare_fx_request(feed_url)?;
@@ -2654,7 +2802,7 @@ async fn fetch_kraken_snapshot_currencies(
     budget: StdDuration,
 ) -> Result<FxSnapshot, FxError> {
     if budget.is_zero() {
-        return Err(FxError::Malformed);
+        return Err(FxError::Unavailable);
     }
     let deadline = tokio::time::Instant::now() + budget;
     let (parsed, client) = prepare_fx_request(feed_url)?;
@@ -4793,7 +4941,7 @@ mod tests {
         let budget = StdDuration::from_millis(200);
         let started = tokio::time::Instant::now();
         let res = fetch_body_with_timeout(&format!("http://{headers_addr}/fx"), budget).await;
-        assert!(matches!(res, Err(FxError::Malformed)));
+        assert!(matches!(res, Err(FxError::Unavailable)));
         assert!(
             started.elapsed() < StdDuration::from_secs(1),
             "stalled headers must time out within budget, took {:?}",
@@ -4818,7 +4966,7 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let res = fetch_body_with_timeout(&format!("http://{body_addr}/fx"), budget).await;
-        assert!(matches!(res, Err(FxError::Malformed)));
+        assert!(matches!(res, Err(FxError::Unavailable)));
         assert!(
             started.elapsed() < StdDuration::from_secs(1),
             "stalled streaming body must time out within budget, took {:?}",
@@ -4827,7 +4975,7 @@ mod tests {
 
         // Zero budget fails closed immediately.
         let res = fetch_body_with_timeout("http://127.0.0.1:1/fx", StdDuration::ZERO).await;
-        assert!(matches!(res, Err(FxError::Malformed)));
+        assert!(matches!(res, Err(FxError::Unavailable)));
     }
 
     #[test]
@@ -5209,6 +5357,69 @@ mod tests {
             connections.load(AtomicOrdering::SeqCst),
             1,
             "sequential FX fetches reuse one pooled keep-alive TCP connection"
+        );
+    }
+
+    #[test]
+    fn expected_currencies_derives_coinbase_spot_and_kraken_pair_subsets() {
+        assert_eq!(
+            FxFeedProvider::Coinbase
+                .expected_currencies("https://api.coinbase.com/v2/prices/BTC-USD/spot"),
+            vec![Currency::Usd]
+        );
+        assert_eq!(
+            FxFeedProvider::Coinbase
+                .expected_currencies("https://api.coinbase.com/v2/prices/btc-eur/spot"),
+            vec![Currency::Eur]
+        );
+        assert_eq!(
+            FxFeedProvider::Coinbase
+                .expected_currencies("https://api.coinbase.com/v2/prices/BTC%2DUSD/spot"),
+            vec![Currency::Usd]
+        );
+        assert_eq!(
+            FxFeedProvider::Coinbase
+                .expected_currencies("https://api.coinbase.com/v2/prices/btc%2deur/spot"),
+            vec![Currency::Eur]
+        );
+        assert_eq!(
+            FxFeedProvider::Coinbase
+                .expected_currencies("https://api.coinbase.com/v2/prices/BTC-U%53D/spot"),
+            vec![Currency::Usd]
+        );
+        assert_eq!(
+            FxFeedProvider::Coinbase
+                .expected_currencies("https://api.coinbase.com/v2/prices/BTC%2D%FF/spot"),
+            Currency::FIAT.to_vec()
+        );
+        assert_eq!(
+            FxFeedProvider::Coinbase
+                .expected_currencies("https://api.coinbase.com/v2/prices/BTC%ZZUSD/spot"),
+            Currency::FIAT.to_vec()
+        );
+        assert_eq!(
+            FxFeedProvider::Coinbase.expected_currencies(COINBASE_FX_URL),
+            Currency::FIAT.to_vec()
+        );
+        assert_eq!(
+            FxFeedProvider::Kraken
+                .expected_currencies("https://api.kraken.com/0/public/Ticker?pair=XBTUSD"),
+            vec![Currency::Usd]
+        );
+        assert_eq!(
+            FxFeedProvider::Kraken.expected_currencies(
+                "https://api.kraken.com/0/public/Ticker?pair=XXBTZUSD,XXBTZEUR"
+            ),
+            vec![Currency::Usd, Currency::Eur]
+        );
+        assert_eq!(
+            FxFeedProvider::Kraken.expected_currencies("https://api.kraken.com/0/public/Ticker"),
+            Currency::FIAT.to_vec()
+        );
+        assert_eq!(
+            FxFeedProvider::Bitstamp
+                .expected_currencies("https://www.bitstamp.net/api/v2/ticker/btcusd/"),
+            vec![Currency::Usd]
         );
     }
 }

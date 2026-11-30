@@ -27,11 +27,9 @@ struct DueReservation {
 pub async fn expire_due_reservations(pool: &PgPool, now: DateTime<Utc>) -> anyhow::Result<u64> {
     let mut tx = pool.begin().await?;
     // The exclusion: an auction winner's reservation whose order is awaiting
-    // seller confirmation or sits in Paykit manual review is PRESERVED —
-    // the buyer demonstrably paid on chain, and the stock stays held until
-    // the seller resolves or the seven-day reaper abandons (§B.8.8: routing
-    // to manual_review never releases the hold). Scoped to the Paykit
-    // bitcoin rail; every other reservation sweeps exactly as before.
+    // seller confirmation or sits in manual review (Paykit or PayPal) is
+    // PRESERVED because the buyer demonstrably paid and stock stays held until
+    // resolution or abandonment. Every other reservation sweeps as before.
     let due: Vec<DueReservation> = sqlx::query_as(
         "SELECT id, listing_aggregate_id, buyer_pubky, quantity, drop_aggregate_id, variant_id \
          FROM reservations \
@@ -45,9 +43,11 @@ pub async fn expire_due_reservations(pool: &PgPool, now: DateTime<Utc>) -> anyho
              WHERE e.command_id = reservations.id \
              AND o.auction_aggregate_id = reservations.listing_aggregate_id \
              AND o.buyer_pubky = reservations.buyer_pubky \
-             AND o.payment_method IN ('bitcoin', 'paykit') AND p.adapter = 'paykit' \
-             AND (o.paykit_request_state = 'awaiting_seller_confirmation' \
-                  OR p.state = 'manual_review')) \
+             AND ((o.payment_method IN ('bitcoin', 'paykit') AND p.adapter = 'paykit' \
+                   AND (o.paykit_request_state = 'awaiting_seller_confirmation' \
+                        OR p.state = 'manual_review')) \
+                  OR (o.payment_method = 'paypal' AND p.adapter = 'paypal' \
+                      AND p.state = 'manual_review'))) \
          ORDER BY expires_at FOR UPDATE SKIP LOCKED",
     )
     .bind(now)

@@ -5622,3 +5622,74 @@ async fn locks_late_completion_annual_cap_refusal_propagates_post_advisory_lock_
         "correlation updated_at must match post-advisory-lock refund_required timestamp"
     );
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn bind_payment_method_refuses_locks_digital_order_before_prepare_locks(pool: PgPool) {
+    let (base_app, _fake) = test_app_with_locks(pool.clone()).await;
+    let payments = common::fake_payments_runtime().await;
+    let state = base_app.state.clone().with_payments(Some(payments));
+    let app = TestApp {
+        router: build_router(state.clone()),
+        pool: base_app.pool.clone(),
+        clock: base_app.clock.clone(),
+        state,
+    };
+    let seller = new_actor(&app).await;
+    let buyer = new_actor(&app).await;
+
+    // Configure seller PayPal email so PayPal would otherwise be bindable.
+    let (status, body) = send(
+        app.router.clone(),
+        "PUT",
+        "/v0/sellers/me/payment-config",
+        Some(&seller.token),
+        &json!({ "bitcoin_enabled": false, "paypal_merchant_email": "merchant@example.com" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "config: {body}");
+
+    // Register & check out a Locks digital listing WITHOUT calling payment.prepare_locks.
+    let mut listing = register_listing_command(&seller.pubky, "locks_prebind_01", 1, 0xF51);
+    listing["payload"]["digital_lock"] = json!({
+        "policyUri": lock_resource_for(&seller.pubky),
+        "criterionId": "paykit",
+    });
+    as_digital_locks_listing(&mut listing);
+    let (status, body) = execute(&app, &seller.token, &listing).await;
+    assert_eq!(status, StatusCode::OK, "register: {body}");
+
+    let mut checkout = checkout_command_with_id(
+        &seller.pubky,
+        &format!("00000000-0000-4000-8000-{:012x}", 0x9F51),
+    );
+    checkout["payload"]["lines"][0]["listing_aggregate_id"] =
+        json!(format!("listing:{}_locks_prebind_01", seller.pubky));
+    let (status, body) = execute(&app, &buyer.token, &as_digital_checkout(checkout)).await;
+    assert_eq!(status, StatusCode::OK, "checkout: {body}");
+    let order_id = body["result"]["orders"][0]["id"]
+        .as_str()
+        .expect("order id");
+
+    // Calling bind before payment.prepare_locks must be refused as locks_managed.
+    let (status, body) = send(
+        app.router.clone(),
+        "POST",
+        &format!("/v0/orders/{order_id}/payment-method"),
+        Some(&buyer.token),
+        &json!({ "method": "paypal" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "Locks digital order must reject PayPal bind before prepare_locks: {body}"
+    );
+    assert_eq!(body["error"]["reason"], json!("locks_managed"));
+    let bound_method: Option<String> =
+        sqlx::query_scalar("SELECT payment_method FROM orders WHERE id = $1::uuid")
+            .bind(order_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("order lookup");
+    assert_eq!(bound_method, None, "order remains unbound");
+}

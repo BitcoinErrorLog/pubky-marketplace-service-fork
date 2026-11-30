@@ -552,7 +552,9 @@ pub async fn close_locked_auction(
             .as_ref()
             .and_then(|quote| quote["amount_minor"].as_i64())
             .unwrap_or(listing.shipping_minor);
-        let total_minor = subtotal_minor + shipping_minor;
+        let total_minor = subtotal_minor
+            .checked_add(shipping_minor)
+            .ok_or_else(|| sqlx::Error::Protocol("auction order total overflow".into()))?;
         let order_id = Uuid::new_v4();
         let payment_id = Uuid::new_v4();
         let lines = json!([{
@@ -656,8 +658,10 @@ pub async fn close_locked_auction(
         };
         sqlx::query(
             "INSERT INTO payments (id, order_id, buyer_pubky, seller_pubky, revision, adapter, \
-             state, confirmations, amount_minor, currency, exponent, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)",
+             state, confirmations, amount_minor, currency, exponent, \
+             merchandise_amount_minor, merchandise_currency, merchandise_exponent, \
+             created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)",
         )
         .bind(payment.id)
         .bind(payment.order_id)
@@ -670,6 +674,9 @@ pub async fn close_locked_auction(
         .bind(payment.amount_minor)
         .bind(&payment.currency)
         .bind(payment.exponent)
+        .bind(payment.merchandise_amount_minor)
+        .bind(&payment.merchandise_currency)
+        .bind(payment.merchandise_exponent)
         .bind(now)
         .execute(&mut **tx)
         .await?;

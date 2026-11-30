@@ -1120,7 +1120,18 @@ async fn bind_starts_payment(
         "SELECT EXISTS (SELECT 1 FROM orders o JOIN payments p ON p.order_id = o.id \
          WHERE o.id = $1 AND o.buyer_pubky = $2 AND o.payment_method IS NULL \
          AND o.state = 'pending_payment' AND p.state = 'awaiting_entitlement' \
-         AND p.adapter <> 'locks')",
+         AND p.adapter <> 'locks' \
+         AND NOT EXISTS ( \
+             SELECT 1 FROM payment_locks_checkout_snapshots s \
+             WHERE s.payment_id = p.id OR s.order_id = o.id \
+         ) \
+         AND NOT ( \
+             o.fulfillment = 'digital' AND EXISTS ( \
+                 SELECT 1 FROM jsonb_array_elements(o.lines) AS elem \
+                 JOIN listings l ON l.aggregate_id = elem->>'listing_aggregate_id' \
+                 WHERE l.digital_lock_policy_uri IS NOT NULL \
+             ) \
+         ))",
     )
     .bind(order_id)
     .bind(buyer_pubky)
@@ -1326,6 +1337,13 @@ fn fx_error_response(error: crate::fx::FxError) -> Response {
             "The configured FX provider does not support this currency.",
         );
     }
+    if error == crate::fx::FxError::Unavailable {
+        return method_error(
+            ErrorCode::UpstreamUnavailable,
+            "fx_reference_unavailable",
+            "The FX feed is temporarily unavailable.",
+        );
+    }
     let (reason, message) = match error {
         crate::fx::FxError::MissingReference => (
             "fx_reference_unavailable",
@@ -1348,7 +1366,9 @@ fn fx_error_response(error: crate::fx::FxError) -> Response {
             "fx_reference_unavailable",
             "The FX reference could not be used.",
         ),
-        crate::fx::FxError::UnsupportedCurrency => unreachable!(),
+        crate::fx::FxError::UnsupportedCurrency | crate::fx::FxError::Unavailable => {
+            unreachable!("handled above")
+        }
     };
     method_error(ErrorCode::InvalidState, reason, message)
 }
@@ -1561,7 +1581,18 @@ async fn prefetch_bind_fx_snapshot(
            AND o.payment_method IS NULL \
            AND o.state = 'pending_payment' \
            AND p.state = 'awaiting_entitlement' \
-           AND p.adapter <> 'locks'",
+           AND p.adapter <> 'locks' \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM payment_locks_checkout_snapshots s \
+               WHERE s.payment_id = p.id OR s.order_id = o.id \
+           ) \
+           AND NOT ( \
+               o.fulfillment = 'digital' AND EXISTS ( \
+                   SELECT 1 FROM jsonb_array_elements(o.lines) AS elem \
+                   JOIN listings l ON l.aggregate_id = elem->>'listing_aggregate_id' \
+                   WHERE l.digital_lock_policy_uri IS NOT NULL \
+               ) \
+           )",
     )
     .bind(order_id)
     .bind(actor)
@@ -1959,7 +1990,31 @@ async fn bind_payment_method_inner(
                 "The payment is no longer awaiting a method.",
             );
         }
-        if payment.adapter == "locks" {
+        let locks_managed: bool = payment.adapter == "locks"
+            || match sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM payment_locks_checkout_snapshots \
+                     WHERE payment_id = $1 OR order_id = $2 \
+                 ) OR ($3 = 'digital' AND EXISTS ( \
+                     SELECT 1 FROM listings \
+                     WHERE aggregate_id = ANY($4) AND digital_lock_policy_uri IS NOT NULL \
+                 ))",
+            )
+            .bind(payment.id)
+            .bind(order.id)
+            .bind(&order.fulfillment)
+            .bind(
+                crate::handlers::order_line_listings(&order)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+            .fetch_one(&mut *tx)
+            .await
+            {
+                Ok(exists) => exists,
+                Err(error) => return internal("locks order check", &error),
+            };
+        if locks_managed {
             return method_error(
                 ErrorCode::InvalidState,
                 "locks_managed",

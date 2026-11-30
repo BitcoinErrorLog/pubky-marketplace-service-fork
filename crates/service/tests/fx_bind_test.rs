@@ -292,11 +292,12 @@ async fn feed_failures_are_typed_409_with_no_side_effects_and_clean_tracing(pool
         let facts = order_facts(&pool, &order.order_id).await;
         assert_no_side_effects(&facts, &fixture.paykit, reason);
     }
-    // Transport failure: the feed is down entirely.
+    // Transport failure: the feed is down entirely -> retryable 503.
     fixture.fx.set_status(500);
     let order = checkout_usd(&fixture.app, &fixture.seller, &fixture.buyer).await;
     let (status, body) = bind_bitcoin(&fixture.app, &fixture.buyer.token, &order.order_id).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], json!("UPSTREAM_UNAVAILABLE"));
     assert_eq!(body["error"]["reason"], json!("fx_reference_unavailable"));
     let facts = order_facts(&pool, &order.order_id).await;
     assert_no_side_effects(&facts, &fixture.paykit, "transport failure");
@@ -363,17 +364,34 @@ async fn sampler_persists_samples_rejects_outliers_and_quotes_across_restart(poo
     }
     assert_eq!(sample_count(&pool).await, 3);
 
-    // An outlier (> 500 bps off the persisted median) never reaches the table.
+    // Partial bucket (only USD stored; Blocktank expects all 7 fiat currencies)
+    // retries inside the same 60-second bucket so missing currencies can be filled.
+    let fetches_before = fx.fetch_count();
+    let repeat = sample_fx_rate(&pool, &fx.base_url, now + Duration::seconds(10))
+        .await
+        .expect("repeat sampler runs");
+    assert_eq!(repeat, 0, "USD already present in this 60s bucket");
+    assert_eq!(
+        fx.fetch_count(),
+        fetches_before + 1,
+        "partial bucket retries to populate missing currencies"
+    );
+
+    // A single >5% candle tick is admitted into the rolling window without
+    // corrupting the 3-sample median (so a single outlier spike does not move
+    // quotes, while a sustained >5% move updates the rolling median instead of
+    // freezing it for 61 minutes).
     let t = now + Duration::seconds(60);
     fx.set_body(fx_body("83000", t.timestamp_millis()));
     let accepted = sample_fx_rate(&pool, &fx.base_url, t)
         .await
         .expect("sampler runs");
-    assert_eq!(accepted, 0, "outlier rejected at insert");
-    assert_eq!(sample_count(&pool).await, 3, "outlier was not persisted");
+    assert_eq!(accepted, 1, "positive finite >5% tick admitted");
+    assert_eq!(sample_count(&pool).await, 4);
 
     // A fresh process (new AppState, new feed double) on the SAME database
-    // quotes from the persisted median: nothing is cached in memory.
+    // still quotes from the median (unchanged by a single spike at 83000):
+    // nothing is cached in memory.
     let (restarted, paykit2, fx2) = test_app_with_payments_and_fx(pool.clone()).await;
     let seller = new_actor(&restarted).await;
     let buyer = new_actor(&restarted).await;
@@ -4710,5 +4728,241 @@ async fn acquire_payment_hold_blocked_on_inventory_lock_derives_fresh_post_lock_
         order_facts(&pool, &order.order_id).await.hold_expires_at,
         Some(expected_expiry),
         "idempotent re-bind must not renew hold_expires_at"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn sustained_volatility_move_above_five_percent_updates_median_without_lockout(pool: PgPool) {
+    let fixture = fx_fixture(pool.clone()).await;
+    let base_now = fixture.app.clock.now();
+    // Seed 3 baseline samples at $77,197.
+    for back in [180_i64, 120, 60] {
+        let t = base_now - Duration::seconds(back);
+        fixture.fx.set_body(fx_body(RATE, t.timestamp_millis()));
+        assert_eq!(
+            sample_fx_rate(&pool, &fixture.fx.base_url, t)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    // Bitcoin moves +8% to $83,400 and stays there for 4 consecutive minutes.
+    // Because the sampler admits valid positive-finite samples instead of
+    // rejecting >5% deviations, the rolling median advances cleanly to $83,400
+    // in minutes rather than locking out fiat-to-BTC binds for ~61 minutes.
+    let new_rate = "83400";
+    let all_seven_body = |usd_rate: &str, ts_ms: i64| {
+        format!(
+            r#"{{"tickers":[
+                {{"symbol":"BTCUSD","lastPrice":"{usd_rate}","base":"BTC","quote":"USD","lastUpdatedAt":{ts_ms}}},
+                {{"symbol":"BTCEUR","lastPrice":"66481","base":"BTC","quote":"EUR","lastUpdatedAt":{ts_ms}}},
+                {{"symbol":"BTCCHF","lastPrice":"61500","base":"BTC","quote":"CHF","lastUpdatedAt":{ts_ms}}},
+                {{"symbol":"BTCGBP","lastPrice":"57037","base":"BTC","quote":"GBP","lastUpdatedAt":{ts_ms}}},
+                {{"symbol":"BTCJPY","lastPrice":"11745955","base":"BTC","quote":"JPY","lastUpdatedAt":{ts_ms}}},
+                {{"symbol":"BTCCAD","lastPrice":"106992","base":"BTC","quote":"CAD","lastUpdatedAt":{ts_ms}}},
+                {{"symbol":"BTCAUD","lastPrice":"115000","base":"BTC","quote":"AUD","lastUpdatedAt":{ts_ms}}}
+            ]}}"#
+        )
+    };
+    let mut latest = base_now;
+    for step in 0..4_i64 {
+        latest = base_now + Duration::seconds(60 * step);
+        fixture
+            .fx
+            .set_body(all_seven_body(new_rate, latest.timestamp_millis()));
+        assert_eq!(
+            sample_fx_rate(&pool, &fixture.fx.base_url, latest)
+                .await
+                .unwrap(),
+            7,
+            "minute {step} admitted all 7 currencies"
+        );
+        // Once all 7 expected currencies are in this 60-second bucket, a
+        // repeat call in the same bucket skips the outbound HTTP fetch.
+        let count_before = fixture.fx.fetch_count();
+        assert_eq!(
+            sample_fx_rate(&pool, &fixture.fx.base_url, latest + Duration::seconds(15))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(fixture.fx.fetch_count(), count_before);
+    }
+
+    fixture.app.clock.set(latest);
+    fixture
+        .fx
+        .set_body(fx_body(new_rate, latest.timestamp_millis()));
+    let order = checkout_usd(&fixture.app, &fixture.seller, &fixture.buyer).await;
+    let (status, body) = bind_bitcoin(&fixture.app, &fixture.buyer.token, &order.order_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "bind at sustained +8% market rate must succeed: {body}"
+    );
+    assert_eq!(
+        order_facts(&pool, &order.order_id)
+            .await
+            .bitcoin_quoted_sats,
+        Some(i64::try_from(expected_quoted_sats(ORDER_TOTAL_MINOR, 83_400)).unwrap())
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn single_pair_bitstamp_and_kraken_skip_repeat_fetches_within_60s_bucket(pool: PgPool) {
+    use axum::http::header;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    // Pin to bucket_start + 5s so `now + 10s` is guaranteed inside the same
+    // 60-second bucket and `now + 60s` crosses into the next bucket.
+    let now = DateTime::from_timestamp(1_760_000_045, 0).expect("deterministic timestamp");
+    assert_eq!(now.timestamp().rem_euclid(60), 5);
+    let served_time = Arc::new(Mutex::new(now));
+    let served_bitstamp = Arc::clone(&served_time);
+    let bitstamp_fetches = Arc::new(AtomicUsize::new(0));
+    let bitstamp_fetches_srv = Arc::clone(&bitstamp_fetches);
+    let served_kraken = Arc::clone(&served_time);
+    let kraken_fetches = Arc::new(AtomicUsize::new(0));
+    let kraken_fetches_srv = Arc::clone(&kraken_fetches);
+
+    let router = axum::Router::new()
+        .route(
+            "/api/v2/ticker/btcusd/",
+            axum::routing::get(move || {
+                let fetches = Arc::clone(&bitstamp_fetches_srv);
+                let served_time = Arc::clone(&served_bitstamp);
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    let ts = served_time.lock().expect("served time lock").timestamp();
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json".to_string())],
+                        format!(r#"{{"timestamp":"{ts}","last":"77197.00"}}"#),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/0/public/Trades",
+            axum::routing::get(move || {
+                let fetches = Arc::clone(&kraken_fetches_srv);
+                let served_time = Arc::clone(&served_kraken);
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    let ts = served_time.lock().expect("served time lock").timestamp();
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json".to_string())],
+                        format!(
+                            r#"{{"error":[],"result":{{"XXBTZUSD":[["77197.00","0.01",{ts},"b","l","",1]],"last":"1"}}}}"#
+                        ),
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("serve");
+    });
+
+    // 1. Single-pair Bitstamp skips repeat fetches inside the same 60s bucket
+    //    and fetches again once the bucket advances.
+    let bitstamp_url = format!("http://{addr}/api/v2/ticker/btcusd/");
+    let accepted = sample_fx_rate_for(
+        &pool,
+        marketplace_service::fx::FxFeedProvider::Bitstamp,
+        &bitstamp_url,
+        now,
+    )
+    .await
+    .expect("bitstamp single-pair sample");
+    assert_eq!(accepted, 1);
+    assert_eq!(bitstamp_fetches.load(Ordering::SeqCst), 1);
+
+    let repeat = sample_fx_rate_for(
+        &pool,
+        marketplace_service::fx::FxFeedProvider::Bitstamp,
+        &bitstamp_url,
+        now + Duration::seconds(10),
+    )
+    .await
+    .expect("bitstamp single-pair repeat");
+    assert_eq!(repeat, 0);
+    assert_eq!(
+        bitstamp_fetches.load(Ordering::SeqCst),
+        1,
+        "single-pair Bitstamp must not refetch inside the same 60s bucket"
+    );
+
+    let next_bucket = now + Duration::seconds(60);
+    *served_time.lock().expect("served time lock") = next_bucket;
+    let next = sample_fx_rate_for(
+        &pool,
+        marketplace_service::fx::FxFeedProvider::Bitstamp,
+        &bitstamp_url,
+        next_bucket,
+    )
+    .await
+    .expect("bitstamp single-pair next bucket");
+    assert_eq!(next, 1);
+    assert_eq!(
+        bitstamp_fetches.load(Ordering::SeqCst),
+        2,
+        "single-pair Bitstamp must fetch again once the 60s bucket advances"
+    );
+
+    // 2. Single-pair Kraken skips repeat fetches inside the same 60s bucket
+    //    and fetches again once the bucket advances.
+    sqlx::query("DELETE FROM fx_rate_samples")
+        .execute(&pool)
+        .await
+        .expect("clear samples before kraken");
+    *served_time.lock().expect("served time lock") = now;
+    let kraken_url = format!("http://{addr}/0/public/Trades?pair=XXBTZUSD");
+    let accepted = sample_fx_rate_for(
+        &pool,
+        marketplace_service::fx::FxFeedProvider::Kraken,
+        &kraken_url,
+        now,
+    )
+    .await
+    .expect("kraken single-pair sample");
+    assert_eq!(accepted, 1);
+    assert_eq!(kraken_fetches.load(Ordering::SeqCst), 1);
+
+    let repeat = sample_fx_rate_for(
+        &pool,
+        marketplace_service::fx::FxFeedProvider::Kraken,
+        &kraken_url,
+        now + Duration::seconds(10),
+    )
+    .await
+    .expect("kraken single-pair repeat");
+    assert_eq!(repeat, 0);
+    assert_eq!(
+        kraken_fetches.load(Ordering::SeqCst),
+        1,
+        "single-pair Kraken must not refetch inside the same 60s bucket"
+    );
+
+    *served_time.lock().expect("served time lock") = next_bucket;
+    let next = sample_fx_rate_for(
+        &pool,
+        marketplace_service::fx::FxFeedProvider::Kraken,
+        &kraken_url,
+        next_bucket,
+    )
+    .await
+    .expect("kraken single-pair next bucket");
+    assert_eq!(next, 1);
+    assert_eq!(
+        kraken_fetches.load(Ordering::SeqCst),
+        2,
+        "single-pair Kraken must fetch again once the 60s bucket advances"
     );
 }

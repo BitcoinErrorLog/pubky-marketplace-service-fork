@@ -378,48 +378,12 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How long the service waits at boot for the first database connection.
-const BOOT_DATABASE_WAIT: Duration = Duration::from_secs(30);
+use marketplace_service::migrations::{wait_for_database, BOOT_DATABASE_WAIT, POOL_ACQUIRE_WAIT};
 
-/// How long a request or worker pass waits for a pooled connection.
-const POOL_ACQUIRE_WAIT: Duration = Duration::from_secs(15);
-
-// A request or worker pass waits at most 15 s for a connection, instead of
-// the sqlx default of 30 s. That covers a payment-method bind, which holds
-// its transaction across the 10 s Paykit HTTP timeout. No transaction holds
-// a connection across a homeserver read: every command and the bind read the
-// seller's homeserver (including the 120 s deliverable read-back of
-// `digital_delivery.set`) before their transaction opens, so under
-// `HOMESERVER_RESOLUTION=pkarr`, where sellers pick the homeserver, a stalled
-// one holds no connection. A request waiting behind a full pool fails with
-// `PoolTimedOut` after 15 s rather than 30 s. The same 15 s also bounds
-// opening a new connection. At boot the service still waits up to
-// `BOOT_DATABASE_WAIT` for the database.
 fn main_pool_options() -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(20)
         .acquire_timeout(POOL_ACQUIRE_WAIT)
-}
-
-/// Waits up to `budget` for the first connection. Each attempt is bounded by
-/// the pool's acquire timeout (`POOL_ACQUIRE_WAIT` at boot), so only
-/// `PoolTimedOut` is retried: sqlx already retries a refused or still-starting
-/// server within one attempt, and any other error (a wrong password or URL)
-/// fails the boot at once.
-async fn wait_for_database(pool: &sqlx::PgPool, budget: Duration) -> Result<(), sqlx::Error> {
-    let deadline = std::time::Instant::now() + budget;
-    loop {
-        match pool.acquire().await {
-            Ok(connection) => {
-                drop(connection);
-                return Ok(());
-            }
-            Err(sqlx::Error::PoolTimedOut) if std::time::Instant::now() < deadline => {
-                tracing::warn!("database not reachable yet; retrying");
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 #[cfg(test)]

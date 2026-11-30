@@ -531,7 +531,7 @@ async fn an_unreadable_fx_feed_refuses_dual_rail_and_bitcoin_only_binds_without_
     f.fx.set_status(500);
     let order = checkout_usd(&f).await;
     let (status, body) = bind(&f, &order.order_id, "paykit").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["reason"], json!("fx_reference_unavailable"));
     assert!(
         f.paykit
@@ -554,7 +554,7 @@ async fn an_unreadable_fx_feed_refuses_dual_rail_and_bitcoin_only_binds_without_
     g.fx.set_status(500);
     let order = checkout_usd(&g).await;
     let (status, body) = bind(&g, &order.order_id, "paykit").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["reason"], json!("fx_reference_unavailable"));
     assert!(
         g.paykit
@@ -864,7 +864,7 @@ async fn a_bitcoin_priced_order_narrows_when_usdt_cannot_be_checked(pool: PgPool
     g.fx.set_status(500);
     let order = create_sat_order(&g.app, &g.seller, &g.buyer).await;
     let (status, body) = bind(&g, &order.order_id, "paykit").await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["reason"], json!("fx_reference_unavailable"));
     assert_eq!(facts(&pool, &order.order_id).await.payment_method, None);
 }
@@ -3885,4 +3885,649 @@ async fn concurrent_usdt_confirmations_polls_and_the_window_reaper_pay_exactly_o
     )
     .await;
     assert!(receipts <= 1, "at most one receipt: {receipts}");
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn stale_usdt_finality_recovers_via_live_seller_ship_and_operator_confirm_finality(
+    pool: PgPool,
+) {
+    // 1. Live seller recovery: after the 7-day automatic polling cutoff, if
+    //    paykit-server later reports finalized = true, `fulfillment.ship`
+    //    runs a pre-tx live recheck, promotes payment_finality to 'final',
+    //    resolves the escalation row, and ships cleanly.
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(
+            active.invoice,
+            active.deadline,
+            usdt_leg(1, true, true, false),
+        ),
+    );
+    poll_now(&f.app, at(1)).await;
+    let day8 = Utc::now() + Duration::days(8);
+    poll_now(&f.app, day8).await;
+    assert_eq!(
+        marketplace_service::paykit_attempts::list_needs_review(&pool)
+            .await
+            .expect("queue")
+            .len(),
+        1
+    );
+    // Paykit now reports the transfer finalized; seller signs in and ships on day 8.
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(
+            active.invoice,
+            active.deadline,
+            usdt_leg(220, true, true, true),
+        ),
+    );
+    let day8_ship = day8 + Duration::minutes(5);
+    f.app.clock.set(day8_ship);
+    sqlx::query("UPDATE auth_sessions SET expires_at = $1")
+        .bind(day8_ship + Duration::hours(1))
+        .execute(&pool)
+        .await
+        .expect("refresh test session");
+    let order_rev: i64 = sqlx::query_scalar("SELECT revision FROM orders WHERE id = $1::uuid")
+        .bind(&order_id)
+        .fetch_one(&pool)
+        .await
+        .expect("rev");
+    let ship_cmd = order_command(
+        "fulfillment.ship",
+        &order_id,
+        order_rev,
+        json!({
+            "carrier": "DHL",
+            "tracking_number": "TRK-STALE-RECOVERY",
+        }),
+        8_901,
+    );
+    let (status, body) = execute(&f.app, &f.seller.token, &ship_cmd).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "live recheck unblocks fulfillment.ship past 7-day cutoff: {body}"
+    );
+    assert_eq!(
+        facts(&pool, &order_id).await.payment_finality.as_deref(),
+        Some("final")
+    );
+    assert!(
+        marketplace_service::paykit_attempts::list_needs_review(&pool)
+            .await
+            .expect("queue")
+            .is_empty(),
+        "escalation row resolved after live finality confirmation"
+    );
+
+    // 2. Operator CLI recovery (`confirm_usdt_finality`): even if paykit-server
+    //    cannot confirm finality, an operator can confirm finality after
+    //    verifying on Arbitrum, resolving the escalation row and unblocking ship.
+    let g = fixture(pool.clone(), Setup::both()).await;
+    let active2 = active_order(&g).await;
+    let order_id2 = active2.order.order_id.clone();
+    g.paykit.set_marketplace_status(
+        active2.invoice,
+        usdt_status(
+            active2.invoice,
+            active2.deadline,
+            usdt_leg(1, true, true, false),
+        ),
+    );
+    poll_now(&g.app, at(1)).await;
+    poll_now(&g.app, day8).await;
+    let confirmed = marketplace_service::paykit_attempts::confirm_usdt_finality(
+        &pool,
+        uuid(&order_id2),
+        active2.invoice,
+        "verified final on Arbitrum block 123456",
+        "ops-admin",
+        day8 + Duration::minutes(10),
+    )
+    .await
+    .expect("confirm_usdt_finality runs");
+    assert!(
+        confirmed,
+        "operator confirmation transitions finality to final"
+    );
+    assert_eq!(
+        facts(&pool, &order_id2).await.payment_finality.as_deref(),
+        Some("final")
+    );
+    assert!(
+        marketplace_service::paykit_attempts::list_needs_review(&pool)
+            .await
+            .expect("queue")
+            .is_empty(),
+        "operator confirmation resolves needs_review row"
+    );
+    let order2_rev: i64 = sqlx::query_scalar("SELECT revision FROM orders WHERE id = $1::uuid")
+        .bind(&order_id2)
+        .fetch_one(&pool)
+        .await
+        .expect("rev");
+    let ship_cmd2 = order_command(
+        "fulfillment.ship",
+        &order_id2,
+        order2_rev,
+        json!({
+            "carrier": "UPS",
+            "tracking_number": "TRK-OPERATOR-RECOVERY",
+        }),
+        8_902,
+    );
+    let (status, body) = execute(&g.app, &g.seller.token, &ship_cmd2).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "operator confirmation unblocks ship: {body}"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn expired_detected_paykit_order_stops_polling_after_fourteen_days(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    // Force expired payment with stuck 0-conf detected request state.
+    let expired_at: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT paykit_expires_at FROM orders WHERE id = $1::uuid")
+            .bind(&order_id)
+            .fetch_one(&pool)
+            .await
+            .expect("paykit_expires_at");
+    sqlx::query("UPDATE payments SET state = 'expired' WHERE order_id = $1::uuid")
+        .bind(&order_id)
+        .execute(&pool)
+        .await
+        .expect("expire payment");
+    sqlx::query(
+        "UPDATE orders SET paykit_request_state = 'detected', \
+         paykit_last_checked_at = NULL WHERE id = $1::uuid",
+    )
+    .bind(&order_id)
+    .execute(&pool)
+    .await
+    .expect("mark detected");
+
+    let status_reads = || {
+        f.paykit
+            .calls()
+            .iter()
+            .filter(|call| call.path == "/marketplace/payment-requests/status")
+            .count()
+    };
+    let before_day13 = status_reads();
+    poll_now(&f.app, expired_at + Duration::days(13)).await;
+    assert!(
+        status_reads() > before_day13,
+        "expired detected order still polled inside 14-day mempool window"
+    );
+
+    let before_day15 = status_reads();
+    poll_now(&f.app, expired_at + Duration::days(15)).await;
+    assert_eq!(
+        status_reads(),
+        before_day15,
+        "expired detected order stops polling past 14 days"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn buyer_confirm_pickup_recovers_stale_usdt_finality_and_concurrent_revision_bump_conflicts(
+    pool: PgPool,
+) {
+    // 1. Buyer `fulfillment.confirm_pickup` recovers a 7-day-stale USDT pickup
+    //    order cleanly and dismisses its escalation row atomically.
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(
+            active.invoice,
+            active.deadline,
+            usdt_leg(1, true, true, false),
+        ),
+    );
+    poll_now(&f.app, at(1)).await;
+    sqlx::query("UPDATE orders SET fulfillment = 'pickup' WHERE id = $1::uuid")
+        .bind(&order_id)
+        .execute(&pool)
+        .await
+        .expect("pickup order");
+    let day8 = Utc::now() + Duration::days(8);
+    poll_now(&f.app, day8).await;
+    assert_eq!(
+        marketplace_service::paykit_attempts::list_needs_review(&pool)
+            .await
+            .expect("queue")
+            .len(),
+        1
+    );
+
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(
+            active.invoice,
+            active.deadline,
+            usdt_leg(220, true, true, true),
+        ),
+    );
+    let day8_pickup = day8 + Duration::minutes(5);
+    f.app.clock.set(day8_pickup);
+    sqlx::query("UPDATE auth_sessions SET expires_at = $1")
+        .bind(day8_pickup + Duration::hours(1))
+        .execute(&pool)
+        .await
+        .expect("refresh sessions");
+    let rev = facts(&pool, &order_id).await.revision;
+    let (status, body) = execute(
+        &f.app,
+        &f.buyer.token,
+        &order_command(
+            "fulfillment.confirm_pickup",
+            &order_id,
+            rev,
+            json!({}),
+            8_910,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "buyer confirm_pickup recovers stale USDT finality: {body}"
+    );
+    assert_eq!(
+        facts(&pool, &order_id).await.payment_finality.as_deref(),
+        Some("final")
+    );
+    assert!(
+        marketplace_service::paykit_attempts::list_needs_review(&pool)
+            .await
+            .expect("queue")
+            .is_empty(),
+        "escalation row atomically dismissed on buyer pickup confirmation"
+    );
+
+    // 2. Concurrent revision bump while Paykit HTTP recheck is in flight must
+    //    NOT be silently absorbed: fulfillment.ship must return 409 REVISION_CONFLICT.
+    let g = fixture(pool.clone(), Setup::both()).await;
+    let active2 = active_order(&g).await;
+    let order_id2 = active2.order.order_id.clone();
+    g.paykit.set_marketplace_status(
+        active2.invoice,
+        usdt_status(
+            active2.invoice,
+            active2.deadline,
+            usdt_leg(1, true, true, false),
+        ),
+    );
+    poll_now(&g.app, at(1)).await;
+    poll_now(&g.app, day8).await;
+    g.paykit.set_marketplace_status(
+        active2.invoice,
+        usdt_status(
+            active2.invoice,
+            active2.deadline,
+            usdt_leg(220, true, true, true),
+        ),
+    );
+    let day8_race = day8 + Duration::minutes(10);
+    g.app.clock.set(day8_race);
+    sqlx::query("UPDATE auth_sessions SET expires_at = $1")
+        .bind(day8_race + Duration::hours(1))
+        .execute(&pool)
+        .await
+        .expect("refresh sessions 2");
+    let pre_rev = facts(&pool, &order_id2).await.revision;
+
+    let prior_calls = g
+        .paykit
+        .calls()
+        .iter()
+        .filter(|call| {
+            call.path == "/marketplace/payment-requests/status"
+                && call.body["invoice_id"] == json!(active2.invoice)
+        })
+        .count();
+    let barrier = g.paykit.hold_marketplace_status(active2.invoice);
+    let router = g.app.router.clone();
+    let seller_token = g.seller.token.clone();
+    let ship_cmd = order_command(
+        "fulfillment.ship",
+        &order_id2,
+        pre_rev,
+        json!({ "carrier": "DHL", "tracking_number": "TRK-RACE" }),
+        8_911,
+    );
+    let ship_task = tokio::spawn(async move {
+        send(
+            router,
+            "POST",
+            "/v1/commands",
+            Some(&seller_token),
+            &ship_cmd,
+        )
+        .await
+    });
+
+    // Wait until recheck_stale_usdt_finality_once is paused inside Paykit HTTP.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        g.paykit
+            .wait_for_marketplace_status_requests(active2.invoice, prior_calls + 1),
+    )
+    .await
+    .expect("recheck reached paykit status");
+
+    // Simulate a concurrent write bumping `orders.revision` before recheck commits.
+    sqlx::query("UPDATE orders SET revision = revision + 1 WHERE id = $1::uuid")
+        .bind(&order_id2)
+        .execute(&pool)
+        .await
+        .expect("concurrent revision bump");
+    barrier.wait().await;
+
+    let (status, body) = ship_task.await.expect("ship task joins");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "concurrent revision bump during recheck must conflict: {body}"
+    );
+    assert_eq!(body["error"]["code"], json!("REVISION_CONFLICT"));
+    assert_eq!(body["error"]["current_revision"], json!(pre_rev + 1));
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn confirm_usdt_finality_enforces_usdt_upstream_and_seven_day_preconditions(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(
+            active.invoice,
+            active.deadline,
+            usdt_leg(1, true, true, false),
+        ),
+    );
+    poll_now(&f.app, at(1)).await;
+
+    // 1. Before 7 days have elapsed, confirm_usdt_finality refuses cleanly (false).
+    let early = marketplace_service::paykit_attempts::confirm_usdt_finality(
+        &pool,
+        uuid(&order_id),
+        active.invoice,
+        "too early",
+        "ops-admin",
+        Utc::now() + Duration::days(6),
+    )
+    .await
+    .expect("early call runs");
+    assert!(
+        !early,
+        "confirm_usdt_finality must reject orders younger than 7 days"
+    );
+    assert_eq!(
+        facts(&pool, &order_id).await.payment_finality.as_deref(),
+        Some("pending")
+    );
+
+    // 2. Non-USDT payment_asset is refused even past 7 days.
+    let day8 = Utc::now() + Duration::days(8);
+    sqlx::query("UPDATE orders SET payment_asset = 'BTC' WHERE id = $1::uuid")
+        .bind(&order_id)
+        .execute(&pool)
+        .await
+        .expect("set non-USDT asset");
+    let wrong_asset = marketplace_service::paykit_attempts::confirm_usdt_finality(
+        &pool,
+        uuid(&order_id),
+        active.invoice,
+        "wrong asset",
+        "ops-admin",
+        day8,
+    )
+    .await
+    .expect("wrong asset call runs");
+    assert!(!wrong_asset, "non-USDT order must be refused");
+
+    // 3. Restoring USDT and reaching >= 7 days succeeds.
+    sqlx::query("UPDATE orders SET payment_asset = 'USDT' WHERE id = $1::uuid")
+        .bind(&order_id)
+        .execute(&pool)
+        .await
+        .expect("restore USDT asset");
+    let confirmed = marketplace_service::paykit_attempts::confirm_usdt_finality(
+        &pool,
+        uuid(&order_id),
+        active.invoice,
+        "verified final on Arbitrum after 7d cutoff",
+        "ops-admin",
+        day8,
+    )
+    .await
+    .expect("eligible call runs");
+    assert!(
+        confirmed,
+        "eligible >=7d upstream USDT order confirms cleanly"
+    );
+    assert_eq!(
+        facts(&pool, &order_id).await.payment_finality.as_deref(),
+        Some("final")
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn stale_usdt_recovery_preserves_second_rail_confirmed_bitcoin_needs_review(pool: PgPool) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+
+    // 1. USDT payment settles as pending and crosses the 7-day polling bound,
+    //    creating the `usdt_finality_pending` needs_review row.
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(
+            active.invoice,
+            active.deadline,
+            usdt_leg(1, true, true, false),
+        ),
+    );
+    poll_now(&f.app, at(1)).await;
+    let day8 = Utc::now() + Duration::days(8);
+    poll_now(&f.app, day8).await;
+    let queue = marketplace_service::paykit_attempts::list_needs_review(&pool)
+        .await
+        .expect("queue");
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].review_reason, "detected_unconfirmed");
+
+    // 2. Live Paykit status now returns BOTH finalized USDT AND confirmed
+    //    Bitcoin on the second rail.
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        status_body(
+            active.invoice,
+            active.deadline,
+            StatusSpec {
+                payment_state: "confirmed",
+                bitcoin: Some(bitcoin_leg(3, true)),
+                usdt: Some(usdt_leg(220, true, true, true)),
+                paid_asset: Some("USDT"),
+            },
+        ),
+    );
+    let day8_ship = day8 + Duration::minutes(5);
+    f.app.clock.set(day8_ship);
+    sqlx::query("UPDATE auth_sessions SET expires_at = $1")
+        .bind(day8_ship + Duration::hours(1))
+        .execute(&pool)
+        .await
+        .expect("refresh sessions");
+    let rev = facts(&pool, &order_id).await.revision;
+    let (status, body) = execute(
+        &f.app,
+        &f.seller.token,
+        &order_command(
+            "fulfillment.ship",
+            &order_id,
+            rev,
+            json!({ "carrier": "DHL", "tracking_number": "TRK-SECOND-RAIL" }),
+            8_920,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "seller ship succeeds once USDT is final: {body}"
+    );
+    let stored = facts(&pool, &order_id).await;
+    assert_eq!(stored.payment_finality.as_deref(), Some("final"));
+    assert!(
+        stored.paykit_second_rail_at.is_some(),
+        "second_rail_at stamped on order"
+    );
+
+    // 3. The operator review row MUST survive (converted in place to
+    //    `payment_settled` / `status: "second_rail"`), NEVER dismissed!
+    let queue_after = marketplace_service::paykit_attempts::list_needs_review(&pool)
+        .await
+        .expect("queue after");
+    assert_eq!(
+        queue_after.len(),
+        1,
+        "second-rail confirmed Bitcoin must retain an open needs_review row"
+    );
+    assert_eq!(queue_after[0].order_id, uuid(&order_id));
+    assert_eq!(queue_after[0].review_reason, "payment_settled");
+    assert_eq!(
+        queue_after[0].observation.as_ref().expect("observation")["status"],
+        json!("second_rail")
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn stale_usdt_recovery_reopens_dismissed_finality_row_on_second_rail_confirmed_bitcoin(
+    pool: PgPool,
+) {
+    let f = fixture(pool.clone(), Setup::both()).await;
+    let active = active_order(&f).await;
+    let order_id = active.order.order_id.clone();
+
+    // 1. USDT payment settles as pending and crosses the 7-day polling bound,
+    //    creating the `usdt_finality_pending` needs_review row.
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        usdt_status(
+            active.invoice,
+            active.deadline,
+            usdt_leg(1, true, true, false),
+        ),
+    );
+    poll_now(&f.app, at(1)).await;
+    let day8 = Utc::now() + Duration::days(8);
+    poll_now(&f.app, day8).await;
+
+    // 2. Operator dismisses the stale finality row before Paykit sees
+    //    confirmed Bitcoin on the second rail.
+    let dismissed = marketplace_service::paykit_attempts::resolve_needs_review(
+        &pool,
+        uuid(&order_id),
+        active.invoice,
+        marketplace_service::paykit_attempts::ReviewOutcome::Dismissed,
+        "checked arbitrum tx still pending, no refund due",
+        "ops-admin",
+        day8 + Duration::minutes(1),
+    )
+    .await
+    .expect("dismiss stale finality row");
+    assert!(dismissed, "stale finality row must be dismissible");
+    assert!(
+        marketplace_service::paykit_attempts::list_needs_review(&pool)
+            .await
+            .expect("empty queue")
+            .is_empty(),
+        "dismissed row leaves needs_review queue"
+    );
+
+    // 3. Subsequent live recheck returns finalized USDT + confirmed Bitcoin.
+    f.paykit.set_marketplace_status(
+        active.invoice,
+        status_body(
+            active.invoice,
+            active.deadline,
+            StatusSpec {
+                payment_state: "confirmed",
+                bitcoin: Some(bitcoin_leg(3, true)),
+                usdt: Some(usdt_leg(220, true, true, true)),
+                paid_asset: Some("USDT"),
+            },
+        ),
+    );
+    let day8_ship = day8 + Duration::minutes(5);
+    f.app.clock.set(day8_ship);
+    sqlx::query("UPDATE auth_sessions SET expires_at = $1")
+        .bind(day8_ship + Duration::hours(1))
+        .execute(&pool)
+        .await
+        .expect("refresh sessions");
+    let rev = facts(&pool, &order_id).await.revision;
+    let (status, body) = execute(
+        &f.app,
+        &f.seller.token,
+        &order_command(
+            "fulfillment.ship",
+            &order_id,
+            rev,
+            json!({ "carrier": "DHL", "tracking_number": "TRK-REOPEN-RAIL" }),
+            8_921,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "seller ship succeeds once USDT is final: {body}"
+    );
+
+    // 4. The previously dismissed row MUST reopen as `needs_review` with
+    //    `payment_settled` / `second_rail` and cleared resolution columns.
+    let queue_after = marketplace_service::paykit_attempts::list_needs_review(&pool)
+        .await
+        .expect("queue after reopen");
+    assert_eq!(
+        queue_after.len(),
+        1,
+        "dismissed stale finality row must reopen when confirmed Bitcoin arrives on second rail"
+    );
+    assert_eq!(queue_after[0].order_id, uuid(&order_id));
+    assert_eq!(queue_after[0].review_reason, "payment_settled");
+    assert_eq!(
+        queue_after[0].observation.as_ref().expect("observation")["status"],
+        json!("second_rail")
+    );
+    let resolution: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "SELECT resolution_outcome, resolution_note, resolved_by, resolved_at \
+             FROM paykit_superseded_attempts WHERE order_id = $1 AND invoice_id = $2",
+    )
+    .bind(uuid(&order_id))
+    .bind(active.invoice)
+    .fetch_one(&pool)
+    .await
+    .expect("resolution columns");
+    assert_eq!(resolution, (None, None, None, None));
 }

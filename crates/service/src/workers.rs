@@ -698,8 +698,16 @@ pub async fn deliver_claimed(
                 );
                 continue;
             };
-            if deliver_paykit_activation(pool, paykit, row, now).await? {
-                delivered += 1;
+            match deliver_paykit_activation(pool, paykit, row, now).await {
+                Ok(true) => delivered += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(
+                        row_id = row.id,
+                        %error,
+                        "paykit.activate delivery failed; continuing outbox batch"
+                    );
+                }
             }
             continue;
         }
@@ -711,8 +719,16 @@ pub async fn deliver_claimed(
                 );
                 continue;
             };
-            if deliver_paykit_void(pool, paykit, row, now).await? {
-                delivered += 1;
+            match deliver_paykit_void(pool, paykit, row, now).await {
+                Ok(true) => delivered += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(
+                        row_id = row.id,
+                        %error,
+                        "paykit.void delivery failed; continuing outbox batch"
+                    );
+                }
             }
             continue;
         }
@@ -752,22 +768,26 @@ pub async fn deliver_claimed(
     Ok(delivered)
 }
 
-/// Why a notification outbox row can never deliver (the 0049
-/// `outbox_quarantine_check` vocabulary).
+/// Why an outbox row can never deliver (the `outbox_quarantine_check`
+/// vocabulary from migrations 0049 and 0112).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxQuarantine {
     UnroutableKind,
     MissingRecipientPubky,
     MissingActorPubky,
     MissingAggregateId,
+    MalformedPaykitPayload,
+    MissingPaykitOrder,
 }
 
 impl OutboxQuarantine {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::UnroutableKind,
         Self::MissingRecipientPubky,
         Self::MissingActorPubky,
         Self::MissingAggregateId,
+        Self::MalformedPaykitPayload,
+        Self::MissingPaykitOrder,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -776,6 +796,8 @@ impl OutboxQuarantine {
             Self::MissingRecipientPubky => "missing_recipient_pubky",
             Self::MissingActorPubky => "missing_actor_pubky",
             Self::MissingAggregateId => "missing_aggregate_id",
+            Self::MalformedPaykitPayload => "malformed_paykit_payload",
+            Self::MissingPaykitOrder => "missing_paykit_order",
         }
     }
 }
@@ -1043,18 +1065,33 @@ async fn deliver_paykit_activation(
     row: &ClaimedOutboxRow,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
-    let payload = parse_activate_payload(row)?;
+    let payload = match parse_activate_payload(row) {
+        Ok(payload) => payload,
+        Err(error) => {
+            tracing::error!(
+                row_id = row.id,
+                %error,
+                "quarantining malformed paykit.activate outbox row"
+            );
+            quarantine_outbox_row(pool, row.id, OutboxQuarantine::MalformedPaykitPayload, now)
+                .await?;
+            return Ok(false);
+        }
+    };
     // Read the order's persisted pin under its row lock; count this try by
     // incrementing the attempt in the payload before the call.
     let (target, activation, attempt) = {
         let mut tx = pool.begin().await?;
         lock_order_payment(&mut tx, payload.order_id).await?;
         let Some(order) = fetch_order_for_update(&mut tx, payload.order_id).await? else {
-            anyhow::bail!(
-                "paykit.activate row {} references a missing order {}",
-                row.id,
-                payload.order_id
+            tx.rollback().await?;
+            tracing::error!(
+                row_id = row.id,
+                order_id = %payload.order_id,
+                "quarantining paykit.activate outbox row for missing order"
             );
+            quarantine_outbox_row(pool, row.id, OutboxQuarantine::MissingPaykitOrder, now).await?;
+            return Ok(false);
         };
         if order.paykit_activation_state.as_deref() != Some("preparing") {
             sqlx::query("UPDATE outbox SET delivered_at = $2 WHERE id = $1")
@@ -1527,19 +1564,35 @@ async fn deliver_paykit_void(
         stamp_delivered_only(pool, row.id, now).await?;
         return Ok(true);
     }
-    let invoice_id: Uuid = payload_str(&row.payload, "invoice_id", row.id)?
-        .parse()
-        .map_err(|_| anyhow::anyhow!("outbox row {} invoice_id is not a uuid", row.id))?;
-    let reason = payload_str(&row.payload, "reason", row.id)?;
-    let target = match row.payload["paykit_api"].as_str().unwrap_or("fork") {
-        "fork" => PaykitLifecycleTarget::Fork {
-            stack_id: payload_str(&row.payload, "stack_id", row.id)?.to_string(),
-            endpoint: payload_str(&row.payload, "stack_endpoint", row.id)?.to_string(),
-        },
-        "upstream" => PaykitLifecycleTarget::Upstream {
-            creator: payload_str(&row.payload, "creator", row.id)?.to_string(),
-        },
-        value => anyhow::bail!("outbox row {} has invalid paykit_api {value}", row.id),
+    let parsed_void = (|| -> anyhow::Result<(Uuid, &str, PaykitLifecycleTarget)> {
+        let invoice_id: Uuid = payload_str(&row.payload, "invoice_id", row.id)?
+            .parse()
+            .map_err(|_| anyhow::anyhow!("outbox row {} invoice_id is not a uuid", row.id))?;
+        let reason = payload_str(&row.payload, "reason", row.id)?;
+        let target = match row.payload["paykit_api"].as_str().unwrap_or("fork") {
+            "fork" => PaykitLifecycleTarget::Fork {
+                stack_id: payload_str(&row.payload, "stack_id", row.id)?.to_string(),
+                endpoint: payload_str(&row.payload, "stack_endpoint", row.id)?.to_string(),
+            },
+            "upstream" => PaykitLifecycleTarget::Upstream {
+                creator: payload_str(&row.payload, "creator", row.id)?.to_string(),
+            },
+            value => anyhow::bail!("outbox row {} has invalid paykit_api {value}", row.id),
+        };
+        Ok((invoice_id, reason, target))
+    })();
+    let (invoice_id, reason, target) = match parsed_void {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::error!(
+                row_id = row.id,
+                %error,
+                "quarantining malformed paykit.void outbox row"
+            );
+            quarantine_outbox_row(pool, row.id, OutboxQuarantine::MalformedPaykitPayload, now)
+                .await?;
+            return Ok(false);
+        }
     };
     match paykit
         .void_payment_request(&target, invoice_id, reason)
@@ -2389,7 +2442,9 @@ async fn apply_locks_lookup_outcome(
 /// Returns the number of payments advanced (confirmed or manual review).
 /// A per-item failure (an undecryptable bundle id, an unopenable sealed
 /// pickup row, a database error mid-effect) is logged with the correlation
-/// identity and the pass CONTINUES with the rest of the claimed batch —
+const WORKER_HTTP_CONCURRENCY: usize = 8;
+
+/// identity and the pass CONTINUES with the rest of the claimed batch:
 /// one bad row is never head-of-line for the others.
 pub async fn verify_due_locks_lifecycles(
     state: &AppState,
@@ -2397,11 +2452,10 @@ pub async fn verify_due_locks_lifecycles(
     now: DateTime<Utc>,
 ) -> anyhow::Result<u64> {
     let claimed = claim_due_correlations(&state.pool, now, state.config.locks_poll_seconds).await?;
-    let mut applied = 0u64;
-    for row in &claimed {
+    let outcomes = crate::run_bounded(&claimed, WORKER_HTTP_CONCURRENCY, |row| async move {
         match Box::pin(apply_locks_lookup_outcome(state, locks, row, now)).await {
-            Ok(true) => applied += 1,
-            Ok(false) => {}
+            Ok(true) => 1u64,
+            Ok(false) => 0u64,
             Err(error) => {
                 tracing::error!(
                     correlation_id = %row.id,
@@ -2409,10 +2463,12 @@ pub async fn verify_due_locks_lifecycles(
                     error = %error,
                     "locks verification failed for a claimed correlation; continuing the batch"
                 );
+                0u64
             }
         }
-    }
-    Ok(applied)
+    })
+    .await;
+    Ok(outcomes.into_iter().sum())
 }
 
 /// One claimed pending paykit-verified bitcoin order.
@@ -2482,7 +2538,8 @@ async fn claim_due_paykit_orders(
              WHERE p.adapter = 'paykit' \
              AND ((p.state = 'awaiting_entitlement' \
                    AND o.paykit_request_state IN ('pending', 'detected', 'awaiting_seller_confirmation')) \
-                  OR (p.state = 'expired' AND o.paykit_request_state = 'detected') \
+                  OR (p.state = 'expired' AND o.paykit_request_state = 'detected' \
+                      AND COALESCE(o.paykit_expires_at, o.created_at) + INTERVAL '14 days' > $1) \
                   OR (p.state = 'expired' AND o.paykit_request_state = 'pending' \
                       AND o.paykit_expires_at IS NOT NULL \
                       AND o.paykit_expires_at + INTERVAL '24 hours' > $1) \
@@ -2665,21 +2722,40 @@ async fn set_payment_finality(
     finality: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
+    Ok(
+        set_payment_finality_returning_revision(tx, order_id, finality, None, now)
+            .await?
+            .is_some(),
+    )
+}
+
+/// Promotes `orders.payment_finality` inside `tx`, optionally guarded by
+/// `revision = required_revision`, records `payment.finality_changed`, and
+/// returns the exact newly written `orders.revision`.
+async fn set_payment_finality_returning_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    finality: &str,
+    required_revision: Option<i64>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<i64>> {
     let updated: Option<(i64,)> = sqlx::query_as(
         "UPDATE orders SET payment_finality = $2, payment_finality_at = $3, \
          revision = revision + 1, updated_at = $3 \
          WHERE id = $1 AND payment_asset = 'USDT' \
          AND payment_finality IS DISTINCT FROM 'final' \
          AND payment_finality IS DISTINCT FROM $2 \
+         AND ($4::bigint IS NULL OR revision = $4) \
          RETURNING revision",
     )
     .bind(order_id)
     .bind(finality)
     .bind(now)
+    .bind(required_revision)
     .fetch_optional(&mut **tx)
     .await?;
     let Some((revision,)) = updated else {
-        return Ok(false);
+        return Ok(None);
     };
     crate::executor::insert_event(
         tx,
@@ -2699,7 +2775,7 @@ async fn set_payment_finality(
              physical fulfilment stays blocked"
         );
     }
-    Ok(true)
+    Ok(Some(revision))
 }
 
 /// Applies one confirmed paykit payment: `awaiting_entitlement → confirmed`
@@ -4566,7 +4642,7 @@ async fn apply_dual_rail_review(
 /// How long a USDT payment is polled while its finality is `pending` or
 /// `reverted`, from the moment it took that value. Past it the order is no
 /// longer polled.
-const USDT_FINALITY_POLL_DAYS: i64 = 7;
+pub(crate) const USDT_FINALITY_POLL_DAYS: i64 = 7;
 
 /// Escalates USDT payments whose finality stayed `pending` (included, never
 /// finalized) or `reverted` (reorganised away, never returned) for
@@ -4583,87 +4659,105 @@ pub async fn escalate_stale_usdt_finality(
     pool: &PgPool,
     now: DateTime<Utc>,
 ) -> anyhow::Result<u64> {
-    let stale: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT o.id FROM orders o JOIN payments p ON p.order_id = o.id \
-         WHERE o.payment_method = 'paykit' \
-         AND o.payment_finality IN ('pending', 'reverted') \
-         AND o.payment_finality_at + make_interval(days => $2) <= $1 \
-         AND p.state = 'confirmed' AND o.paykit_invoice_id IS NOT NULL \
-         AND NOT EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
-                         WHERE h.order_id = o.id AND h.invoice_id = o.paykit_invoice_id) \
-         ORDER BY o.payment_finality_at LIMIT 50",
-    )
-    .bind(now)
-    .bind(i32::try_from(USDT_FINALITY_POLL_DAYS)?)
-    .fetch_all(pool)
-    .await?;
+    const BATCH_SIZE: i64 = 50;
+    const MAX_BATCHES: u32 = 20;
     let mut escalated = 0u64;
-    for (order_id,) in stale {
-        let mut tx = pool.begin().await?;
-        lock_order_payment(&mut tx, order_id).await?;
-        let Some(order) = fetch_order_for_update(&mut tx, order_id).await? else {
-            tx.rollback().await?;
-            continue;
-        };
-        let (Some(invoice_id), Some(since)) = (order.paykit_invoice_id, order.payment_finality_at)
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        let Some(finality) = order
-            .payment_finality
-            .as_deref()
-            .filter(|finality| matches!(*finality, "pending" | "reverted"))
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        if since + chrono::Duration::days(USDT_FINALITY_POLL_DAYS) > now {
-            tx.rollback().await?;
-            continue;
-        }
-        crate::paykit_attempts::record_released_attempt(&mut tx, order_id, now).await?;
-        let held = sqlx::query(
-            "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
-             review_reason = 'detected_unconfirmed', observation = $3, closed_at = $4 \
-             WHERE order_id = $1 AND invoice_id = $2 AND state = 'watching'",
+    let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
+    for _ in 0..MAX_BATCHES {
+        let stale: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT o.id, o.payment_finality_at FROM orders o JOIN payments p ON p.order_id = o.id \
+             WHERE o.payment_method = 'paykit' \
+             AND o.payment_finality IN ('pending', 'reverted') \
+             AND o.payment_finality_at IS NOT NULL \
+             AND o.payment_finality_at + make_interval(days => $2) <= $1 \
+             AND p.state = 'confirmed' AND o.paykit_invoice_id IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
+                             WHERE h.order_id = o.id AND h.invoice_id = o.paykit_invoice_id) \
+             AND ($3::timestamptz IS NULL OR (o.payment_finality_at, o.id) > ($3, $4)) \
+             ORDER BY o.payment_finality_at, o.id LIMIT $5",
         )
-        .bind(order_id)
-        .bind(invoice_id)
-        .bind(serde_json::json!({
-            "status": format!("usdt_finality_{finality}"),
-            "finality": finality,
-            "paid_asset": order.payment_asset,
-            "finality_since": since,
-            "observed_at": now,
-        }))
         .bind(now)
-        .execute(&mut *tx)
+        .bind(i32::try_from(USDT_FINALITY_POLL_DAYS)?)
+        .bind(cursor.map(|(at, _)| at))
+        .bind(cursor.map(|(_, id)| id))
+        .bind(BATCH_SIZE)
+        .fetch_all(pool)
         .await?;
-        tx.commit().await?;
-        if held.rows_affected() == 1 {
-            escalated += 1;
-            tracing::error!(
-                order_id = %order_id,
-                invoice_id = %invoice_id,
-                finality,
-                code = "usdt_finality_pending_too_long",
-                "ALERT a USDT payment was included but never finalized (or was reorganised away \
-                 and never returned) within the polling bound; held for review, fulfilment \
-                 stays blocked"
-            );
-        } else {
-            // `record_released_attempt` writes no row for an order without
-            // complete pins, so nothing was held. The order is no longer
-            // polled and would otherwise be silent; say so on every pass.
-            tracing::error!(
-                order_id = %order_id,
-                invoice_id = %invoice_id,
-                finality,
-                code = "usdt_finality_escalation_not_recorded",
-                "ALERT a USDT payment past its finality polling bound could not be held for \
-                 review (no review row could be written); fulfilment stays blocked"
-            );
+        let fetched = stale.len() as i64;
+        if let Some((last_id, last_at)) = stale.last().copied() {
+            cursor = Some((last_at, last_id));
+        }
+        for (order_id, _) in stale {
+            let mut tx = pool.begin().await?;
+            lock_order_payment(&mut tx, order_id).await?;
+            let Some(order) = fetch_order_for_update(&mut tx, order_id).await? else {
+                tx.rollback().await?;
+                continue;
+            };
+            let (Some(invoice_id), Some(since)) =
+                (order.paykit_invoice_id, order.payment_finality_at)
+            else {
+                tx.rollback().await?;
+                continue;
+            };
+            let Some(finality) = order
+                .payment_finality
+                .as_deref()
+                .filter(|finality| matches!(*finality, "pending" | "reverted"))
+            else {
+                tx.rollback().await?;
+                continue;
+            };
+            if since + chrono::Duration::days(USDT_FINALITY_POLL_DAYS) > now {
+                tx.rollback().await?;
+                continue;
+            }
+            crate::paykit_attempts::record_released_attempt(&mut tx, order_id, now).await?;
+            let held = sqlx::query(
+                "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
+                 review_reason = 'detected_unconfirmed', observation = $3, closed_at = $4 \
+                 WHERE order_id = $1 AND invoice_id = $2 AND state = 'watching'",
+            )
+            .bind(order_id)
+            .bind(invoice_id)
+            .bind(serde_json::json!({
+                "status": format!("usdt_finality_{finality}"),
+                "finality": finality,
+                "paid_asset": order.payment_asset,
+                "finality_since": since,
+                "observed_at": now,
+            }))
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            if held.rows_affected() == 1 {
+                escalated += 1;
+                tracing::error!(
+                    order_id = %order_id,
+                    invoice_id = %invoice_id,
+                    finality,
+                    code = "usdt_finality_pending_too_long",
+                    "ALERT a USDT payment was included but never finalized (or was reorganised away \
+                     and never returned) within the polling bound; held for review, fulfilment \
+                     stays blocked"
+                );
+            } else {
+                // `record_released_attempt` writes no row for an order without
+                // complete pins, so nothing was held. The order is no longer
+                // polled and would otherwise be silent; say so on every pass.
+                tracing::error!(
+                    order_id = %order_id,
+                    invoice_id = %invoice_id,
+                    finality,
+                    code = "usdt_finality_escalation_not_recorded",
+                    "ALERT a USDT payment past its finality polling bound could not be held for \
+                     review (no review row could be written); fulfilment stays blocked"
+                );
+            }
+        }
+        if fetched < BATCH_SIZE {
+            break;
         }
     }
     Ok(escalated)
@@ -4757,6 +4851,153 @@ async fn apply_settled_status(
     Ok(changed)
 }
 
+/// On-demand recovery for a paid USDT order whose `payment_finality` stayed
+/// `pending` or `reverted` past [`USDT_FINALITY_POLL_DAYS`] (after automatic
+/// background polling stopped). Queries `paykit-server` OUTSIDE any open
+/// database transaction; if finality is now confirmed, promotes
+/// `orders.payment_finality` to `final` (guarded by `revision = pre_revision`),
+/// records `payment.finality_changed`, and dismisses any open
+/// `usdt_finality_*` escalation row inside one single transaction, returning
+/// `Some(promoted_revision)` ONLY when `promoted_revision == pre_revision + 1`.
+pub async fn recheck_stale_usdt_finality_once(
+    state: &AppState,
+    order_id: Uuid,
+    actor: &str,
+    allow_buyer: bool,
+    expected_revision: Option<i64>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<i64>> {
+    let Some(paykit) = state
+        .payments
+        .as_ref()
+        .and_then(|payments| payments.paykit.as_ref())
+    else {
+        return Ok(None);
+    };
+    let row: Option<(ClaimedPaykitOrder, i64)> = sqlx::query(
+        "SELECT o.id, p.id AS payment_id, o.buyer_pubky, o.seller_pubky, o.paykit_invoice_id, \
+                o.paykit_api, o.paykit_request_reference, o.paykit_request_state, \
+                o.paykit_expires_at, o.paykit_allocation_mode, o.paykit_stack_id, \
+                o.paykit_stack_endpoint, o.seller_confirms_bitcoin, o.payment_confirmation, \
+                o.revision \
+         FROM orders o JOIN payments p ON p.order_id = o.id \
+         WHERE o.id = $1 AND (o.seller_pubky = $2 OR ($5 AND o.buyer_pubky = $2)) \
+           AND o.payment_method = 'paykit' AND o.payment_asset = 'USDT' \
+           AND o.paykit_api = 'upstream' \
+           AND p.state = 'confirmed' AND o.paykit_request_state = 'confirmed' \
+           AND o.payment_finality IN ('pending', 'reverted') \
+           AND o.payment_finality_at IS NOT NULL \
+           AND o.payment_finality_at + make_interval(days => $3) <= $4 \
+           AND o.paykit_request_reference IS NOT NULL",
+    )
+    .bind(order_id)
+    .bind(actor)
+    .bind(i32::try_from(USDT_FINALITY_POLL_DAYS)?)
+    .bind(now)
+    .bind(allow_buyer)
+    .try_map(|row: sqlx::postgres::PgRow| {
+        use sqlx::{FromRow, Row};
+        Ok((
+            ClaimedPaykitOrder::from_row(&row)?,
+            row.try_get::<i64, _>("revision")?,
+        ))
+    })
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((row, pre_revision)) = row else {
+        return Ok(None);
+    };
+    if expected_revision.is_some_and(|expected| expected != pre_revision) {
+        return Ok(None);
+    }
+    let (outcome, delivery) = paykit
+        .status_for(
+            &row.seller_pubky,
+            &row.paykit_request_reference,
+            crate::payments::PaykitApi::Upstream,
+            row.paykit_invoice_id,
+            row.paykit_expires_at,
+        )
+        .await;
+    if let Some(delivery) = delivery {
+        let _ = record_paykit_delivery(&state.pool, &row, delivery).await;
+    }
+    let (usdt_finalized, bitcoin_leg) = match &outcome {
+        PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
+            (usdt.finalized, Some(bitcoin.as_ref()))
+        }
+        _ => (false, None),
+    };
+    if !usdt_finalized {
+        return Ok(None);
+    }
+
+    // Commit finality promotion, payment.finality_changed event, any second-rail
+    // flag, and escalation dismissal atomically inside one single transaction
+    // guarded by `revision = pre_revision`.
+    let mut tx = state.pool.begin().await?;
+    let payment_state: Option<(String,)> =
+        sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
+            .bind(row.payment_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("confirmed") {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    if order.payment_method.as_deref() != Some("paykit")
+        || order.payment_asset.as_deref() != Some("USDT")
+        || order.paykit_api.as_deref() != Some("upstream")
+        || order.paykit_request_state.as_deref() != Some("confirmed")
+        || order.paykit_invoice_id != Some(row.paykit_invoice_id)
+        || order.revision != pre_revision
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    let Some(promoted_revision) =
+        set_payment_finality_returning_revision(&mut tx, row.id, "final", Some(pre_revision), now)
+            .await?
+    else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    if let Some(bitcoin) = bitcoin_leg.filter(|bitcoin| bitcoin_holds_money(bitcoin)) {
+        let (PaykitStatusOutcome::Confirmed { facts, .. }
+        | PaykitStatusOutcome::AcceptancePending { facts }) = bitcoin
+        else {
+            anyhow::bail!("a Bitcoin leg holding money carries facts");
+        };
+        let _ = flag_second_rail(&mut tx, &order, &facts.observation, now).await?;
+    }
+    sqlx::query(
+        "UPDATE paykit_superseded_attempts SET state = 'resolved', \
+         resolution_outcome = 'dismissed', \
+         resolution_note = 'finality confirmed on live recheck', \
+         resolved_by = $3, resolved_at = $4 \
+         WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' \
+           AND review_reason = 'detected_unconfirmed' \
+           AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')",
+    )
+    .bind(order_id)
+    .bind(row.paykit_invoice_id)
+    .bind(SYSTEM_ACTOR)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    tracing::info!(
+        order_id = %order_id,
+        promoted_revision,
+        "stale USDT finality resolved to final on live participant recheck"
+    );
+    Ok((promoted_revision == pre_revision + 1).then_some(promoted_revision))
+}
+
 /// Holds money seen on the rail that did not pay an order for an operator.
 /// The order and its payment are untouched. Once per order.
 async fn flag_second_rail(
@@ -4785,8 +5026,14 @@ async fn flag_second_rail(
     });
     sqlx::query(
         "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
-         review_reason = 'payment_settled', observation = $3, closed_at = $4 \
-         WHERE order_id = $1 AND invoice_id = $2 AND state = 'watching'",
+         review_reason = 'payment_settled', observation = $3, closed_at = $4, \
+         resolution_outcome = NULL, resolution_note = NULL, \
+         resolved_by = NULL, resolved_at = NULL \
+         WHERE order_id = $1 AND invoice_id = $2 \
+           AND (state = 'watching' \
+                OR (state IN ('needs_review', 'resolved') \
+                    AND review_reason = 'detected_unconfirmed' \
+                    AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')))",
     )
     .bind(order.id)
     .bind(order.paykit_invoice_id)
@@ -4842,11 +5089,10 @@ pub async fn verify_due_paykit_payments(
     }
     let claimed =
         claim_due_paykit_orders(&state.pool, now, state.config.paykit_poll_seconds).await?;
-    let mut applied = 0u64;
-    for row in &claimed {
+    let outcomes = crate::run_bounded(&claimed, WORKER_HTTP_CONCURRENCY, |row| async move {
         match Box::pin(apply_paykit_status_outcome(state, source, row, now)).await {
-            Ok(true) => applied += 1,
-            Ok(false) => {}
+            Ok(true) => 1u64,
+            Ok(false) => 0u64,
             Err(error) => {
                 tracing::error!(
                     order_id = %row.id,
@@ -4854,9 +5100,12 @@ pub async fn verify_due_paykit_payments(
                     error = %error,
                     "paykit verification failed for a claimed order; continuing the batch"
                 );
+                0u64
             }
         }
-    }
+    })
+    .await;
+    let mut applied: u64 = outcomes.into_iter().sum();
     match Box::pin(crate::paykit_attempts::verify_due_released_attempts(
         state, source, now,
     ))
@@ -5633,6 +5882,7 @@ fn parse_shipment_instant(raw: Option<&str>) -> Option<DateTime<Utc>> {
 struct DeliverySweepClaim {
     claimed: u64,
     processed: u64,
+    last_id: Option<Uuid>,
 }
 
 /// One claimed `delivered` order for the auto-complete sweep, with both
@@ -5679,17 +5929,29 @@ pub async fn assume_due_deliveries(
     max_batches: u32,
 ) -> anyhow::Result<u64> {
     let mut assumed = 0u64;
+    let mut after_id: Option<Uuid> = None;
     for _ in 0..max_batches {
-        let pass = assume_due_deliveries_batch(pool, now, default_assume_days, batch_size).await?;
+        let pass =
+            assume_due_deliveries_batch(pool, now, default_assume_days, batch_size, after_id)
+                .await?;
         assumed += pass.processed;
+        after_id = pass.last_id;
         if pass.claimed < batch_size as u64 {
             break;
         }
     }
+    let mut digital_after_id: Option<Uuid> = None;
     for _ in 0..max_batches {
-        let pass =
-            assume_due_digital_deliveries_batch(pool, now, default_assume_days, batch_size).await?;
+        let pass = assume_due_digital_deliveries_batch(
+            pool,
+            now,
+            default_assume_days,
+            batch_size,
+            digital_after_id,
+        )
+        .await?;
         assumed += pass.processed;
+        digital_after_id = pass.last_id;
         if pass.claimed < batch_size as u64 {
             break;
         }
@@ -5720,6 +5982,7 @@ async fn assume_due_digital_deliveries_batch(
     now: DateTime<Utc>,
     default_assume_days: i64,
     batch_size: i64,
+    after_id: Option<Uuid>,
 ) -> anyhow::Result<DeliverySweepClaim> {
     let mut tx = pool.begin().await?;
     let due: Vec<(Uuid, String, String)> = sqlx::query_as(
@@ -5729,15 +5992,18 @@ async fn assume_due_digital_deliveries_batch(
          AND o.payment_reversed_at IS NULL \
          AND (o.digital_release IS DISTINCT FROM 'seller' OR o.digital_released_at IS NOT NULL) \
          AND r.issued_at <= $1 - interval '1 day' * COALESCE(o.delivery_assume_days::bigint, $2) \
+         AND ($4::uuid IS NULL OR o.id > $4) \
          ORDER BY o.id LIMIT $3 FOR UPDATE OF o SKIP LOCKED",
     )
     .bind(now)
     .bind(default_assume_days)
     .bind(batch_size)
+    .bind(after_id)
     .fetch_all(&mut *tx)
     .await?;
 
     let claimed = due.len() as u64;
+    let last_id = due.last().map(|(id, _, _)| *id);
     let mut processed = 0u64;
     for (order_id, buyer_pubky, seller_pubky) in due {
         debug_assert!(marketplace_domain::state_machines::can_transition(
@@ -5794,7 +6060,11 @@ async fn assume_due_digital_deliveries_batch(
         processed += 1;
     }
     tx.commit().await?;
-    Ok(DeliverySweepClaim { claimed, processed })
+    Ok(DeliverySweepClaim {
+        claimed,
+        processed,
+        last_id,
+    })
 }
 
 async fn assume_due_deliveries_batch(
@@ -5802,34 +6072,36 @@ async fn assume_due_deliveries_batch(
     now: DateTime<Utc>,
     default_assume_days: i64,
     batch_size: i64,
+    after_id: Option<Uuid>,
 ) -> anyhow::Result<DeliverySweepClaim> {
     let mut tx = pool.begin().await?;
     // Each order is due `COALESCE(orders.delivery_assume_days, default)` days
-    // after shipment: the period frozen on the order when its payment
-    // started, else the configured default. The per-order cutoff is built
-    // in SQL (as the same `YYYY-MM-DDTHH:MM:SS` text the shipment instant
-    // is compared against) so the batch limit never fills with orders that
-    // are not due yet.
+    // after shipment. Null or non-timestamp `shipped_at` values are excluded
+    // in SQL and batches advance by keyset `id > $5` so malformed rows can
+    // never fill the batch limit or starve higher UUIDs.
     let due: Vec<(Uuid, Value, String, String, Option<String>, i64)> = sqlx::query_as(
         "SELECT id, shipment, buyer_pubky, seller_pubky, shipment->>'shipped_at', \
                 COALESCE(delivery_assume_days::bigint, $4) \
          FROM orders \
          WHERE state = 'shipped' AND fulfillment <> 'digital' \
-         AND (shipment->>'shipped_at' IS NULL \
-              OR shipment->>'shipped_at' !~ $2 \
-              OR left(shipment->>'shipped_at', 19) <= to_char( \
-                   ($1::timestamptz - interval '1 day' * COALESCE(delivery_assume_days::bigint, $4)) \
-                   AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS')) \
+         AND shipment->>'shipped_at' IS NOT NULL \
+         AND shipment->>'shipped_at' ~ $2 \
+         AND left(shipment->>'shipped_at', 19) <= to_char( \
+              ($1::timestamptz - interval '1 day' * COALESCE(delivery_assume_days::bigint, $4)) \
+              AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') \
+         AND ($5::uuid IS NULL OR id > $5) \
          ORDER BY id LIMIT $3 FOR UPDATE SKIP LOCKED",
     )
     .bind(now)
     .bind(SHIPMENT_INSTANT_PREFIX)
     .bind(batch_size)
     .bind(default_assume_days)
+    .bind(after_id)
     .fetch_all(&mut *tx)
     .await?;
 
     let claimed = due.len() as u64;
+    let last_id = due.last().map(|(id, ..)| *id);
     let mut processed = 0u64;
     for (order_id, shipment, buyer_pubky, seller_pubky, shipped_at, assume_days) in due {
         let Some(shipped_at) = parse_shipment_instant(shipped_at.as_deref()) else {
@@ -5905,21 +6177,18 @@ async fn assume_due_deliveries_batch(
         processed += 1;
     }
     tx.commit().await?;
-    Ok(DeliverySweepClaim { claimed, processed })
+    Ok(DeliverySweepClaim {
+        claimed,
+        processed,
+        last_id,
+    })
 }
 
 /// Completes `delivered` orders once the order's own completion period
 /// (`orders.auto_complete_days`, frozen like the delivery period;
 /// `default_auto_complete_days` when none was captured) has elapsed since
-/// the delivery timestamp — the `order_auto_complete` server trigger
-/// on the machine's delivered → completed edge. An open return or cancel
-/// request blocks completion by construction: `return_requested`,
-/// `return_approved`, `return_received`, and `cancel_requested` are their
-/// own order states, so such an order never matches the `state =
-/// 'delivered'` claim or the compare-and-swap. The event is attributed to
-/// the system actor, never a peer. The sweep never reads the return policy:
-/// `return.request` takes `completed` orders too, within the window counted
-/// from delivery, so completing inside that window loses no return.
+/// the delivery timestamp. An open return or cancel request blocks completion
+/// by construction.
 pub async fn complete_due_delivered_orders(
     pool: &PgPool,
     now: DateTime<Utc>,
@@ -5928,11 +6197,18 @@ pub async fn complete_due_delivered_orders(
     max_batches: u32,
 ) -> anyhow::Result<u64> {
     let mut completed = 0u64;
+    let mut after_id: Option<Uuid> = None;
     for _ in 0..max_batches {
-        let pass =
-            complete_due_delivered_orders_batch(pool, now, default_auto_complete_days, batch_size)
-                .await?;
+        let pass = complete_due_delivered_orders_batch(
+            pool,
+            now,
+            default_auto_complete_days,
+            batch_size,
+            after_id,
+        )
+        .await?;
         completed += pass.processed;
+        after_id = pass.last_id;
         if pass.claimed < batch_size as u64 {
             break;
         }
@@ -5945,18 +6221,12 @@ async fn complete_due_delivered_orders_batch(
     now: DateTime<Utc>,
     default_auto_complete_days: i64,
     batch_size: i64,
+    after_id: Option<Uuid>,
 ) -> anyhow::Result<DeliverySweepClaim> {
     let mut tx = pool.begin().await?;
-    // Each order completes `COALESCE(orders.auto_complete_days, default)`
-    // days after delivery: the period frozen on the order when its payment
-    // started, else the configured default. The per-order cutoff is built
-    // in SQL so the batch limit never fills with orders that are not due.
-    //
-    // The delivery instant COALESCES the two sources (§A6): the handover
-    // record's server instant for pickup orders, the shipment
-    // `delivered_at` for shipped ones. The join locks `FOR UPDATE OF o`
-    // (orders only — never the handover row), so the coalescing read cannot
-    // deadlock against concurrent order writers.
+    // Null or non-timestamp delivery timestamps are excluded in SQL and
+    // batches advance by keyset `o.id > $5` so anomalous rows never fill the
+    // batch limit or starve higher UUIDs.
     let due: Vec<DeliveredOrderClaim> = sqlx::query_as(
         "SELECT o.id, o.buyer_pubky, o.seller_pubky, o.fulfillment, \
                     o.shipment->>'delivered_at' AS delivered_at, \
@@ -5966,28 +6236,32 @@ async fn complete_due_delivered_orders_batch(
              FROM orders o LEFT JOIN pickup_handovers h ON h.order_id = o.id \
              WHERE o.state = 'delivered' \
              AND ( \
-               (o.fulfillment = 'pickup' AND (h.confirmed_at IS NULL \
-                  OR h.confirmed_at <= $1 - interval '1 day' * COALESCE(o.auto_complete_days::bigint, $2))) \
+               (o.fulfillment = 'pickup' \
+                  AND h.confirmed_at IS NOT NULL \
+                  AND h.confirmed_at <= $1 - interval '1 day' * COALESCE(o.auto_complete_days::bigint, $2)) \
                OR (o.fulfillment = 'digital' \
-                   AND (o.digital_delivered_at IS NULL \
-                  OR o.digital_delivered_at <= $1 - interval '1 day' * COALESCE(o.auto_complete_days::bigint, $2))) \
-               OR (o.fulfillment NOT IN ('pickup', 'digital') AND ( \
-                    o.shipment->>'delivered_at' IS NULL \
-                    OR o.shipment->>'delivered_at' !~ $3 \
-                    OR left(o.shipment->>'delivered_at', 19) <= to_char( \
+                  AND o.digital_delivered_at IS NOT NULL \
+                  AND o.digital_delivered_at <= $1 - interval '1 day' * COALESCE(o.auto_complete_days::bigint, $2)) \
+               OR (o.fulfillment NOT IN ('pickup', 'digital') \
+                  AND o.shipment->>'delivered_at' IS NOT NULL \
+                  AND o.shipment->>'delivered_at' ~ $3 \
+                  AND left(o.shipment->>'delivered_at', 19) <= to_char( \
                          ($1 - interval '1 day' * COALESCE(o.auto_complete_days::bigint, $2)) \
-                         AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS'))) \
+                         AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS')) \
              ) \
+             AND ($5::uuid IS NULL OR o.id > $5) \
              ORDER BY o.id LIMIT $4 FOR UPDATE OF o SKIP LOCKED",
     )
     .bind(now)
     .bind(default_auto_complete_days)
     .bind(SHIPMENT_INSTANT_PREFIX)
     .bind(batch_size)
+    .bind(after_id)
     .fetch_all(&mut *tx)
     .await?;
 
     let claimed = due.len() as u64;
+    let last_id = due.last().map(|claim| claim.id);
     let mut processed = 0u64;
     for claim in due {
         let DeliveredOrderClaim {
@@ -6069,7 +6343,11 @@ async fn complete_due_delivered_orders_batch(
         processed += 1;
     }
     tx.commit().await?;
-    Ok(DeliverySweepClaim { claimed, processed })
+    Ok(DeliverySweepClaim {
+        claimed,
+        processed,
+        last_id,
+    })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -6110,10 +6388,13 @@ pub struct WorkerSummary {
 /// Samples the configured FX feed once per server-time bucket, one sample per
 /// supported fiat currency from one snapshot (one HTTP request for Blocktank,
 /// Coinbase, Mempool, and Bitstamp; concurrent per-pair requests under the
-/// shared 3-second deadline for Kraken). The unique `(currency, bucket)`
-/// constraint is the concurrency cap; invalid samples never reach the table,
-/// and each currency's sample is checked against that currency's own
-/// persisted median. The endpoints and wire contracts live in `fx.rs`.
+/// shared 3-second deadline for Kraken). Checks whether the current 60-second
+/// bucket is already populated before dialing the feed and claims a per-bucket
+/// lease so 429/500 or all-stale responses do not burst retries while partial
+/// buckets that admitted new currencies can backfill missing currencies. Valid
+/// positive-finite ticks are admitted into the rolling 1-hour window so genuine
+/// volatility moves above 5% advance the persisted median instead of freezing
+/// it, while single-tick spikes remain dampened by the median.
 /// Returns the number of samples accepted across all supported currencies.
 pub async fn sample_fx_rate(
     pool: &PgPool,
@@ -6125,9 +6406,9 @@ pub async fn sample_fx_rate(
 
 /// Samples FX rates from `provider` at `feed_url` and persists accepted
 /// reference samples tagged with `provider.as_str()`. Guards outbound fetches
-/// to at most one snapshot attempt per `(sample_bucket, provider)` across both
-/// already-sampled buckets and transient upstream failures within the same
-/// 60-second bucket.
+/// per `(sample_bucket, provider)` across already-populated buckets and
+/// transient upstream failures while allowing partial buckets that accepted
+/// new samples to backfill remaining expected currencies within the bucket.
 pub async fn sample_fx_rate_for(
     pool: &PgPool,
     provider: fx::FxFeedProvider,
@@ -6139,17 +6420,21 @@ pub async fn sample_fx_rate_for(
         .ok_or_else(|| anyhow::anyhow!("invalid FX sample bucket"))?;
     let next_bucket = bucket + chrono::Duration::seconds(FX_SAMPLE_INTERVAL_SECONDS);
 
-    let already_sampled: bool = sqlx::query_scalar(
-        "SELECT EXISTS( \
-             SELECT 1 FROM fx_rate_samples \
-             WHERE sample_bucket = $1 AND source = $2 \
-         )",
+    let expected_codes: Vec<&str> = provider
+        .expected_currencies(feed_url)
+        .into_iter()
+        .map(marketplace_domain::currency::Currency::code)
+        .collect();
+    let expected_len = i64::try_from(expected_codes.len()).unwrap_or(i64::MAX);
+    let stored_in_bucket: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT currency) FROM fx_rate_samples \
+         WHERE sample_bucket = $1 AND currency::text = ANY($2)",
     )
     .bind(bucket)
-    .bind(provider.as_str())
+    .bind(&expected_codes)
     .fetch_one(pool)
     .await?;
-    if already_sampled {
+    if stored_in_bucket >= expected_len {
         return Ok(0);
     }
 
@@ -6157,7 +6442,7 @@ pub async fn sample_fx_rate_for(
     // so transient 429/500 or all-stale responses also fire at most once per
     // 60-second bucket.
     let bucket_task = format!("fx_sampler_bucket:{}", provider.as_str());
-    let claimed_bucket: Option<i64> = sqlx::query_scalar(
+    let claimed_fence: Option<i64> = sqlx::query_scalar(
         "INSERT INTO worker_leases (task, holder, lease_until, fence) \
          VALUES ($1, $2, $3, 1) \
          ON CONFLICT (task) DO UPDATE SET \
@@ -6173,10 +6458,9 @@ pub async fn sample_fx_rate_for(
     .bind(now)
     .fetch_optional(pool)
     .await?;
-    if claimed_bucket.is_none() {
+    let Some(claimed_fence) = claimed_fence else {
         return Ok(0);
-    }
-
+    };
     let snapshot = match fx::fetch_snapshot_for(provider, feed_url, now).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -6197,6 +6481,14 @@ pub async fn sample_fx_rate_for(
                 continue;
             }
         };
+        if !sample.rate.is_valid_rate() {
+            tracing::warn!(
+                currency = currency.code(),
+                reason = "out_of_bounds",
+                "FX reference sample rejected"
+            );
+            continue;
+        }
         let reference: Vec<(String,)> = sqlx::query_as(
             "SELECT rate::text FROM fx_rate_samples \
              WHERE currency = $1 AND accepted_at >= $2",
@@ -6205,26 +6497,19 @@ pub async fn sample_fx_rate_for(
         .bind(fx::reference_cutoff(now))
         .fetch_all(pool)
         .await?;
-        let Some(parsed_reference) = reference
+        if let Some(parsed_reference) = reference
             .into_iter()
             .map(|(rate,)| fx::Decimal::parse(&rate))
             .collect::<Option<Vec<_>>>()
-        else {
-            tracing::warn!(
-                currency = currency.code(),
-                reason = "malformed_reference",
-                "FX reference sample rejected"
-            );
-            continue;
-        };
-        if let Some(median) = fx::median(parsed_reference) {
-            if !fx::within_deviation(&sample.rate, &median) {
-                tracing::warn!(
-                    currency = currency.code(),
-                    reason = "deviation_exceeded",
-                    "FX reference sample rejected"
-                );
-                continue;
+        {
+            if let Some(median) = fx::median(parsed_reference) {
+                if !fx::within_deviation(&sample.rate, &median) {
+                    tracing::warn!(
+                        currency = currency.code(),
+                        reason = "deviation_observed",
+                        "FX reference sample deviated beyond 5% from rolling median; admitting sample"
+                    );
+                }
             }
         }
         accepted += sqlx::query(
@@ -6246,9 +6531,36 @@ pub async fn sample_fx_rate_for(
         .await?
         .rows_affected();
     }
+    let stored_after = stored_in_bucket.saturating_add(i64::try_from(accepted).unwrap_or(i64::MAX));
+    if accepted > 0 && stored_after < expected_len {
+        sqlx::query(
+            "UPDATE worker_leases SET lease_until = $2 \
+             WHERE task = $1 AND fence = $3",
+        )
+        .bind(&bucket_task)
+        .bind(now)
+        .bind(claimed_fence)
+        .execute(pool)
+        .await?;
+    }
+    // Prune samples older than the 1-hour live quoting window while retaining
+    // up to the latest 3 samples per currency inside the 30-day EU-fence
+    // accounting fallback window so a per-currency outage > 61 minutes does
+    // not wipe out that currency's persisted fallback reference.
     sqlx::query(
         "DELETE FROM fx_rate_samples \
-         WHERE accepted_at < $1 - interval '3660 seconds'",
+         WHERE accepted_at < $1 - interval '3660 seconds' \
+           AND (currency, sample_bucket) NOT IN ( \
+               SELECT currency, sample_bucket FROM ( \
+                   SELECT currency, sample_bucket, \
+                          ROW_NUMBER() OVER ( \
+                              PARTITION BY currency ORDER BY accepted_at DESC \
+                          ) AS rn \
+                   FROM fx_rate_samples \
+                   WHERE accepted_at >= $1 - interval '30 days' \
+               ) recent \
+               WHERE rn <= 3 \
+           )",
     )
     .bind(now)
     .execute(pool)
@@ -6256,12 +6568,60 @@ pub async fn sample_fx_rate_for(
     Ok(accepted)
 }
 
+/// Acquires a per-task lease, runs `work`, releases the lease on normal return
+/// or `Err`, and isolates returned errors to this task so downstream sweeps
+/// still execute. Panics are not caught (no `catch_unwind`): a panicking task
+/// unwinds without calling `release_lease` and relies on lease expiry.
+async fn run_leased_task<T, E, F, Fut>(
+    pool: &PgPool,
+    task: &str,
+    holder: Uuid,
+    now: DateTime<Utc>,
+    lease_seconds: i64,
+    work: F,
+) -> Option<T>
+where
+    E: std::fmt::Display,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    match try_acquire_lease(pool, task, holder, now, lease_seconds).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            tracing::error!(
+                task,
+                %error,
+                "failed to acquire worker lease; continuing remaining tasks"
+            );
+            return None;
+        }
+    }
+    let result = Box::pin(work()).await;
+    if let Err(error) = release_lease(pool, task, holder, now).await {
+        tracing::error!(
+            task,
+            %error,
+            "failed to release worker lease; continuing remaining tasks"
+        );
+    }
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::error!(
+                task,
+                %error,
+                "worker task failed; continuing remaining tasks"
+            );
+            None
+        }
+    }
+}
+
 /// One worker pass: for each task, take the lease, drain, release. Tasks
-/// whose lease is held by another live instance are skipped. A drain error
-/// propagates only after the release, so a failing task never squats on
-/// its lease until expiry. Panics are NOT caught (there is no
-/// catch_unwind): a panicking task takes the pass down and leaves its
-/// lease to expire on its own.
+/// whose lease is held by another live instance are skipped. Each task is
+/// isolated so a failure in one task logs an error, releases its lease, and
+/// never starves downstream sweeps.
 pub async fn run_once(
     state: &AppState,
     holder: Uuid,
@@ -6290,39 +6650,49 @@ pub async fn run_once(
             .await;
     }
 
-    if try_acquire_lease(
+    if let Some(count) = run_leased_task(
         &state.pool,
         TASK_RESERVATION_EXPIRY,
         holder,
         now,
         lease_seconds,
+        || expiry::expire_due_reservations(&state.pool, now),
     )
-    .await?
+    .await
     {
-        let result = expiry::expire_due_reservations(&state.pool, now).await;
-        release_lease(&state.pool, TASK_RESERVATION_EXPIRY, holder, now).await?;
-        summary.reservations_expired = result?;
+        summary.reservations_expired = count;
     }
-    if try_acquire_lease(
+    if let Some(count) = run_leased_task(
         &state.pool,
         TASK_DROP_TRANSITIONS,
         holder,
         now,
         lease_seconds,
+        || transition_due_drops(&state.pool, now),
     )
-    .await?
+    .await
     {
-        let result = transition_due_drops(&state.pool, now).await;
-        release_lease(&state.pool, TASK_DROP_TRANSITIONS, holder, now).await?;
-        summary.drops_transitioned = result?;
+        summary.drops_transitioned = count;
     }
-    if try_acquire_lease(&state.pool, TASK_OFFER_EXPIRY, holder, now, lease_seconds).await? {
-        let result = expire_due_offers(&state.pool, now).await;
-        release_lease(&state.pool, TASK_OFFER_EXPIRY, holder, now).await?;
-        summary.offers_expired = result?;
+    if let Some(count) = run_leased_task(
+        &state.pool,
+        TASK_OFFER_EXPIRY,
+        holder,
+        now,
+        lease_seconds,
+        || expire_due_offers(&state.pool, now),
+    )
+    .await
+    {
+        summary.offers_expired = count;
     }
-    if try_acquire_lease(&state.pool, TASK_AUCTION_CLOSE, holder, now, lease_seconds).await? {
-        let result = async {
+    if let Some((started, result)) = run_leased_task(
+        &state.pool,
+        TASK_AUCTION_CLOSE,
+        holder,
+        now,
+        lease_seconds,
+        || async {
             let started = start_due_auctions(&state.pool, now).await?;
             let closed = Box::pin(close_due_auctions(
                 &state.pool,
@@ -6331,51 +6701,65 @@ pub async fn run_once(
             ))
             .await?;
             anyhow::Ok((started, closed))
-        }
-        .await;
-        release_lease(&state.pool, TASK_AUCTION_CLOSE, holder, now).await?;
-        let (started, result) = result?;
+        },
+    )
+    .await
+    {
         summary.auctions_started = started;
         summary.auctions_closed = result.closed;
         summary.auction_close_failures = result.failed;
     }
-    if try_acquire_lease(&state.pool, TASK_OUTBOX, holder, now, lease_seconds).await? {
-        let paykit = state
-            .payments
-            .as_ref()
-            .and_then(|payments| payments.paykit.as_ref());
-        let result = drain_outbox(&state.pool, paykit, now, lease_seconds).await;
-        release_lease(&state.pool, TASK_OUTBOX, holder, now).await?;
-        summary.outbox_delivered = result?;
+    if let Some(count) =
+        run_leased_task(&state.pool, TASK_OUTBOX, holder, now, lease_seconds, || {
+            let paykit = state
+                .payments
+                .as_ref()
+                .and_then(|payments| payments.paykit.as_ref());
+            drain_outbox(&state.pool, paykit, now, lease_seconds)
+        })
+        .await
+    {
+        summary.outbox_delivered = count;
     }
     // Verification runs only when the deployment has Locks configured (fail
     // closed); the window sweep is a marketplace-time transition and always
     // runs, so correlations registered before a config change still expire.
     if let Some(locks) = &state.locks {
-        if try_acquire_lease(
+        if let Some((applied, purged)) = run_leased_task(
             &state.pool,
             TASK_LOCKS_VERIFICATION,
             holder,
             now,
             lease_seconds,
+            || async {
+                let applied = Box::pin(verify_due_locks_lifecycles(state, locks, now)).await;
+                let purged = crate::locks::purge_terminal_locks_checkout_snapshots(
+                    &state.pool,
+                    now,
+                    state.config.locks_snapshot_retention_days,
+                )
+                .await;
+                let applied = match applied {
+                    Ok(count) => count,
+                    Err(error) => {
+                        tracing::error!(%error, "locks lifecycle verification failed");
+                        0
+                    }
+                };
+                let purged = match purged {
+                    Ok(count) => count,
+                    Err(error) => {
+                        tracing::error!(%error, "locks snapshot retention purge failed");
+                        0
+                    }
+                };
+                anyhow::Ok((applied, purged))
+            },
         )
-        .await?
+        .await
         {
-            let result = Box::pin(verify_due_locks_lifecycles(state, locks, now)).await;
-            // The checkout-snapshot retention purge runs UNDER the same
-            // lease — never after it is released — so concurrent
-            // instances cannot purge simultaneously. Bounded at 500 rows
-            // per pass, oldest first: a backlog drains incrementally
-            // without delaying lifecycle work.
-            let purge = crate::locks::purge_terminal_locks_checkout_snapshots(
-                &state.pool,
-                now,
-                state.config.locks_snapshot_retention_days,
-            )
-            .await;
-            release_lease(&state.pool, TASK_LOCKS_VERIFICATION, holder, now).await?;
-            summary.locks_completions_applied = result?;
-            summary.locks_snapshots_purged = purge?;
+            summary.locks_completions_applied = applied;
+            summary.locks_snapshots_purged = purged;
         }
     }
     // Paykit verification runs only when the deployment carries the signed
@@ -6385,48 +6769,62 @@ pub async fn run_once(
         .as_ref()
         .and_then(|payments| payments.paykit.as_ref())
     {
-        if try_acquire_lease(
+        if let Some(count) = run_leased_task(
             &state.pool,
             TASK_PAYKIT_VERIFICATION,
             holder,
             now,
             lease_seconds,
+            || verify_due_paykit_payments(state, paykit, now),
         )
-        .await?
+        .await
         {
-            let result = Box::pin(verify_due_paykit_payments(state, paykit, now)).await;
-            release_lease(&state.pool, TASK_PAYKIT_VERIFICATION, holder, now).await?;
-            summary.paykit_payments_applied = result?;
+            summary.paykit_payments_applied = count;
         }
     }
-    if try_acquire_lease(&state.pool, TASK_PAYMENT_WINDOW, holder, now, lease_seconds).await? {
-        let result = Box::pin(expire_due_payment_windows(state, now)).await;
-        release_lease(&state.pool, TASK_PAYMENT_WINDOW, holder, now).await?;
-        summary.payment_windows_expired = result?;
+    if let Some(count) = run_leased_task(
+        &state.pool,
+        TASK_PAYMENT_WINDOW,
+        holder,
+        now,
+        lease_seconds,
+        || expire_due_payment_windows(state, now),
+    )
+    .await
+    {
+        summary.payment_windows_expired = count;
     }
-    if try_acquire_lease(&state.pool, TASK_FX_SAMPLER, holder, now, lease_seconds).await? {
-        let result = sample_fx_rate_for(
-            &state.pool,
-            state.config.fx_feed_provider,
-            &state.config.fx_feed_url,
-            now,
-        )
-        .await;
-        release_lease(&state.pool, TASK_FX_SAMPLER, holder, now).await?;
-        summary.fx_samples_accepted = result?;
+    if let Some(count) = run_leased_task(
+        &state.pool,
+        TASK_FX_SAMPLER,
+        holder,
+        now,
+        lease_seconds,
+        || {
+            sample_fx_rate_for(
+                &state.pool,
+                state.config.fx_feed_provider,
+                &state.config.fx_feed_url,
+                now,
+            )
+        },
+    )
+    .await
+    {
+        summary.fx_samples_accepted = count;
     }
     if let Some(retention_pool) = &state.refusal_audit_retention_pool {
-        if try_acquire_lease(
+        if let Ok(true) = try_acquire_lease(
             &state.pool,
             TASK_REFUSAL_AUDIT_RETENTION,
             holder,
             now,
             lease_seconds,
         )
-        .await?
+        .await
         {
             let result = crate::refusal_audit::purge_once(retention_pool, now).await;
-            release_lease(&state.pool, TASK_REFUSAL_AUDIT_RETENTION, holder, now).await?;
+            let _ = release_lease(&state.pool, TASK_REFUSAL_AUDIT_RETENTION, holder, now).await;
             match result {
                 Ok(purged) => {
                     summary.refusal_audit_rows_purged = purged as u64;
@@ -6443,114 +6841,120 @@ pub async fn run_once(
             }
         }
     }
-    // The shared_manual seller-confirmation window (§B.8.8): elapsed
-    // windows route to manual_review with the hold preserved.
-    if try_acquire_lease(
+    // The shared_manual seller-confirmation window: elapsed windows route to
+    // manual_review with the hold preserved.
+    if let Some(count) = run_leased_task(
         &state.pool,
         TASK_SELLER_CONFIRMATION_WINDOW,
         holder,
         now,
         lease_seconds,
+        || crate::bitcoin_review::route_due_seller_confirmation_windows(state, now),
     )
-    .await?
+    .await
     {
-        let result = crate::bitcoin_review::route_due_seller_confirmation_windows(state, now).await;
-        release_lease(&state.pool, TASK_SELLER_CONFIRMATION_WINDOW, holder, now).await?;
-        summary.seller_windows_routed = result?;
+        summary.seller_windows_routed = count;
     }
     // The manual-review watch: two-business-day SLA alerts, then the
     // seven-day inactivity abandonment (same CAS as the seller's resolve).
-    if try_acquire_lease(
+    if let Some((sla_alerts, abandoned)) = run_leased_task(
         &state.pool,
         TASK_MANUAL_REVIEW_WATCH,
         holder,
         now,
         lease_seconds,
+        || crate::bitcoin_review::watch_manual_reviews(state, now),
     )
-    .await?
+    .await
     {
-        let result = crate::bitcoin_review::watch_manual_reviews(state, now).await;
-        release_lease(&state.pool, TASK_MANUAL_REVIEW_WATCH, holder, now).await?;
-        let (sla_alerts, abandoned) = result?;
         summary.manual_review_sla_alerts = sla_alerts;
         summary.manual_reviews_abandoned = abandoned;
     }
-    // The pinned paykit.resolve delivery arm (§B.8.8 mapping + deadline).
+    // The pinned paykit.resolve delivery arm.
     if let Some(paykit) = state
         .payments
         .as_ref()
         .and_then(|payments| payments.paykit.as_ref())
     {
-        if try_acquire_lease(
+        if let Some(count) = run_leased_task(
             &state.pool,
             TASK_PAYKIT_RESOLVE_DELIVERY,
             holder,
             now,
             lease_seconds,
+            || crate::resolve_delivery::deliver_due_resolve_rows(state, paykit, now, lease_seconds),
         )
-        .await?
+        .await
         {
-            let result = crate::resolve_delivery::deliver_due_resolve_rows(
-                state,
-                paykit,
-                now,
-                lease_seconds,
-            )
-            .await;
-            release_lease(&state.pool, TASK_PAYKIT_RESOLVE_DELIVERY, holder, now).await?;
-            summary.resolve_rows_delivered = result?;
+            summary.resolve_rows_delivered = count;
         }
     }
     // Post-purchase liveness is server time (no carrier tracking feed):
-    // assume delivery, then auto-complete, after the periods the seller set
-    // (captured per order); DELIVERY_ASSUME_DAYS / AUTO_COMPLETE_DAYS apply
-    // only where the seller left one unset. A return/cancel request that is
-    // open takes the order out of the sweep.
-    if try_acquire_lease(
+    // assume delivery, then auto-complete, after the periods the seller set.
+    if let Some((assumed, completed)) = run_leased_task(
         &state.pool,
         TASK_DELIVERY_AUTOCOMPLETE,
         holder,
         now,
         lease_seconds,
-    )
-    .await?
-    {
-        let result = async {
-            summary.deliveries_assumed = assume_due_deliveries(
+        || async {
+            let assumed = match assume_due_deliveries(
                 &state.pool,
                 now,
                 state.config.delivery_assume_days,
                 state.config.delivery_sweep_batch_size,
                 DELIVERY_SWEEP_MAX_BATCHES,
             )
-            .await?;
-            summary.orders_auto_completed = complete_due_delivered_orders(
+            .await
+            {
+                Ok(count) => count,
+                Err(error) => {
+                    tracing::error!(%error, "delivery assumption pass failed");
+                    0
+                }
+            };
+            let completed = match complete_due_delivered_orders(
                 &state.pool,
                 now,
                 state.config.auto_complete_days,
                 state.config.delivery_sweep_batch_size,
                 DELIVERY_SWEEP_MAX_BATCHES,
             )
-            .await?;
-            anyhow::Ok(())
-        }
-        .await;
-        release_lease(&state.pool, TASK_DELIVERY_AUTOCOMPLETE, holder, now).await?;
-        result?;
+            .await
+            {
+                Ok(count) => count,
+                Err(error) => {
+                    tracing::error!(%error, "order auto-complete pass failed");
+                    0
+                }
+            };
+            anyhow::Ok((assumed, completed))
+        },
+    )
+    .await
+    {
+        summary.deliveries_assumed = assumed;
+        summary.orders_auto_completed = completed;
     }
-    // Double-blind reviews whose window has ended publish on server time. The
-    // pass runs whether or not REVIEW_BLIND_WINDOW_DAYS is still set: an order
-    // that already carries a window is released when it ends.
-    if try_acquire_lease(&state.pool, TASK_REVIEW_RELEASE, holder, now, lease_seconds).await? {
-        let result = crate::review_release::release_due_orders(
-            &state.pool,
-            now,
-            state.config.delivery_sweep_batch_size,
-            DELIVERY_SWEEP_MAX_BATCHES,
-        )
-        .await;
-        release_lease(&state.pool, TASK_REVIEW_RELEASE, holder, now).await?;
-        summary.reviews_released = result?;
+    // Double-blind reviews whose window has ended publish on server time.
+    if let Some(count) = run_leased_task(
+        &state.pool,
+        TASK_REVIEW_RELEASE,
+        holder,
+        now,
+        lease_seconds,
+        || {
+            crate::review_release::release_due_orders(
+                &state.pool,
+                now,
+                state.config.delivery_sweep_batch_size,
+                DELIVERY_SWEEP_MAX_BATCHES,
+            )
+        },
+    )
+    .await
+    {
+        summary.reviews_released = count;
     }
     // The attestor's own records (profile, refund and return annotations). A
     // failed pass is logged inside and retried under each path's backoff, so it
@@ -6559,208 +6963,163 @@ pub async fn run_once(
         summary.attestor_records_published =
             crate::attestor_publish::run_pass(state, holder, now).await;
     }
-    // Pickup maintenance runs only when the sealing keys are configured:
-    // the retention purge of pinned versions/snapshots whose referencing
-    // orders went terminal, and — while a previous key is configured — the
-    // dual-key re-seal job across BOTH sealed families (§A1/§A3).
+    // Pickup maintenance runs only when the sealing keys are configured.
     if let Some(pickup) = &state.pickup {
-        if try_acquire_lease(
+        if let Some((snapshots_purged, versions_purged)) = run_leased_task(
             &state.pool,
             TASK_PICKUP_RETENTION,
             holder,
             now,
             lease_seconds,
+            || {
+                crate::pickup::purge_terminal_pickup_retention(
+                    &state.pool,
+                    now,
+                    state.config.pickup_dispute_retention_days,
+                )
+            },
         )
-        .await?
+        .await
         {
-            let result = crate::pickup::purge_terminal_pickup_retention(
-                &state.pool,
-                now,
-                state.config.pickup_dispute_retention_days,
-            )
-            .await;
-            release_lease(&state.pool, TASK_PICKUP_RETENTION, holder, now).await?;
-            let (snapshots_purged, versions_purged) = result?;
             summary.pickup_snapshots_purged = snapshots_purged;
             summary.pickup_versions_purged = versions_purged;
         }
-        if pickup.has_previous()
-            && try_acquire_lease(&state.pool, TASK_PICKUP_RESEAL, holder, now, lease_seconds)
-                .await?
-        {
-            let result = crate::pickup::reseal_previous_key_batch(&state.pool, pickup, now).await;
-            release_lease(&state.pool, TASK_PICKUP_RESEAL, holder, now).await?;
-            // A failed re-seal pass (a permanently unopenable row) is a
-            // PER-TASK failure: it is logged with its unopenable count and
-            // the tick continues — it must not skip the remaining tasks or
-            // discard the tick summary on every pass. The pass retries on
-            // the next tick; only the OTHER tasks' failures fail run_once.
-            match result {
-                Ok(progress) => {
-                    summary.pickup_rows_resealed =
-                        progress.details_resealed + progress.snapshots_resealed;
-                    if progress.remaining_under_previous == 0 && summary.pickup_rows_resealed > 0 {
-                        tracing::info!(
-                            resealed = summary.pickup_rows_resealed,
-                            "pickup key rotation complete: zero rows remain under the previous \
-                             key across both sealed families"
-                        );
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(
-                        error = %error,
-                        "pickup re-seal pass failed; continuing with the remaining worker tasks"
+        if pickup.has_previous() {
+            if let Some(progress) = run_leased_task(
+                &state.pool,
+                TASK_PICKUP_RESEAL,
+                holder,
+                now,
+                lease_seconds,
+                || crate::pickup::reseal_previous_key_batch(&state.pool, pickup, now),
+            )
+            .await
+            {
+                summary.pickup_rows_resealed =
+                    progress.details_resealed + progress.snapshots_resealed;
+                if progress.remaining_under_previous == 0 && summary.pickup_rows_resealed > 0 {
+                    tracing::info!(
+                        resealed = summary.pickup_rows_resealed,
+                        "pickup key rotation complete: zero rows remain under the previous \
+                         key across both sealed families"
                     );
                 }
             }
         }
     }
-    // While a previous digital delivery key is configured, one re-seal pass
-    // per tick across all three sealed families (digital delivery design
-    // §7). A failed pass is logged and retried next tick, as pickup's is.
-    // The buyer delivery email purge (§4.3 step 7). It runs whether or not
-    // the key is configured: deleting ciphertext needs no key.
-    if try_acquire_lease(
+    // The buyer delivery email purge runs whether or not the key is configured.
+    if let Some(count) = run_leased_task(
         &state.pool,
         TASK_DELIVERY_EMAIL_PURGE,
         holder,
         now,
         lease_seconds,
+        || {
+            crate::handlers::digital_manual::purge_delivery_emails(
+                &state.pool,
+                now,
+                state.config.buyer_email_retention_days,
+                state.config.buyer_email_unpaid_retention_days,
+            )
+        },
     )
-    .await?
+    .await
     {
-        let result = crate::handlers::digital_manual::purge_delivery_emails(
-            &state.pool,
-            now,
-            state.config.buyer_email_retention_days,
-            state.config.buyer_email_unpaid_retention_days,
-        )
-        .await;
-        release_lease(&state.pool, TASK_DELIVERY_EMAIL_PURGE, holder, now).await?;
-        summary.delivery_emails_purged = result?;
+        summary.delivery_emails_purged = count;
     }
-    // The delivery address leaves the service when the order ends: sealed
-    // envelopes and legacy plaintext alike. It needs no key.
-    if try_acquire_lease(
+    // The delivery address leaves the service when the order ends.
+    if let Some(count) = run_leased_task(
         &state.pool,
         TASK_DELIVERY_ADDRESS_PURGE,
         holder,
         now,
         lease_seconds,
+        || crate::handlers::delivery_envelope::purge_final_delivery_addresses(&state.pool),
     )
-    .await?
+    .await
     {
-        let result =
-            crate::handlers::delivery_envelope::purge_final_delivery_addresses(&state.pool).await;
-        release_lease(&state.pool, TASK_DELIVERY_ADDRESS_PURGE, holder, now).await?;
-        summary.delivery_addresses_purged = result?;
+        summary.delivery_addresses_purged = count;
     }
-    // Download-rate buckets idle past READ_RATE_LIMIT_IDLE. Deleting one
-    // changes no later read: it has refilled to a full bucket, which is
-    // what the next read seeds.
-    if try_acquire_lease(
+    // Download-rate buckets idle past READ_RATE_LIMIT_IDLE.
+    if let Some(count) = run_leased_task(
         &state.pool,
         TASK_READ_RATE_PURGE,
         holder,
         now,
         lease_seconds,
+        || {
+            crate::handlers::digital_orders::purge_idle_read_buckets(
+                &state.pool,
+                now,
+                crate::handlers::digital_orders::READ_RATE_LIMIT_PURGE_BATCH,
+                crate::handlers::digital_orders::READ_RATE_LIMIT_PURGE_MAX_BATCHES,
+            )
+        },
     )
-    .await?
+    .await
     {
-        let result = crate::handlers::digital_orders::purge_idle_read_buckets(
-            &state.pool,
-            now,
-            crate::handlers::digital_orders::READ_RATE_LIMIT_PURGE_BATCH,
-            crate::handlers::digital_orders::READ_RATE_LIMIT_PURGE_MAX_BATCHES,
-        )
-        .await;
-        release_lease(&state.pool, TASK_READ_RATE_PURGE, holder, now).await?;
-        summary.read_rate_buckets_purged = result?;
+        summary.read_rate_buckets_purged = count;
     }
     if let Some(digital) = &state.digital {
-        if digital.has_previous()
-            && try_acquire_lease(&state.pool, TASK_DIGITAL_RESEAL, holder, now, lease_seconds)
-                .await?
-        {
-            let result = crate::digital::reseal_previous_key_batch(&state.pool, digital).await;
-            release_lease(&state.pool, TASK_DIGITAL_RESEAL, holder, now).await?;
-            match result {
-                Ok(progress) => {
-                    summary.digital_rows_resealed = progress.versions_resealed
-                        + progress.pins_resealed
-                        + progress.emails_resealed;
-                    if progress.remaining_under_previous == 0 && summary.digital_rows_resealed > 0 {
-                        tracing::info!(
-                            resealed = summary.digital_rows_resealed,
-                            "digital delivery key rotation complete: zero rows remain under the \
-                             previous key across all three sealed families"
-                        );
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(
-                        error = %error,
-                        "digital delivery re-seal pass failed; continuing with the remaining \
-                         worker tasks"
+        if digital.has_previous() {
+            if let Some(progress) = run_leased_task(
+                &state.pool,
+                TASK_DIGITAL_RESEAL,
+                holder,
+                now,
+                lease_seconds,
+                || crate::digital::reseal_previous_key_batch(&state.pool, digital),
+            )
+            .await
+            {
+                summary.digital_rows_resealed =
+                    progress.versions_resealed + progress.pins_resealed + progress.emails_resealed;
+                if progress.remaining_under_previous == 0 && summary.digital_rows_resealed > 0 {
+                    tracing::info!(
+                        resealed = summary.digital_rows_resealed,
+                        "digital delivery key rotation complete: zero rows remain under the \
+                         previous key across all three sealed families"
                     );
                 }
             }
         }
     }
-    // While a previous priv data key sealing key is configured, one re-seal
-    // pass per tick over `user_priv_keys`. A failed pass is logged and
-    // retried next tick, as the digital delivery pass is.
     if let Some(priv_keys) = &state.priv_keys {
-        if priv_keys.has_previous()
-            && try_acquire_lease(
+        if priv_keys.has_previous() {
+            if let Some(progress) = run_leased_task(
                 &state.pool,
                 TASK_PRIV_KEY_RESEAL,
                 holder,
                 now,
                 lease_seconds,
+                || crate::priv_keys::reseal_previous_key_batch(&state.pool, priv_keys, now),
             )
-            .await?
-        {
-            let result =
-                crate::priv_keys::reseal_previous_key_batch(&state.pool, priv_keys, now).await;
-            release_lease(&state.pool, TASK_PRIV_KEY_RESEAL, holder, now).await?;
-            match result {
-                Ok(progress) => {
-                    summary.priv_keys_resealed = progress.resealed;
-                    if progress.remaining_under_previous == 0 && progress.resealed > 0 {
-                        tracing::info!(
-                            resealed = progress.resealed,
-                            "priv data key rotation complete: zero rows remain under the \
-                             previous key"
-                        );
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(
-                        error = %error,
-                        "priv data key re-seal pass failed; continuing with the remaining \
-                         worker tasks"
+            .await
+            {
+                summary.priv_keys_resealed = progress.resealed;
+                if progress.remaining_under_previous == 0 && progress.resealed > 0 {
+                    tracing::info!(
+                        resealed = progress.resealed,
+                        "priv data key rotation complete: zero rows remain under the \
+                         previous key"
                     );
                 }
             }
         }
     }
-    // Weekly seller stat attestations (ratified D3) run only when the
-    // deployment holds the attestor key: unsigned stats would be worthless.
+    // Weekly seller stat attestations run only when the attestor key is present.
     if let Some(attestor) = &state.attestor {
-        if try_acquire_lease(
+        if let Some(count) = run_leased_task(
             &state.pool,
             TASK_STAT_ATTESTATIONS,
             holder,
             now,
             lease_seconds,
+            || generate_due_stat_attestations(&state.pool, attestor, now),
         )
-        .await?
+        .await
         {
-            let result = generate_due_stat_attestations(&state.pool, attestor, now).await;
-            release_lease(&state.pool, TASK_STAT_ATTESTATIONS, holder, now).await?;
-            summary.stat_attestations_signed = result?;
+            summary.stat_attestations_signed = count;
         }
     }
     // Follows sellers' homeserver deletes into listing tombstones. Last in
