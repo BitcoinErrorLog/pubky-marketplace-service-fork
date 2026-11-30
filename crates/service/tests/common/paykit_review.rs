@@ -425,9 +425,13 @@ pub async fn auction_winning_order(
     let (status, body) = execute(app, &winner.token, &bid).await;
     assert_eq!(status, StatusCode::OK, "bid: {body}");
     app.clock.advance_seconds(660);
-    let closed = close_due_auctions(&app.pool, app.state.homeserver.as_deref(), app.clock.now())
-        .await
-        .expect("close runs");
+    let closed = close_due_auctions(
+        &app.pool,
+        app.state.homeserver.as_deref(),
+        app.state.clock.as_ref(),
+    )
+    .await
+    .expect("close runs");
     assert_eq!(closed.closed, 1, "the auction closed");
     assert_eq!(closed.failed, 0, "the auction close did not fail");
     let (order_id,): (String,) = sqlx::query_as(

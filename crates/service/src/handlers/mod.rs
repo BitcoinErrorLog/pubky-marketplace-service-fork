@@ -205,6 +205,28 @@ pub async fn current_listing_revision(
     Ok(revision.map(|(value,)| value).unwrap_or(0))
 }
 
+/// Returns the winning `reservations.id` created for an auction order,
+/// recorded as `command_id` on the order's immutable `order.created` event
+/// (`handlers::auction::close_locked_auction`). Resolving this ID before
+/// locking `reservations` ensures a separate `inventory.reserve` by the
+/// same buyer on the same listing can never be selected, extended,
+/// converted, expired, or released by this auction order.
+pub(crate) async fn auction_reservation_id<'e, E>(
+    executor: E,
+    order_id: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    sqlx::query_scalar(
+        "SELECT command_id FROM events \
+         WHERE aggregate_id = $1 AND revision = 1 AND kind = 'order.created'",
+    )
+    .bind(ids::order_aggregate_id(order_id))
+    .fetch_optional(executor)
+    .await
+}
+
 pub async fn fetch_order(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,

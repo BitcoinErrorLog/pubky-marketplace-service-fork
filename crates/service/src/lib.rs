@@ -93,7 +93,7 @@ use crate::refusal_audit::RefusalAuditRuntime;
 
 /// The sealing keys a payment confirmation pins order terms under: the
 /// pickup snapshot and the digital delivery pin.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct ConfirmKeys<'a> {
     pub pickup: Option<&'a PickupKeys>,
     pub digital: Option<&'a DigitalKeys>,
@@ -104,6 +104,21 @@ pub struct ConfirmKeys<'a> {
     /// Who releases instant digital lines on the orders this confirmation
     /// pays (`DIGITAL_RELEASE`).
     pub digital_release: config::DigitalRelease,
+    /// Authoritative clock sampled after blocking locks in confirmation and
+    /// payment-start fences.
+    pub clock: Option<&'a dyn Clock>,
+}
+
+impl std::fmt::Debug for ConfirmKeys<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfirmKeys")
+            .field("pickup", &self.pickup.is_some())
+            .field("digital", &self.digital.is_some())
+            .field("fence", &self.fence)
+            .field("digital_release", &self.digital_release)
+            .field("clock", &self.clock.is_some())
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -140,6 +155,10 @@ pub struct AppState {
     /// Single flight for commands that read the homeserver before their
     /// executor transaction (`listing.register` with a public record).
     pub command_flights: command_flight::CommandFlights,
+    /// Single flight per order for payment-method binds so external FX HTTP
+    /// fetches stay outside PostgreSQL transactions while concurrent binds
+    /// for the same order serialize cleanly.
+    pub bind_flights: command_flight::CommandFlights,
     /// Seller payment-method rails: seller-secret sealing, PayPal IPN
     /// verification and the signed Paykit client. `None` when
     /// `STRIPE_KEY_ENCRYPTION_KEY` (the seller-secret key) is unset: the
@@ -170,8 +189,9 @@ pub struct AppState {
     /// Per-endpoint cache of pinned-stack readiness identities for the
     /// resolve delivery arm (§B.8.8: 15 s TTL, per endpoint).
     pub resolve_pin_cache: resolve_delivery::ResolvePinCache,
-    /// Optional only in in-process legacy tests. Production always installs
-    /// this after constructing its separate lazy writer pool.
+    /// Optional refusal-audit writer runtime. Installed when the deployment
+    /// configures the refusal-audit database logins and HMAC keys; `None`
+    /// otherwise.
     pub refusal_audit: Option<Arc<RefusalAuditRuntime>>,
     /// The retention connection is distinct from both domain and writer
     /// pools; its login is limited to the purge function.
@@ -222,6 +242,7 @@ impl AppState {
             digital: self.digital.as_deref(),
             fence: self.config.region_policy().fence_modes(),
             digital_release: self.config.digital_release,
+            clock: Some(self.clock.as_ref()),
         }
     }
 }
@@ -244,6 +265,7 @@ impl AppState {
             refund_chain: None,
             homeserver: None,
             command_flights: command_flight::CommandFlights::default(),
+            bind_flights: command_flight::CommandFlights::default(),
             payments: None,
             payment_availability: PaymentAvailabilityCache::default(),
             bitcoin_setup_ready: BitcoinSetupReadyCache::default(),
@@ -376,5 +398,94 @@ impl AppState {
     ) -> Self {
         self.grant_session = grant_session;
         self
+    }
+}
+
+#[cfg(test)]
+mod future_size_tests {
+    use super::*;
+    use std::future::Future;
+
+    fn assert_future_bounded<F: Future>(
+        name: &str,
+        max_bytes: usize,
+        _builder: impl FnOnce() -> F,
+    ) {
+        let size = std::mem::size_of::<F>();
+        println!("{name:46} = {size:7} bytes (limit {max_bytes})");
+        assert!(
+            size <= max_bytes,
+            "future {name} grew to {size} bytes (limit {max_bytes}); box inner awaits"
+        );
+    }
+
+    #[test]
+    #[allow(unreachable_code)]
+    fn handler_and_worker_futures_stay_stack_bounded() {
+        // Keep debug-mode Future state machines compact so Axum routes,
+        // workers, and deep test drivers stay well inside the default 2 MiB
+        // thread stack.
+        assert_future_bounded("workers::verify_due_paykit_payments", 8_192, || {
+            workers::verify_due_paykit_payments(unreachable!(), unreachable!(), unreachable!())
+        });
+        assert_future_bounded("workers::verify_due_locks_lifecycles", 4_096, || {
+            workers::verify_due_locks_lifecycles(unreachable!(), unreachable!(), unreachable!())
+        });
+        assert_future_bounded("workers::run_once", 16_384, || {
+            workers::run_once(unreachable!(), unreachable!(), unreachable!())
+        });
+        assert_future_bounded("payment_methods::paypal_ipn", 2_048, || {
+            payment_methods::paypal_ipn(axum::extract::State(unreachable!()), String::new())
+        });
+        assert_future_bounded("payment_methods::confirm_fiat_received", 2_048, || {
+            payment_methods::confirm_fiat_received(
+                axum::extract::State(unreachable!()),
+                axum::Extension(unreachable!()),
+                axum::extract::Path(unreachable!()),
+                axum::body::Bytes::new(),
+            )
+        });
+        assert_future_bounded("payment_methods::bind_payment_method", 2_048, || {
+            payment_methods::bind_payment_method(
+                axum::extract::State(unreachable!()),
+                axum::Extension(unreachable!()),
+                axum::extract::Path(unreachable!()),
+                axum::http::HeaderMap::new(),
+                axum::Json(unreachable!()),
+            )
+        });
+        assert_future_bounded("bitcoin_review::resolve_bitcoin_payment", 2_048, || {
+            bitcoin_review::resolve_bitcoin_payment(
+                axum::extract::State(unreachable!()),
+                axum::Extension(unreachable!()),
+                axum::extract::Path(unreachable!()),
+                axum::http::HeaderMap::new(),
+                axum::Json(unreachable!()),
+            )
+        });
+        assert_future_bounded("bitcoin_review::confirm_bitcoin_payment", 2_048, || {
+            bitcoin_review::confirm_bitcoin_payment(
+                axum::extract::State(unreachable!()),
+                axum::Extension(unreachable!()),
+                axum::extract::Path(unreachable!()),
+                None,
+            )
+        });
+        assert_future_bounded("bitcoin_review::apply_late_money", 4_096, || {
+            bitcoin_review::apply_late_money(
+                unreachable!(),
+                unreachable!(),
+                unreachable!(),
+                unreachable!(),
+                false,
+                false,
+                unreachable!(),
+                "a",
+                unreachable!(),
+            )
+        });
+        assert_future_bounded("executor::execute", 8_192, || {
+            executor::execute(unreachable!(), "a", unreachable!())
+        });
     }
 }

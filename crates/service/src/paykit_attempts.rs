@@ -562,6 +562,7 @@ async fn route_released_settlement(
         tx.rollback().await?;
         return Ok(false);
     };
+    let now = state.clock.now().max(now);
     let identity = pins.identity()?;
     let current_invoice = order.paykit_invoice_id;
     if current_invoice == Some(attempt.invoice_id) && order.paykit_request_state.is_some() {
@@ -707,11 +708,37 @@ async fn route_released_settlement(
     let Some(order) = fetch_order_for_update(&mut tx, attempt.order_id).await? else {
         anyhow::bail!("order vanished while routing a released paykit attempt");
     };
+    // Materialize any overdue unswept auction reservation in canonical lock
+    // order before checking `amount_mismatch` or entering `apply_late_money`
+    // so an expired reservation cannot stay active under `manual_review` and
+    // reacquirable lapsed reservations behave identically to swept ones.
+    let _ = crate::bitcoin_review::materialize_lapsed_auction_hold(
+        &mut tx,
+        state.confirm_keys(),
+        &order,
+        || state.clock.now().max(now),
+    )
+    .await
+    .map_err(|failure| {
+        anyhow::anyhow!(
+            "released paykit attempt auction hold check for {} failed: {:?}",
+            attempt.order_id,
+            std::mem::discriminant(&failure)
+        )
+    })?;
+    let now = state.clock.now().max(now);
+    let frozen = observation_json("confirmed", amount_matched, observation, now, false);
 
     let amount_mismatch =
         !amount_matched || crate::workers::observed_differs_from_offer(&order, observation);
     if amount_mismatch {
         // Not the amount the released invoice asked for: a human decides.
+        sqlx::query("UPDATE orders SET paykit_observation = $2, updated_at = $3 WHERE id = $1")
+            .bind(attempt.order_id)
+            .bind(&frozen)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
         let (revision,): (i64,) = sqlx::query_as(
             "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
              review_reason = 'amount_mismatch', manual_review_entered_at = $2, updated_at = $2 \
@@ -750,7 +777,7 @@ async fn route_released_settlement(
         return Ok(true);
     }
 
-    match apply_late_money(
+    match Box::pin(apply_late_money(
         &mut tx,
         state.confirm_keys(),
         &payment,
@@ -760,11 +787,33 @@ async fn route_released_settlement(
         attempt.order_id,
         &order.buyer_pubky,
         now,
-    )
+    ))
     .await
     {
         Ok(outcome) => {
-            close_attempt(&mut tx, attempt, "late_money", None, &frozen, now).await?;
+            let processed_at = outcome.processed_at();
+            let settled_observation = observation_json(
+                "confirmed",
+                amount_matched,
+                observation,
+                processed_at,
+                false,
+            );
+            sqlx::query("UPDATE orders SET paykit_observation = $2, updated_at = $3 WHERE id = $1")
+                .bind(attempt.order_id)
+                .bind(&settled_observation)
+                .bind(processed_at)
+                .execute(&mut *tx)
+                .await?;
+            close_attempt(
+                &mut tx,
+                attempt,
+                "late_money",
+                None,
+                &settled_observation,
+                processed_at,
+            )
+            .await?;
             tx.commit().await?;
             tracing::warn!(
                 order_id = %attempt.order_id,

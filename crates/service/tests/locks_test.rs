@@ -5068,3 +5068,557 @@ async fn concurrent_passes_record_a_nonterminal_status_once(pool: PgPool) {
         ("pending".to_string(), Some("in_progress".to_string()))
     );
 }
+
+async fn wait_for_locks_db_waiter(pool: &PgPool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() \
+               AND pid <> pg_backend_pid() \
+               AND state = 'active' \
+               AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("query pg_stat_activity for locks waiter");
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Locks command to block on PostgreSQL row lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn locks_register_and_prepare_replay_blocked_on_payment_lock_across_expiry_fail_closed(
+    pool: PgPool,
+) {
+    let (app, _fake) = test_app_with_locks(pool.clone()).await;
+    let seller_a = new_actor(&app).await;
+    let buyer_a = new_actor(&app).await;
+    let seller_b = new_actor(&app).await;
+    let buyer_b = new_actor(&app).await;
+
+    // 1. `payment.register_locks`: block on `payments ... FOR UPDATE` while the
+    //    clock crosses `window_expires_at`, then unlock and assert the command
+    //    fails closed without transitioning `preparation_state` to `registered`.
+    let order_a = create_pending_locks_order(&app, &seller_a, &buyer_a).await;
+    let (status, prep_a) = execute(
+        &app,
+        &buyer_a.token,
+        &common::prepare_locks_command(&order_a.payment_id, 150),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prepare A: {prep_a}");
+    let window_a: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT window_expires_at FROM payment_locks_correlations WHERE payment_id = $1::uuid",
+    )
+    .bind(&order_a.payment_id)
+    .fetch_one(&pool)
+    .await
+    .expect("window_expires_at A");
+
+    let mut blocker_a = pool.begin().await.expect("blocker tx A");
+    let _: Uuid = sqlx::query_scalar("SELECT id FROM payments WHERE id = $1::uuid FOR UPDATE")
+        .bind(&order_a.payment_id)
+        .fetch_one(&mut *blocker_a)
+        .await
+        .expect("lock payment A");
+
+    let router_a = app.router.clone();
+    let token_a = buyer_a.token.clone();
+    let reg_cmd = register_locks_command(
+        &order_a.payment_id,
+        2,
+        TEST_BUNDLE_ID,
+        &lock_resource_for(&seller_a.pubky),
+        151,
+    );
+    let reg_task = tokio::spawn(async move {
+        send(router_a, "POST", "/v1/commands", Some(&token_a), &reg_cmd).await
+    });
+
+    wait_for_locks_db_waiter(&pool).await;
+    let delta_a = (window_a - app.clock.now()).num_seconds() + 1;
+    app.clock.advance_seconds(delta_a);
+    blocker_a.rollback().await.expect("release payment lock A");
+
+    let (status, body) = reg_task.await.expect("register task");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "register crossing window_expires_at during lock wait must refuse: {body}"
+    );
+    assert_eq!(body["error"]["code"], json!("INVALID_STATE"));
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expired"),
+        "expected expired refusal: {body}"
+    );
+    let (prep_state, bundle_is_null): (String, bool) = sqlx::query_as(
+        "SELECT preparation_state, bundle_id_ciphertext IS NULL \
+         FROM payment_locks_correlations WHERE payment_id = $1::uuid",
+    )
+    .bind(&order_a.payment_id)
+    .fetch_one(&pool)
+    .await
+    .expect("correlation A state");
+    assert_eq!(
+        prep_state, "prepared",
+        "expired registration must not mark correlation registered"
+    );
+    assert!(bundle_is_null, "must not persist bundle ciphertext");
+    assert_eq!(payment_state(&pool, &order_a.payment_id).await.2, 2);
+
+    // 2. `payment.prepare_locks` replay: block on `payments ... FOR UPDATE`
+    //    while the clock crosses `window_expires_at`, then unlock and assert
+    //    the replay fails closed without returning the expired reference.
+    let order_b = create_pending_locks_order(&app, &seller_b, &buyer_b).await;
+    let (status, prep_b) = execute(
+        &app,
+        &buyer_b.token,
+        &common::prepare_locks_command(&order_b.payment_id, 152),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prepare B: {prep_b}");
+    let leaked_reference = prep_b["result"]["client_reference"]
+        .as_str()
+        .expect("client reference B")
+        .to_string();
+    let window_b: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT window_expires_at FROM payment_locks_correlations WHERE payment_id = $1::uuid",
+    )
+    .bind(&order_b.payment_id)
+    .fetch_one(&pool)
+    .await
+    .expect("window_expires_at B");
+
+    let mut blocker_b = pool.begin().await.expect("blocker tx B");
+    let _: Uuid = sqlx::query_scalar("SELECT id FROM payments WHERE id = $1::uuid FOR UPDATE")
+        .bind(&order_b.payment_id)
+        .fetch_one(&mut *blocker_b)
+        .await
+        .expect("lock payment B");
+
+    let router_b = app.router.clone();
+    let token_b = buyer_b.token.clone();
+    let replay_cmd = common::prepare_locks_command(&order_b.payment_id, 153);
+    let replay_task = tokio::spawn(async move {
+        send(
+            router_b,
+            "POST",
+            "/v1/commands",
+            Some(&token_b),
+            &replay_cmd,
+        )
+        .await
+    });
+
+    wait_for_locks_db_waiter(&pool).await;
+    let delta_b = (window_b - app.clock.now()).num_seconds() + 1;
+    app.clock.advance_seconds(delta_b);
+    blocker_b.rollback().await.expect("release payment lock B");
+
+    let (status, body) = replay_task.await.expect("prepare replay task");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "prepare replay crossing window_expires_at during lock wait must refuse: {body}"
+    );
+    assert_eq!(body["error"]["code"], json!("INVALID_STATE"));
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expired"),
+        "expected expired refusal: {body}"
+    );
+    assert!(
+        !body.to_string().contains(&leaked_reference),
+        "refused replay must not return expired client_reference: {body}"
+    );
+
+    // 3. `payment.prepare_locks` replay blocked specifically on the second row
+    //    lock (`payment_locks_correlations ... FOR UPDATE`) after `payments`
+    //    has already been acquired, proving `clock.now()` runs after BOTH row
+    //    locks.
+    let seller_c = new_actor(&app).await;
+    let buyer_c = new_actor(&app).await;
+    let order_c = create_pending_locks_order(&app, &seller_c, &buyer_c).await;
+    let (status, prep_c) = execute(
+        &app,
+        &buyer_c.token,
+        &common::prepare_locks_command(&order_c.payment_id, 154),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prepare C: {prep_c}");
+    let leaked_reference_c = prep_c["result"]["client_reference"]
+        .as_str()
+        .expect("client reference C")
+        .to_string();
+    let window_c: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT window_expires_at FROM payment_locks_correlations WHERE payment_id = $1::uuid",
+    )
+    .bind(&order_c.payment_id)
+    .fetch_one(&pool)
+    .await
+    .expect("window_expires_at C");
+
+    let mut blocker_c = pool.begin().await.expect("blocker tx C");
+    let _: Uuid = sqlx::query_scalar(
+        "SELECT id FROM payment_locks_correlations WHERE payment_id = $1::uuid FOR UPDATE",
+    )
+    .bind(&order_c.payment_id)
+    .fetch_one(&mut *blocker_c)
+    .await
+    .expect("lock correlation C");
+
+    let router_c = app.router.clone();
+    let token_c = buyer_c.token.clone();
+    let replay_cmd_c = common::prepare_locks_command(&order_c.payment_id, 155);
+    let replay_task_c = tokio::spawn(async move {
+        send(
+            router_c,
+            "POST",
+            "/v1/commands",
+            Some(&token_c),
+            &replay_cmd_c,
+        )
+        .await
+    });
+
+    wait_for_locks_db_waiter(&pool).await;
+    let delta_c = (window_c - app.clock.now()).num_seconds() + 1;
+    app.clock.advance_seconds(delta_c);
+    blocker_c
+        .rollback()
+        .await
+        .expect("release correlation lock C");
+
+    let (status, body) = replay_task_c.await.expect("prepare replay task C");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "prepare replay crossing window_expires_at during correlation lock wait must refuse: {body}"
+    );
+    assert_eq!(body["error"]["code"], json!("INVALID_STATE"));
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expired"),
+        "expected expired refusal: {body}"
+    );
+    assert!(
+        !body.to_string().contains(&leaked_reference_c),
+        "refused replay must not return expired client_reference: {body}"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn locks_late_completion_annual_cap_refusal_propagates_post_advisory_lock_timestamp(
+    pool: PgPool,
+) {
+    struct ShopLocksHomeserver {
+        inner: Arc<dyn HomeserverListingClient>,
+        seller_pubky: String,
+        shop: Value,
+    }
+
+    impl HomeserverListingClient for ShopLocksHomeserver {
+        fn fetch_listing<'a>(
+            &'a self,
+            seller_pubky: &'a str,
+            listing_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = HomeserverFetchOutcome> + Send + 'a>> {
+            self.inner.fetch_listing(seller_pubky, listing_id)
+        }
+
+        fn fetch_drop<'a>(
+            &'a self,
+            seller_pubky: &'a str,
+            drop_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = HomeserverFetchOutcome> + Send + 'a>> {
+            self.inner.fetch_drop(seller_pubky, drop_id)
+        }
+
+        fn fetch_content_lock<'a>(
+            &'a self,
+            creator_pubky: &'a str,
+            content_path: &'a str,
+        ) -> Pin<Box<dyn Future<Output = HomeserverFetchOutcome> + Send + 'a>> {
+            self.inner.fetch_content_lock(creator_pubky, content_path)
+        }
+
+        fn fetch_shop<'a>(
+            &'a self,
+            seller_pubky: &'a str,
+        ) -> Pin<Box<dyn Future<Output = HomeserverFetchOutcome> + Send + 'a>> {
+            let outcome = if seller_pubky == self.seller_pubky {
+                HomeserverFetchOutcome::Found(self.shop.clone())
+            } else {
+                HomeserverFetchOutcome::NotFound
+            };
+            Box::pin(async move { outcome })
+        }
+    }
+
+    let (mut app, fake) = test_app_with_locks(pool.clone()).await;
+    let seller = new_actor(&app).await;
+    let inner_hs = app
+        .state
+        .homeserver
+        .clone()
+        .expect("locks fixture installs homeserver");
+    let shop = json!({
+        "schemaVersion": 1,
+        "recordType": "shop",
+        "ownerPubky": seller.pubky,
+        "name": "Locks Cap Shop",
+        "sellerStatus": "private",
+        "location": { "countryCode": "DE" },
+    });
+    app = common::reconfigured(&app, |cfg| {
+        cfg.eu_fence_enabled = true;
+    });
+    app.state = app
+        .state
+        .clone()
+        .with_homeserver(Some(Arc::new(ShopLocksHomeserver {
+            inner: inner_hs,
+            seller_pubky: seller.pubky.clone(),
+            shop,
+        })));
+    app.router = build_router(app.state.clone());
+    let locks = app.state.locks.clone().expect("locks runtime");
+
+    let seed_eur = |now: chrono::DateTime<chrono::Utc>| {
+        let pool = pool.clone();
+        async move {
+            for (currency, rate) in [("EUR", "90000"), ("USD", "100000")] {
+                for back in 0..3_i64 {
+                    let accepted = now - chrono::Duration::seconds(60 * back);
+                    let bucket_ts = accepted.timestamp() - accepted.timestamp().rem_euclid(60);
+                    let bucket = chrono::DateTime::from_timestamp(bucket_ts, 0).expect("bucket");
+                    sqlx::query(
+                        "INSERT INTO fx_rate_samples \
+                         (currency, rate, fetched_at, accepted_at, sample_bucket, source) \
+                         VALUES ($1, $2::numeric, $3, $3, $4, 'blocktank') \
+                         ON CONFLICT DO NOTHING",
+                    )
+                    .bind(currency)
+                    .bind(rate)
+                    .bind(accepted)
+                    .bind(bucket)
+                    .execute(&pool)
+                    .await
+                    .expect("seed fx sample");
+                }
+            }
+        }
+    };
+    seed_eur(app.clock.now()).await;
+
+    // Register a Locks-enabled listing with plenty of stock for 29 cap-filling
+    // sales plus the 30th expired Locks order.
+    let mut reg = register_command(&seller.pubky, 100);
+    reg["payload"]["digital_lock"] = json!({
+        "policyUri": lock_resource_for(&seller.pubky),
+        "criterionId": "paykit",
+    });
+    as_digital_locks_listing(&mut reg);
+    let (status, body) = execute(&app, &seller.token, &reg).await;
+    assert_eq!(status, StatusCode::OK, "register: {body}");
+    let listing_agg = format!("listing:{}_boots_01", seller.pubky);
+
+    // Place and pay 15 sandbox sales (~1,850 EUR), then place orders 16 and 17
+    // while room remains under the 2,000 EUR annual amount limit.
+    for number in 1..=15_u64 {
+        let buyer = new_actor(&app).await;
+        let rev: i64 =
+            sqlx::query_scalar("SELECT server_revision FROM listings WHERE aggregate_id = $1")
+                .bind(&listing_agg)
+                .fetch_one(&pool)
+                .await
+                .expect("rev");
+        let mut checkout = as_digital_checkout(checkout_command_with_id(
+            &seller.pubky,
+            &common::indexed_command_id(0x9400, number),
+        ));
+        checkout["payload"]["lines"][0]["expected_revision"] = json!(rev);
+        checkout["payload"]["buyer_country"] = json!("DE");
+        let (status, body) = execute(&app, &buyer.token, &checkout).await;
+        assert_eq!(status, StatusCode::OK, "checkout {number}: {body}");
+        let payment_id = body["result"]["payments"][0]["id"]
+            .as_str()
+            .expect("payment id")
+            .to_string();
+        let (status, body) = execute(
+            &app,
+            &buyer.token,
+            &payment_command(&payment_id, 1, "confirmed", 1, 90_000 + number),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "pay {number}: {body}");
+    }
+
+    let place_one = |idx: u64| {
+        let app_ref = &app;
+        let seller_pubky = seller.pubky.clone();
+        let listing_agg = listing_agg.clone();
+        async move {
+            let buyer = new_actor(app_ref).await;
+            let rev: i64 =
+                sqlx::query_scalar("SELECT server_revision FROM listings WHERE aggregate_id = $1")
+                    .bind(&listing_agg)
+                    .fetch_one(&app_ref.pool)
+                    .await
+                    .expect("rev");
+            let mut checkout = as_digital_checkout(checkout_command_with_id(
+                &seller_pubky,
+                &common::indexed_command_id(0x9400, idx),
+            ));
+            checkout["payload"]["lines"][0]["expected_revision"] = json!(rev);
+            checkout["payload"]["buyer_country"] = json!("DE");
+            let (status, body) = execute(app_ref, &buyer.token, &checkout).await;
+            assert_eq!(status, StatusCode::OK, "checkout {idx}: {body}");
+            (
+                buyer,
+                PendingOrder {
+                    order_id: body["result"]["orders"][0]["id"]
+                        .as_str()
+                        .expect("order id")
+                        .to_string(),
+                    payment_id: body["result"]["payments"][0]["id"]
+                        .as_str()
+                        .expect("payment id")
+                        .to_string(),
+                },
+            )
+        }
+    };
+    let (buyer_16, order_16) = place_one(16).await;
+    let (buyer_30, order_30) = place_one(17).await;
+
+    // Prepare and register Locks on order 17 BEFORE order 16 confirms.
+    let (status, prep_body) = execute(
+        &app,
+        &buyer_30.token,
+        &common::prepare_locks_command(&order_30.payment_id, 90_030),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "prepare 17: {prep_body}");
+    let reference = prep_body["result"]["client_reference"]
+        .as_str()
+        .expect("client reference")
+        .to_string();
+    let (status, reg_body) = execute(
+        &app,
+        &buyer_30.token,
+        &register_locks_command(
+            &order_30.payment_id,
+            2,
+            TEST_BUNDLE_ID,
+            &lock_resource_for(&seller.pubky),
+            90_031,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register 17: {reg_body}");
+
+    // Confirm sale 16 so the seller crosses into the cap (order 17 would exceed
+    // the 2,000 EUR annual limit).
+    let (status, body) = execute(
+        &app,
+        &buyer_16.token,
+        &payment_command(&order_16.payment_id, 1, "confirmed", 1, 90_016),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pay 16: {body}");
+
+    // Expire the 30th order's payment window so a completed Locks bundle enters
+    // the late-money fork and returns LateMoneyOutcome::RefundRequired.
+    app.clock.advance_seconds(3_700);
+    seed_eur(app.clock.now()).await;
+    let expired = workers::expire_due_payment_windows(&app.state, app.clock.now())
+        .await
+        .expect("expire locks order");
+    assert_eq!(expired, 1);
+
+    fake.set_outcome(
+        TEST_BUNDLE_ID,
+        LocksLookupOutcome::Completed(Some(echoed_binding(&seller, &reference))),
+    );
+
+    // Hold the seller's advisory lock (seed 6381) while the Locks worker
+    // processes the late completion, advance the clock +300 s, then release.
+    let mut blocker_tx = pool.begin().await.expect("locks seller advisory lock tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 6381))")
+        .bind(&seller.pubky)
+        .execute(&mut *blocker_tx)
+        .await
+        .expect("acquire seller advisory lock");
+
+    let state_bg = app.state.clone();
+    let locks_bg = locks.clone();
+    let pre_lock_now = app.clock.now();
+    let worker_task = tokio::spawn(async move {
+        workers::verify_due_locks_lifecycles(&state_bg, &locks_bg, pre_lock_now)
+            .await
+            .expect("locks verification pass")
+    });
+
+    wait_for_locks_db_waiter(&pool).await;
+    app.clock.advance_seconds(300);
+    let post_lock_now = app.clock.now();
+    seed_eur(post_lock_now).await;
+    blocker_tx.rollback().await.expect("release advisory lock");
+
+    assert_eq!(worker_task.await.expect("worker task joins"), 1);
+    let (p_state, review_reason): (String, Option<String>) =
+        sqlx::query_as("SELECT state, review_reason FROM payments WHERE id = $1::uuid")
+            .bind(&order_30.payment_id)
+            .fetch_one(&pool)
+            .await
+            .expect("payment 30");
+    assert_eq!(p_state, "manual_review");
+    assert_eq!(review_reason.as_deref(), Some("refund_required"));
+    let event_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT occurred_at FROM events \
+         WHERE aggregate_id = $1 AND kind = 'payment.manual_review' \
+         ORDER BY occurred_at DESC LIMIT 1",
+    )
+    .bind(format!("payment:{}", order_30.payment_id))
+    .fetch_one(&pool)
+    .await
+    .expect("locks manual_review event");
+    let (v_state, completed_at, updated_at): (
+        String,
+        Option<chrono::DateTime<chrono::Utc>>,
+        chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+        "SELECT verification_state, completed_at, updated_at \
+         FROM payment_locks_correlations WHERE payment_id = $1::uuid",
+    )
+    .bind(&order_30.payment_id)
+    .fetch_one(&pool)
+    .await
+    .expect("correlation 30");
+    assert_eq!(v_state, "completed");
+    assert_eq!(event_at, post_lock_now);
+    assert_eq!(
+        completed_at,
+        Some(post_lock_now),
+        "correlation completed_at must match post-advisory-lock refund_required timestamp"
+    );
+    assert_eq!(
+        updated_at, post_lock_now,
+        "correlation updated_at must match post-advisory-lock refund_required timestamp"
+    );
+}

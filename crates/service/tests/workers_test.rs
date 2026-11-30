@@ -409,3 +409,122 @@ async fn worker_delivers_offer_and_auction_notifications(pool: PgPool) {
         ]
     );
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn worker_close_due_auctions_blocked_on_reserve_lock_derives_full_post_lock_hold_window(
+    pool: PgPool,
+) {
+    let app = test_app(pool.clone()).await;
+    let seller = new_actor(&app).await;
+    let bidder = new_actor(&app).await;
+
+    let (status, body) = execute(
+        &app,
+        &seller.token,
+        &register_auction_command(&seller.pubky),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register auction: {body}");
+    let (status, body) = execute(
+        &app,
+        &bidder.token,
+        &place_bid_command(&seller.pubky, 10, 15_000, 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "place bid: {body}");
+    let runner_up = new_actor(&app).await;
+    let (status, body) = execute(
+        &app,
+        &runner_up.token,
+        &place_bid_command(&seller.pubky, 11, 12_000, 2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "runner-up bid: {body}");
+
+    // Advance past auction ends_at (600 s) so close_due_auctions selects it.
+    app.clock.advance_seconds(11 * 60);
+    let listing_id = listing_aggregate(&seller.pubky);
+
+    // Hold FOR UPDATE on listing_auction_reserves so close_one_due_auction
+    // acquires `listings FOR UPDATE SKIP LOCKED` and then blocks inside
+    // `close_locked_auction` on `fetch_auction_reserve_for_update`.
+    let mut blocker_tx = pool.begin().await.expect("reserve lock blocker tx");
+    let _: String = sqlx::query_scalar(
+        "SELECT listing_aggregate_id FROM listing_auction_reserves \
+         WHERE listing_aggregate_id = $1 FOR UPDATE",
+    )
+    .bind(&listing_id)
+    .fetch_one(&mut *blocker_tx)
+    .await
+    .expect("lock listing_auction_reserves row");
+
+    let pool_bg = pool.clone();
+    let clock_bg = app.state.clock.clone();
+    let close_task = tokio::spawn(async move {
+        workers::close_due_auctions(&pool_bg, None, clock_bg.as_ref()).await
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() \
+               AND pid <> pg_backend_pid() \
+               AND state = 'active' \
+               AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("query pg_stat_activity");
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for close_due_auctions to block on auction_reserves lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Advance across more than an entire 30-minute winner hold window while
+    // blocked on the reserve lock, then release the lock.
+    app.clock.advance_seconds(1_800 + 120);
+    let post_lock_now = app.clock.now();
+    blocker_tx.rollback().await.expect("release reserve lock");
+
+    let summary = close_task
+        .await
+        .expect("close task joins")
+        .expect("close_due_auctions succeeds");
+    assert_eq!(summary.closed, 1);
+    assert_eq!(summary.failed, 0);
+
+    let expected_expiry = post_lock_now + chrono::Duration::seconds(1_800);
+    let reservation_expires_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT expires_at FROM reservations \
+         WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active'",
+    )
+    .bind(&listing_id)
+    .bind(&bidder.pubky)
+    .fetch_one(&pool)
+    .await
+    .expect("winner reservation");
+    let order_hold_expires_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT hold_expires_at FROM orders \
+         WHERE auction_aggregate_id = $1 AND buyer_pubky = $2",
+    )
+    .bind(&listing_id)
+    .bind(&bidder.pubky)
+    .fetch_one(&pool)
+    .await
+    .expect("winner order");
+    assert_eq!(
+        reservation_expires_at, expected_expiry,
+        "winner reservation must receive a full 30-minute window from post-lock time"
+    );
+    assert_eq!(
+        order_hold_expires_at,
+        Some(expected_expiry),
+        "winner order hold_expires_at must match post-lock reservation deadline"
+    );
+}

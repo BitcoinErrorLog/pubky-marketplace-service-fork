@@ -287,6 +287,15 @@ pub async fn confirm_bitcoin_payment(
     Path(order_id): Path<Uuid>,
     body: Option<Json<ConfirmBitcoinPaymentBody>>,
 ) -> Response {
+    Box::pin(confirm_bitcoin_payment_inner(state, actor, order_id, body)).await
+}
+
+async fn confirm_bitcoin_payment_inner(
+    state: AppState,
+    actor: Actor,
+    order_id: Uuid,
+    body: Option<Json<ConfirmBitcoinPaymentBody>>,
+) -> Response {
     let body = body
         .map(|body| body.0)
         .unwrap_or(ConfirmBitcoinPaymentBody {
@@ -386,7 +395,8 @@ pub async fn confirm_bitcoin_payment(
         order: confirmed_order,
         txid: confirmed_txid,
         amount_sats: confirmed_amount_sats,
-    } = match confirm_awaiting_payment(
+        confirmed_at,
+    } = match Box::pin(confirm_awaiting_payment(
         &mut tx,
         &actor.0,
         order_id,
@@ -396,7 +406,7 @@ pub async fn confirm_bitcoin_payment(
         None,
         state.confirm_keys(),
         now,
-    )
+    ))
     .await
     {
         Ok(confirmed) => confirmed,
@@ -419,7 +429,7 @@ pub async fn confirm_bitcoin_payment(
             &mut tx,
             confirmed_order,
             &actor.0,
-            now,
+            confirmed_at,
         )
         .await
         {
@@ -442,7 +452,7 @@ pub async fn confirm_bitcoin_payment(
                 "confirmation": {
                     "order_id": order_id,
                     "confirmed_by_pubky": actor.0,
-                    "confirmed_at": format_timestamp(now),
+                    "confirmed_at": format_timestamp(confirmed_at),
                     "confirmed_txid": confirmed_txid,
                     "confirmed_amount_sats": confirmed_amount_sats,
                     "confirmed_reason": body.reason,
@@ -536,6 +546,7 @@ pub(crate) struct ConfirmedPayment {
     pub order: OrderRow,
     pub txid: Option<String>,
     pub amount_sats: Option<i64>,
+    pub confirmed_at: DateTime<Utc>,
 }
 
 /// Why a seller confirmation changed nothing.
@@ -612,6 +623,7 @@ pub(crate) async fn confirm_awaiting_payment(
             &"payment row missing for order",
         ));
     };
+    let now = keys.clock.map_or(now, |clock| now.max(clock.now()));
     // (3) The decision: one conditional UPDATE predicated on the state.
     // Zero rows means the order was never in it or the reaper won — the
     // same named error either way (A8: first committer wins, the loser
@@ -632,21 +644,12 @@ pub(crate) async fn confirm_awaiting_payment(
     if !won {
         return Err(Failure::NotAwaiting);
     }
-    let payment_cas: Option<(i64,)> = sqlx::query_as(
-        "UPDATE payments SET state = 'confirmed', revision = revision + 1, updated_at = $2 \
-         WHERE id = $1 AND state = 'awaiting_entitlement' RETURNING revision",
-    )
-    .bind(payment.id)
-    .bind(now)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|error| Failure::internal("payment confirmation", &error))?;
-    let Some((payment_revision,)) = payment_cas else {
+    if payment.state != "awaiting_entitlement" {
         return Err(Failure::internal(
             "payment confirmation",
             &"payment left awaiting_entitlement mid-confirm",
         ));
-    };
+    }
     sqlx::query(
         "UPDATE orders SET paykit_observed_sats = COALESCE(\
              paykit_observed_sats, (paykit_observation->>'observed_sats')::bigint) \
@@ -656,19 +659,79 @@ pub(crate) async fn confirm_awaiting_payment(
     .execute(&mut **tx)
     .await
     .map_err(|error| Failure::internal("freeze observed payment", &error))?;
+    // When an auction order entered `awaiting_seller_confirmation` in-window,
+    // `expiry.rs` preserves its winning reservation until the reaper moves it
+    // to `manual_review`. Winning the first-committer CAS above authorizes
+    // confirming that preserved hold even if confirmation arrives in the
+    // pre-reaper gap after the 24-hour deadline, matching `apply_paid_effects`
+    // and keeping canonical lock order (seller advisory lock before
+    // `reservations FOR UPDATE`).
+    if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+        crate::region_fence::lock_seller_for_payment(tx, keys.fence, &order.seller_pubky)
+            .await
+            .map_err(|error| Failure::internal("seller lock", &error))?;
+        let locked: Option<(Uuid,)> = if let Some(res_id) =
+            crate::handlers::auction_reservation_id(&mut **tx, order.id)
+                .await
+                .map_err(|error| Failure::internal("reservation id lookup", &error))?
+        {
+            sqlx::query_as(
+                "SELECT id FROM reservations \
+                     WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                       AND status = 'active' FOR UPDATE",
+            )
+            .bind(res_id)
+            .bind(auction_aggregate_id)
+            .bind(&order.buyer_pubky)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|error| Failure::internal("reservation lock", &error))?
+        } else {
+            None
+        };
+        if let Some((res_id,)) = locked {
+            let refresh_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
+            sqlx::query(
+                "UPDATE reservations SET expires_at = GREATEST(expires_at, $2), \
+                 updated_at = $3 WHERE id = $1 AND status = 'active'",
+            )
+            .bind(res_id)
+            .bind(refresh_now + chrono::Duration::hours(1))
+            .bind(refresh_now)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| Failure::internal("reservation refresh", &error))?;
+        }
+    }
     // The fulfilment effects: paid, receipt exactly once, hold consumed.
-    let (confirmed_order, _receipt, receipt_event_id) = crate::handlers::payment::confirm_order(
-        tx,
-        seller_pubky,
-        order_id,
-        &payment,
-        order.clone(),
-        keys,
-        now,
+    let (confirmed_order, _receipt, receipt_event_id, confirm_now) =
+        Box::pin(crate::handlers::payment::confirm_order(
+            tx,
+            seller_pubky,
+            order_id,
+            &payment,
+            order.clone(),
+            keys,
+            now,
+        ))
+        .await
+        .map_err(|error| Failure::internal("confirmation effects", &error))?
+        .map_err(Failure::Effects)?;
+    let payment_cas: Option<(i64,)> = sqlx::query_as(
+        "UPDATE payments SET state = 'confirmed', revision = revision + 1, updated_at = $2 \
+         WHERE id = $1 AND state = 'awaiting_entitlement' RETURNING revision",
     )
+    .bind(payment.id)
+    .bind(confirm_now)
+    .fetch_optional(&mut **tx)
     .await
-    .map_err(|error| Failure::internal("confirmation effects", &error))?
-    .map_err(Failure::Effects)?;
+    .map_err(|error| Failure::internal("payment confirmation", &error))?;
+    let Some((payment_revision,)) = payment_cas else {
+        return Err(Failure::internal(
+            "payment confirmation",
+            &"payment left awaiting_entitlement mid-confirm",
+        ));
+    };
     let payment_event_id = insert_event(
         tx,
         order_id,
@@ -676,7 +739,7 @@ pub(crate) async fn confirm_awaiting_payment(
         payment_revision,
         seller_pubky,
         "payment.confirmed",
-        now,
+        confirm_now,
     )
     .await
     .map_err(|error| Failure::internal("payment event", &error))?;
@@ -688,13 +751,13 @@ pub(crate) async fn confirm_awaiting_payment(
         seller_pubky,
         &ids::order_aggregate_id(order_id),
         None,
-        now,
+        confirm_now,
     )
     .await
     .map_err(|error| Failure::internal("confirmation notification", &error))?;
     // The audit row: observation-derived facts, the basis, the frozen
-    // observation and any wallet Receipt. Inserted in the SAME transaction —
-    // an unauthorised or losing call leaves no audit row behind.
+    // observation and any wallet Receipt. Inserted in the SAME transaction,
+    // so an unauthorised or losing call leaves no audit row behind.
     let txid = observation["txid"].as_str().map(str::to_owned);
     let amount_sats = observation["observed_sats"].as_i64();
     let basis = if wallet_receipt.is_some() {
@@ -712,7 +775,7 @@ pub(crate) async fn confirm_awaiting_payment(
     .bind(order_id)
     .bind(payment.id)
     .bind(seller_pubky)
-    .bind(now)
+    .bind(confirm_now)
     .bind(&txid)
     .bind(amount_sats)
     .bind(reason)
@@ -731,7 +794,7 @@ pub(crate) async fn confirm_awaiting_payment(
         payment.id,
         payment_event_id,
         "paid_manually",
-        now,
+        confirm_now,
     )
     .await
     .map_err(|error| match error {
@@ -743,6 +806,7 @@ pub(crate) async fn confirm_awaiting_payment(
         order: confirmed_order,
         txid,
         amount_sats,
+        confirmed_at: confirm_now,
     })
 }
 
@@ -887,6 +951,19 @@ pub async fn resolve_bitcoin_payment(
     Path(order_id): Path<Uuid>,
     headers: HeaderMap,
     Json(body): Json<ResolveBitcoinPaymentBody>,
+) -> Response {
+    Box::pin(resolve_bitcoin_payment_inner(
+        state, actor, order_id, headers, body,
+    ))
+    .await
+}
+
+async fn resolve_bitcoin_payment_inner(
+    state: AppState,
+    actor: Actor,
+    order_id: Uuid,
+    headers: HeaderMap,
+    body: ResolveBitcoinPaymentBody,
 ) -> Response {
     // Idempotency-Key is a UUID stored as `resolution_id`.
     let resolution_id = headers
@@ -1143,7 +1220,11 @@ pub async fn resolve_bitcoin_payment(
         request_hash: &request_hash,
         event_actor: &actor.0,
     };
-    match apply_manual_review_resolution(&state, order_id, &input, now).await {
+    match Box::pin(apply_manual_review_resolution(
+        &state, order_id, &input, now,
+    ))
+    .await
+    {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(ResolutionFailure::AlreadyResolved) => audited_resolve_refusal(
             &state,
@@ -1275,6 +1356,23 @@ pub(crate) async fn apply_manual_review_resolution(
         "paid" | "refunded" => "confirmed",
         _ => "expired",
     };
+
+    // Outcome effects (the frozen entry x outcome matrix). Evaluated before
+    // stamping the payment row and `payment.confirmed` event so every written
+    // timestamp matches the post-advisory-lock policy window. Any failure
+    // rolls the whole transaction back cleanly.
+    let (updated_order, resolved_now) = match Box::pin(apply_outcome_effects(
+        &mut tx, state, &order, &payment, input, now,
+    ))
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            let _ = tx.rollback().await;
+            return Err(failure);
+        }
+    };
+
     // The decision: exactly one UPDATE may pass this predicate, ever.
     let cas: Option<(i64,)> = sqlx::query_as(
         "UPDATE payments SET state = $2, revision = revision + 1, \
@@ -1289,7 +1387,7 @@ pub(crate) async fn apply_manual_review_resolution(
     .bind(input.resolution_id)
     .bind(input.outcome)
     .bind(input.basis)
-    .bind(now)
+    .bind(resolved_now)
     .bind(input.resolved_by)
     .bind(input.refund_reference)
     .fetch_optional(&mut *tx)
@@ -1299,17 +1397,6 @@ pub(crate) async fn apply_manual_review_resolution(
         let _ = tx.rollback().await;
         return Err(ResolutionFailure::AlreadyResolved);
     };
-
-    // Outcome effects (the frozen entry×outcome matrix). Any failure rolls
-    // the CAS back with the rest — nothing partial commits.
-    let updated_order =
-        match apply_outcome_effects(&mut tx, state, &order, &payment, input, now).await {
-            Ok(order) => order,
-            Err(failure) => {
-                let _ = tx.rollback().await;
-                return Err(failure);
-            }
-        };
 
     // The payment event: `payment.confirmed` for paid (the unique index
     // enforces once); `payment.resolved` for refunded and abandoned.
@@ -1325,7 +1412,7 @@ pub(crate) async fn apply_manual_review_resolution(
         payment_revision,
         input.event_actor,
         event_kind,
-        now,
+        resolved_now,
     )
     .await
     .map_err(|e| ResolutionFailure::Internal("payment event".into(), e.to_string()))?;
@@ -1342,13 +1429,13 @@ pub(crate) async fn apply_manual_review_resolution(
         input.event_actor,
         &ids::order_aggregate_id(order_id),
         None,
-        now,
+        resolved_now,
     )
     .await
     .map_err(|e| ResolutionFailure::Internal("resolution notification".into(), e.to_string()))?;
 
     // The immutable observed-payment snapshot: what the refund amount
-    // derives from — server-stored facts, never the request body.
+    // derives from (server-stored facts, never the request body).
     let snapshot = json!({
         "observation": updated_order.paykit_observation,
         "payment_amount_minor": payment.amount_minor,
@@ -1365,7 +1452,7 @@ pub(crate) async fn apply_manual_review_resolution(
             "resolution_id": input.resolution_id,
             "outcome": input.outcome,
             "basis": input.basis,
-            "resolved_at": format_timestamp(now),
+            "resolved_at": format_timestamp(resolved_now),
             "resolved_by_pubky": input.resolved_by,
         },
     });
@@ -1381,7 +1468,7 @@ pub(crate) async fn apply_manual_review_resolution(
     .bind(input.resolution_id)
     .bind(input.outcome)
     .bind(input.basis)
-    .bind(now)
+    .bind(resolved_now)
     .bind(input.resolved_by)
     .bind(input.reason)
     .bind(input.refund_reference)
@@ -1404,7 +1491,7 @@ pub(crate) async fn apply_manual_review_resolution(
         payment.id,
         payment_event_id,
         paykit_resolution,
-        now,
+        resolved_now,
     )
     .await?;
 
@@ -1423,16 +1510,20 @@ async fn apply_outcome_effects(
     payment: &PaymentRow,
     input: &ResolutionInput<'_>,
     now: DateTime<Utc>,
-) -> Result<OrderRow, ResolutionFailure> {
+) -> Result<(OrderRow, DateTime<Utc>), ResolutionFailure> {
     match input.outcome {
         "paid" => {
             // The EU seller limits (legal launch plan C4, annual limit and re-confirmation): a seller
             // cannot resolve into `paid` a payment that would cross it; the
             // funds go back. Checked first so the per-seller counter lock
             // stays ahead of the listing locks the paid effects take.
-            if let Some(modes) = state.config.region_policy().fence_modes() {
-                match crate::region_fence::recheck_at_payment(tx, modes, order.id, now).await {
-                    Ok(()) => {}
+            let fence_now = if let Some(modes) = state.config.region_policy().fence_modes() {
+                match crate::region_fence::recheck_at_payment(tx, modes, order.id, || {
+                    now.max(state.clock.now())
+                })
+                .await
+                {
+                    Ok(fence_now) => fence_now,
                     Err(failure) if crate::region_fence::is_limit_at_payment(&failure) => {
                         return Err(ResolutionFailure::RefundRequired);
                     }
@@ -1443,18 +1534,33 @@ async fn apply_outcome_effects(
                         ));
                     }
                 }
-            }
-            apply_paid_effects(tx, state, order, payment, input, now).await
+            } else {
+                now.max(state.clock.now())
+            };
+            Box::pin(apply_paid_effects(
+                tx, state, order, payment, input, fence_now,
+            ))
+            .await
         }
-        "refunded" => apply_refunded_effects(tx, order, payment, input, now).await,
-        _ => apply_abandoned_effects(tx, order, input, now).await,
+        "refunded" => {
+            Box::pin(apply_refunded_effects(tx, order, payment, input, || {
+                now.max(state.clock.now())
+            }))
+            .await
+        }
+        _ => {
+            Box::pin(apply_abandoned_effects(tx, order, input, || {
+                now.max(state.clock.now())
+            }))
+            .await
+        }
     }
 }
 
 /// `paid`: payment confirmed with the existing confirmation effects. A
 /// held order consumes its hold; a late-settled order (cancelled, stock
 /// released) reacquires the same SKU quantity in lock order or fails with
-/// `stock_unavailable` — the marketplace never invents inventory.
+/// `stock_unavailable`: the marketplace never invents inventory.
 async fn apply_paid_effects(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
@@ -1462,18 +1568,65 @@ async fn apply_paid_effects(
     payment: &PaymentRow,
     input: &ResolutionInput<'_>,
     now: DateTime<Utc>,
-) -> Result<OrderRow, ResolutionFailure> {
+) -> Result<(OrderRow, DateTime<Utc>), ResolutionFailure> {
+    let sample_now = || state.clock.now().max(now);
     match order.state.as_str() {
         "pending_payment" => {
-            // Verify hold presence; if absent, atomically reacquire.
+            // Verify hold presence; if absent, atomically reacquire. If an
+            // auction order's winning reservation was preserved while the
+            // payment waited in manual review (`expiry.rs`), lock it and
+            // refresh its expiry window using post-lock time so
+            // `confirm_order`'s strict post-lock expiry check permits this
+            // explicit seller resolution.
             if !hold_present(tx, order).await? {
-                reacquire_hold(tx, order, now).await?;
+                Box::pin(reacquire_hold(tx, order, sample_now)).await?;
+            } else if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+                let locked: Option<(Uuid,)> = if let Some(res_id) =
+                    crate::handlers::auction_reservation_id(&mut **tx, order.id)
+                        .await
+                        .map_err(|e| {
+                            ResolutionFailure::Internal(
+                                "reservation id lookup".into(),
+                                e.to_string(),
+                            )
+                        })? {
+                    sqlx::query_as(
+                        "SELECT id FROM reservations \
+                         WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                           AND status = 'active' FOR UPDATE",
+                    )
+                    .bind(res_id)
+                    .bind(auction_aggregate_id)
+                    .bind(&order.buyer_pubky)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(|e| {
+                        ResolutionFailure::Internal("reservation lock".into(), e.to_string())
+                    })?
+                } else {
+                    None
+                };
+                if let Some((res_id,)) = locked {
+                    let refresh_now = sample_now();
+                    sqlx::query(
+                        "UPDATE reservations SET expires_at = GREATEST(expires_at, $2), \
+                         updated_at = $3 WHERE id = $1 AND status = 'active'",
+                    )
+                    .bind(res_id)
+                    .bind(refresh_now + chrono::Duration::hours(1))
+                    .bind(refresh_now)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| {
+                        ResolutionFailure::Internal("reservation refresh".into(), e.to_string())
+                    })?;
+                }
             }
         }
         "cancelled" => {
             // Late settlement after hold expiry / late first observation:
-            // reacquire, then the `cancelled -> paid` resolution edge.
-            reacquire_hold(tx, order, now).await?;
+            // reacquire, then transition from cancelled to paid.
+            Box::pin(reacquire_hold(tx, order, sample_now)).await?;
         }
         _ => {
             return Err(ResolutionFailure::Internal(
@@ -1486,7 +1639,7 @@ async fn apply_paid_effects(
         .await
         .map_err(|e| ResolutionFailure::Internal("order re-read".into(), e.to_string()))?
         .expect("order locked above");
-    match crate::handlers::payment::confirm_order(
+    match Box::pin(crate::handlers::payment::confirm_order(
         tx,
         input.event_actor,
         input.resolution_id,
@@ -1494,11 +1647,11 @@ async fn apply_paid_effects(
         order_for_confirm,
         state.confirm_keys(),
         now,
-    )
+    ))
     .await
     .map_err(|e| ResolutionFailure::Internal("confirmation effects".into(), e.to_string()))?
     {
-        Ok((order, _receipt, _event)) => Ok(order),
+        Ok((order, _receipt, _event, confirm_now)) => Ok((order, confirm_now)),
         Err(failure) => {
             if crate::region_fence::is_limit_at_payment(&failure) {
                 Err(ResolutionFailure::RefundRequired)
@@ -1523,10 +1676,20 @@ async fn hold_present(
     order: &OrderRow,
 ) -> Result<bool, ResolutionFailure> {
     if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+        let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id)
+            .await
+            .map_err(|e| {
+                ResolutionFailure::Internal("reservation id lookup".into(), e.to_string())
+            })?
+        else {
+            return Ok(false);
+        };
         let active: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM reservations \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active')",
+             WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+               AND status = 'active')",
         )
+        .bind(res_id)
         .bind(auction_aggregate_id)
         .bind(&order.buyer_pubky)
         .fetch_one(&mut **tx)
@@ -1538,19 +1701,50 @@ async fn hold_present(
     }
 }
 
-/// Atomically reacquires the order's inventory in the normal lock order
-/// (drop row, then listing rows), for the late-settlement `paid` branch.
-/// Failure is always `stock_unavailable`: sold-out, drop-exhausted, and
-/// auction-lapsed cases all land on the same named error, as does a listing
-/// the seller deleted, or re-created after this order was placed.
+/// Atomically reacquires the order's inventory in the canonical lock order
+/// (reservations, drop row and bindings, listing rows, variant inventory rows),
+/// for the late-settlement `paid` branch. Failure is always `stock_unavailable`:
+/// sold-out, drop-exhausted, and auction-lapsed cases all land on the same
+/// named error, as does a listing the seller deleted, or re-created after this
+/// order was placed.
 pub(crate) async fn reacquire_hold(
     tx: &mut Transaction<'_, Postgres>,
     order: &OrderRow,
-    now: DateTime<Utc>,
+    sample_now: impl Fn() -> DateTime<Utc>,
 ) -> Result<(), ResolutionFailure> {
-    // Drop-stamped orders re-debit their drop first (drop lock before
-    // listing locks, the shared order).
-    if let Some(drop_aggregate_id) = &order.drop_aggregate_id {
+    let locked_auction_reservation_id: Option<Uuid> =
+        if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+            let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id)
+                .await
+                .map_err(|e| {
+                    ResolutionFailure::Internal("reservation id lookup".into(), e.to_string())
+                })?
+            else {
+                return Err(ResolutionFailure::StockUnavailable);
+            };
+            let locked: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT id FROM reservations \
+                 WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                   AND status IN ('expired', 'released') FOR UPDATE",
+            )
+            .bind(res_id)
+            .bind(auction_aggregate_id)
+            .bind(&order.buyer_pubky)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| {
+                ResolutionFailure::Internal("reservation reacquire lock".into(), e.to_string())
+            })?;
+            let Some((res_id,)) = locked else {
+                return Err(ResolutionFailure::StockUnavailable);
+            };
+            Some(res_id)
+        } else {
+            None
+        };
+
+    // Drop-stamped orders lock their drop and bindings before listing rows.
+    let locked_drop = if let Some(drop_aggregate_id) = &order.drop_aggregate_id {
         let units: i64 = order
             .lines
             .as_array()
@@ -1570,6 +1764,28 @@ pub(crate) async fn reacquire_hold(
         crate::handlers::drops::lock_listing_bindings(tx, drop_aggregate_id)
             .await
             .map_err(|e| ResolutionFailure::Internal("drop binding lock".into(), e.to_string()))?;
+        Some((drop_aggregate_id.as_str(), drop, units))
+    } else {
+        None
+    };
+
+    // Lock all listing and variant rows in ascending `aggregate_id` order
+    // before sampling post-lock time and applying any updates.
+    let mut listing_ids: Vec<&str> = crate::handlers::order_line_listings(order).collect();
+    listing_ids.sort_unstable();
+    listing_ids.dedup();
+    crate::handlers::lock_listings_in_order(tx, listing_ids.iter().copied())
+        .await
+        .map_err(|e| ResolutionFailure::Internal("listing locks".into(), e.to_string()))?;
+    for aggregate_id in &listing_ids {
+        let _ = crate::variant_stock::lock_rows(tx, aggregate_id)
+            .await
+            .map_err(|e| ResolutionFailure::Internal("variant rows".into(), e.to_string()))?;
+    }
+
+    let now = sample_now();
+
+    if let Some((drop_aggregate_id, drop, units)) = locked_drop {
         crate::handlers::drops::apply_time_transitions(tx, drop, inputless_command_id(), now)
             .await
             .map_err(|e| ResolutionFailure::Internal("drop transition".into(), e.to_string()))?;
@@ -1599,16 +1815,16 @@ pub(crate) async fn reacquire_hold(
         .map_err(|e| ResolutionFailure::Internal("drop counter".into(), e.to_string()))?;
     }
 
-    if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+    if let Some(res_id) = locked_auction_reservation_id {
         // Reacquire the lapsed/expired winning reservation and restore its
         // listing quantities; confirm_order then converts it.
         let reacquired = sqlx::query(
-            "UPDATE reservations SET status = 'active', expires_at = $3, updated_at = $3 \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status IN ('expired', 'released')",
+            "UPDATE reservations SET status = 'active', expires_at = $2, updated_at = $3 \
+             WHERE id = $1 AND status IN ('expired', 'released')",
         )
-        .bind(auction_aggregate_id)
-        .bind(&order.buyer_pubky)
+        .bind(res_id)
         .bind(now + chrono::Duration::hours(1))
+        .bind(now)
         .execute(&mut **tx)
         .await
         .map_err(|e| ResolutionFailure::Internal("reservation reacquire".into(), e.to_string()))?;
@@ -1621,9 +1837,6 @@ pub(crate) async fn reacquire_hold(
     // covers the auction listing, whose quantities the reservation expiry
     // returned). The listing state follows the same rule as the ordinary
     // hold acquisition: fully reserved means `reserved`.
-    crate::handlers::lock_listings_in_order(tx, crate::handlers::order_line_listings(order))
-        .await
-        .map_err(|e| ResolutionFailure::Internal("listing locks".into(), e.to_string()))?;
     let lines = order.lines.as_array().expect("order lines are an array");
     for line in lines {
         let aggregate_id = line["listing_aggregate_id"]
@@ -1693,12 +1906,36 @@ pub const REFUND_REQUIRED_PAID_MESSAGE: &str =
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LateMoneyOutcome {
-    Completed,
-    RefundRequired,
-    HeldLateSettlement,
+    CompletedOrder {
+        processed_at: DateTime<Utc>,
+    },
+    RefundRequired {
+        processed_at: DateTime<Utc>,
+    },
+    HeldLateSettlement {
+        processed_at: DateTime<Utc>,
+    },
     /// A free unit on a seller-confirmed order: the seller resolves it.
-    SellerReview,
-    AmountMismatch,
+    SellerReview {
+        processed_at: DateTime<Utc>,
+    },
+    AmountMismatch {
+        processed_at: DateTime<Utc>,
+    },
+}
+
+impl LateMoneyOutcome {
+    /// Authoritative post-lock timestamp at which this late-money outcome was
+    /// evaluated and persisted.
+    pub(crate) fn processed_at(self) -> DateTime<Utc> {
+        match self {
+            Self::CompletedOrder { processed_at }
+            | Self::RefundRequired { processed_at }
+            | Self::HeldLateSettlement { processed_at }
+            | Self::SellerReview { processed_at }
+            | Self::AmountMismatch { processed_at } => processed_at,
+        }
+    }
 }
 
 /// Whether a still-payable auction order lost its winning reservation to the
@@ -1717,16 +1954,101 @@ pub(crate) async fn auction_hold_lapsed(
     if order.state != "pending_payment" {
         return Ok(false);
     }
+    let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id).await? else {
+        return Ok(false);
+    };
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM reservations \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'expired') \
-         AND NOT EXISTS (SELECT 1 FROM reservations \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active')",
+         WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+           AND status = 'expired')",
     )
+    .bind(res_id)
     .bind(auction_aggregate_id)
     .bind(&order.buyer_pubky)
     .fetch_one(&mut **tx)
     .await
+}
+
+/// Materializes an overdue (expired-but-unswept or lock-crossing) winning
+/// auction reservation in canonical lock order (seller advisory lock,
+/// reservations, drops and drop_purchases, listings, variant inventory),
+/// returning `Ok(true)` whenever the auction hold has lapsed (either already
+/// swept by `expiry::expire_due_reservations` or expired right here) so
+/// verified real money follows the exact same `apply_late_money` path as when
+/// the background sweep ran earlier.
+///
+/// Returns `Ok(false)` for non-auction orders, orders outside
+/// `pending_payment` / `cancelled`, or auction orders whose active winning
+/// reservation is still live on post-lock server time.
+pub(crate) async fn materialize_lapsed_auction_hold(
+    tx: &mut Transaction<'_, Postgres>,
+    keys: crate::ConfirmKeys<'_>,
+    order: &OrderRow,
+    sample_now: impl Fn() -> DateTime<Utc>,
+) -> Result<bool, ResolutionFailure> {
+    let Some(auction_aggregate_id) = &order.auction_aggregate_id else {
+        return Ok(false);
+    };
+    if !matches!(order.state.as_str(), "pending_payment" | "cancelled") {
+        return Ok(false);
+    }
+    crate::region_fence::lock_seller_for_payment(tx, keys.fence, &order.seller_pubky)
+        .await
+        .map_err(|e| ResolutionFailure::Internal("seller lock".into(), e.to_string()))?;
+    let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id)
+        .await
+        .map_err(|e| ResolutionFailure::Internal("reservation id lookup".into(), e.to_string()))?
+    else {
+        return Ok(false);
+    };
+    let active: Option<LockedAuctionReservation> = sqlx::query_as(
+        "SELECT id, listing_aggregate_id, buyer_pubky, quantity, drop_aggregate_id, \
+                variant_id, expires_at \
+         FROM reservations \
+         WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+           AND status = 'active' FOR UPDATE",
+    )
+    .bind(res_id)
+    .bind(auction_aggregate_id)
+    .bind(&order.buyer_pubky)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| ResolutionFailure::Internal("reservation lock".into(), e.to_string()))?;
+    let post_res_now = sample_now();
+    if let Some(res) = active {
+        if res.expires_at > post_res_now {
+            return Ok(false);
+        }
+        if let Some(drop_id) = &res.drop_aggregate_id {
+            let _ = crate::handlers::drops::fetch_drop_for_update(tx, drop_id)
+                .await
+                .map_err(|e| ResolutionFailure::Internal("drop lock".into(), e.to_string()))?;
+            sqlx::query(
+                "SELECT 1 FROM drop_purchases \
+                 WHERE drop_aggregate_id = $1 AND buyer_pubky = $2 FOR UPDATE",
+            )
+            .bind(drop_id)
+            .bind(&res.buyer_pubky)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| ResolutionFailure::Internal("drop purchase lock".into(), e.to_string()))?;
+        }
+        crate::handlers::lock_listings_in_order(
+            tx,
+            std::iter::once(res.listing_aggregate_id.as_str()),
+        )
+        .await
+        .map_err(|e| ResolutionFailure::Internal("listing locks".into(), e.to_string()))?;
+        let _ = crate::variant_stock::lock_rows(tx, &res.listing_aggregate_id)
+            .await
+            .map_err(|e| ResolutionFailure::Internal("variant lock".into(), e.to_string()))?;
+        let expire_now = sample_now();
+        release_locked_auction_reservation(tx, &res, expire_now).await?;
+        return Ok(true);
+    }
+    auction_hold_lapsed(tx, order)
+        .await
+        .map_err(|e| ResolutionFailure::Internal("auction hold check".into(), e.to_string()))
 }
 
 /// Late money observed after the hold window: one transaction, listing
@@ -1761,6 +2083,19 @@ pub(crate) async fn apply_late_money(
             "the order is awaiting seller confirmation".into(),
         ));
     }
+    let post_lock_now = || keys.clock.map_or(now, |clock| now.max(clock.now()));
+    // Materialize any overdue unswept auction reservation in canonical lock
+    // order before evaluating mismatch, delivery, annual-cap, or reacquire
+    // branches so swept and unswept expired reservations behave identically
+    // and an expired reservation can never remain active under manual_review.
+    let _ = Box::pin(materialize_lapsed_auction_hold(
+        tx,
+        keys,
+        order,
+        post_lock_now,
+    ))
+    .await?;
+    let now = post_lock_now();
     if amount_mismatch {
         let event_id = stamp_review_reason(
             tx,
@@ -1786,7 +2121,7 @@ pub(crate) async fn apply_late_money(
                 ResolutionFailure::Internal("review notification".into(), e.to_string())
             })?;
         }
-        return Ok(LateMoneyOutcome::AmountMismatch);
+        return Ok(LateMoneyOutcome::AmountMismatch { processed_at: now });
     }
     // A digital order the seller can no longer deliver takes the stock-gone
     // shape (digital delivery design §6 D3) before any other late-money
@@ -1796,43 +2131,47 @@ pub(crate) async fn apply_late_money(
         .await
         .map_err(|e| ResolutionFailure::Internal("digital pin check".into(), e.to_string()))?;
     if undeliverable {
-        refund_required(
+        let (_, refunded_at) = Box::pin(refund_required(
             tx,
             payment,
             order,
             "digital delivery unavailable at payment",
             command_id,
             event_actor,
-            now,
-        )
+            post_lock_now,
+        ))
         .await?;
-        return Ok(LateMoneyOutcome::RefundRequired);
+        return Ok(LateMoneyOutcome::RefundRequired {
+            processed_at: refunded_at,
+        });
     }
     let still_held = order.state == "pending_payment" && order.stock_held;
     if still_held {
         hold_late_settlement(tx, payment, order, command_id, event_actor, now).await?;
-        return Ok(LateMoneyOutcome::HeldLateSettlement);
+        return Ok(LateMoneyOutcome::HeldLateSettlement { processed_at: now });
     }
 
     // The EU seller limits (legal launch plan C4, annual limit and re-confirmation): late money that
     // would cross it is never marked paid. It takes the refund-required
     // shape, like money whose unit is gone. Checked before the reacquire so
     // the per-seller counter lock stays ahead of the listing locks.
-    if let Some(modes) = keys.fence {
-        match crate::region_fence::recheck_at_payment(tx, modes, order.id, now).await {
-            Ok(()) => {}
+    let now = if let Some(modes) = keys.fence {
+        match crate::region_fence::recheck_at_payment(tx, modes, order.id, post_lock_now).await {
+            Ok(fence_now) => fence_now,
             Err(failure) if crate::region_fence::is_limit_at_payment(&failure) => {
-                refund_required(
+                let (_, refunded_at) = Box::pin(refund_required(
                     tx,
                     payment,
                     order,
                     "seller annual limit reached",
                     command_id,
                     event_actor,
-                    now,
-                )
+                    post_lock_now,
+                ))
                 .await?;
-                return Ok(LateMoneyOutcome::RefundRequired);
+                return Ok(LateMoneyOutcome::RefundRequired {
+                    processed_at: refunded_at,
+                });
             }
             Err(failure) => {
                 return Err(ResolutionFailure::Internal(
@@ -1841,7 +2180,9 @@ pub(crate) async fn apply_late_money(
                 ));
             }
         }
-    }
+    } else {
+        now
+    };
     // A failed reacquire must leave nothing behind: the reservation flip or
     // drop debit it already made would otherwise outlive the refund path.
     // When the seller decides, the reacquire only tells a free unit from a
@@ -1850,7 +2191,10 @@ pub(crate) async fn apply_late_money(
     let mut reacquire = sqlx::Acquire::begin(&mut **tx)
         .await
         .map_err(|e| ResolutionFailure::Internal("reacquire savepoint".into(), e.to_string()))?;
-    let reacquired = reacquire_hold(&mut reacquire, order, now).await;
+    let reacquired = Box::pin(reacquire_hold(&mut reacquire, order, || {
+        post_lock_now().max(now)
+    }))
+    .await;
     match reacquired {
         Ok(()) if !seller_decides => reacquire.commit().await,
         _ => reacquire.rollback().await,
@@ -1858,24 +2202,37 @@ pub(crate) async fn apply_late_money(
     .map_err(|e| ResolutionFailure::Internal("reacquire savepoint".into(), e.to_string()))?;
     match reacquired {
         Ok(()) if seller_decides => {
-            hold_late_settlement(tx, payment, order, command_id, event_actor, now).await?;
-            Ok(LateMoneyOutcome::SellerReview)
+            let review_at = post_lock_now();
+            hold_late_settlement(tx, payment, order, command_id, event_actor, review_at).await?;
+            Ok(LateMoneyOutcome::SellerReview {
+                processed_at: review_at,
+            })
         }
-        Ok(()) => complete_late_order(tx, keys, payment, order, command_id, event_actor, now)
-            .await
-            .map(|_| LateMoneyOutcome::Completed),
+        Ok(()) => Box::pin(complete_late_order(
+            tx,
+            keys,
+            payment,
+            order,
+            command_id,
+            event_actor,
+            now,
+        ))
+        .await
+        .map(|processed_at| LateMoneyOutcome::CompletedOrder { processed_at }),
         Err(ResolutionFailure::StockUnavailable) => {
-            refund_required(
+            let (_, refunded_at) = Box::pin(refund_required(
                 tx,
                 payment,
                 order,
                 "payment window elapsed",
                 command_id,
                 event_actor,
-                now,
-            )
+                post_lock_now,
+            ))
             .await?;
-            Ok(LateMoneyOutcome::RefundRequired)
+            Ok(LateMoneyOutcome::RefundRequired {
+                processed_at: refunded_at,
+            })
         }
         Err(other) => Err(other),
     }
@@ -1916,11 +2273,218 @@ async fn hold_late_settlement(
     Ok(())
 }
 
+#[derive(sqlx::FromRow)]
+struct LockedAuctionReservation {
+    id: Uuid,
+    listing_aggregate_id: String,
+    buyer_pubky: String,
+    quantity: i64,
+    drop_aggregate_id: Option<String>,
+    variant_id: Option<String>,
+    expires_at: DateTime<Utc>,
+}
+
+/// Pre-locks every reservation, drop, listing, and variant inventory row that
+/// releasing `order`'s hold will mutate, in canonical lock order (reservations,
+/// drops and drop_purchases, listings in ascending `aggregate_id`, then
+/// `listing_variant_inventory`), so the caller can sample one authoritative
+/// post-lock timestamp before writing any review, cancellation, or inventory
+/// records.
+async fn lock_release_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &OrderRow,
+) -> Result<Option<LockedAuctionReservation>, ResolutionFailure> {
+    if order.state != "pending_payment" {
+        return Ok(None);
+    }
+    if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+        let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id)
+            .await
+            .map_err(|e| {
+                ResolutionFailure::Internal("reservation id lookup".into(), e.to_string())
+            })?
+        else {
+            return Ok(None);
+        };
+        let active: Option<LockedAuctionReservation> = sqlx::query_as(
+            "SELECT id, listing_aggregate_id, buyer_pubky, quantity, drop_aggregate_id, \
+                    variant_id, expires_at \
+             FROM reservations \
+             WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+               AND status = 'active' FOR UPDATE",
+        )
+        .bind(res_id)
+        .bind(auction_aggregate_id)
+        .bind(&order.buyer_pubky)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| ResolutionFailure::Internal("reservation lock".into(), e.to_string()))?;
+        if let Some(res) = active {
+            if let Some(drop_id) = &res.drop_aggregate_id {
+                let _ = crate::handlers::drops::fetch_drop_for_update(tx, drop_id)
+                    .await
+                    .map_err(|e| ResolutionFailure::Internal("drop lock".into(), e.to_string()))?;
+                sqlx::query(
+                    "SELECT 1 FROM drop_purchases \
+                     WHERE drop_aggregate_id = $1 AND buyer_pubky = $2 FOR UPDATE",
+                )
+                .bind(drop_id)
+                .bind(&res.buyer_pubky)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|e| {
+                    ResolutionFailure::Internal("drop purchase lock".into(), e.to_string())
+                })?;
+            }
+            crate::handlers::lock_listings_in_order(
+                tx,
+                std::iter::once(res.listing_aggregate_id.as_str()),
+            )
+            .await
+            .map_err(|e| ResolutionFailure::Internal("listing locks".into(), e.to_string()))?;
+            let _ = crate::variant_stock::lock_rows(tx, &res.listing_aggregate_id)
+                .await
+                .map_err(|e| ResolutionFailure::Internal("variant lock".into(), e.to_string()))?;
+            return Ok(Some(res));
+        }
+        return Ok(None);
+    }
+    if order.stock_held {
+        if let Some(drop_id) = &order.drop_aggregate_id {
+            let _ = crate::handlers::drops::fetch_drop_for_update(tx, drop_id)
+                .await
+                .map_err(|e| ResolutionFailure::Internal("drop lock".into(), e.to_string()))?;
+            sqlx::query(
+                "SELECT 1 FROM drop_purchases \
+                 WHERE drop_aggregate_id = $1 AND buyer_pubky = $2 FOR UPDATE",
+            )
+            .bind(drop_id)
+            .bind(&order.buyer_pubky)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| ResolutionFailure::Internal("drop purchase lock".into(), e.to_string()))?;
+        }
+        let mut listing_ids: Vec<&str> = crate::handlers::order_line_listings(order).collect();
+        listing_ids.sort_unstable();
+        listing_ids.dedup();
+        crate::handlers::lock_listings_in_order(tx, listing_ids.iter().copied())
+            .await
+            .map_err(|e| ResolutionFailure::Internal("listing locks".into(), e.to_string()))?;
+        for aggregate_id in &listing_ids {
+            let _ = crate::variant_stock::lock_rows(tx, aggregate_id)
+                .await
+                .map_err(|e| ResolutionFailure::Internal("variant lock".into(), e.to_string()))?;
+        }
+    }
+    Ok(None)
+}
+
+/// Releases an already-locked active auction reservation at post-lock `now`,
+/// marking it `expired` (with `inventory.reservation_expired`, matching
+/// `expiry::expire_due_reservations`) when `expires_at <= now` or `released`
+/// otherwise, so a subsequent reservation sweep is a guaranteed no-op.
+async fn release_locked_auction_reservation(
+    tx: &mut Transaction<'_, Postgres>,
+    res: &LockedAuctionReservation,
+    now: DateTime<Utc>,
+) -> Result<(), ResolutionFailure> {
+    let expired = res.expires_at <= now;
+    let next_status = if expired { "expired" } else { "released" };
+    let flipped = sqlx::query(
+        "UPDATE reservations SET status = $2, updated_at = $3 \
+         WHERE id = $1 AND status = 'active'",
+    )
+    .bind(res.id)
+    .bind(next_status)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| ResolutionFailure::Internal("reservation release".into(), e.to_string()))?;
+    if flipped.rows_affected() != 1 {
+        return Ok(());
+    }
+    if let Some(drop_id) = &res.drop_aggregate_id {
+        let credited = crate::handlers::drops::credit_drop_release(
+            tx,
+            drop_id,
+            &res.buyer_pubky,
+            res.quantity,
+            now,
+        )
+        .await
+        .map_err(|e| ResolutionFailure::Internal("drop credit".into(), e.to_string()))?;
+        if !credited {
+            return Err(ResolutionFailure::Internal(
+                "drop credit".into(),
+                "expired reservation could not credit drop".into(),
+            ));
+        }
+    }
+    let rows = crate::variant_stock::lock_rows(tx, &res.listing_aggregate_id)
+        .await
+        .map_err(|e| ResolutionFailure::Internal("variant lock".into(), e.to_string()))?;
+    let row = crate::variant_stock::resolve_held(&rows, res.variant_id.as_deref()).map_err(
+        |refusal| {
+            ResolutionFailure::Internal(
+                "variant release".into(),
+                refusal.held_failure().message().to_string(),
+            )
+        },
+    )?;
+    if !crate::variant_stock::release(
+        tx,
+        &res.listing_aggregate_id,
+        &row.variant_id,
+        res.quantity,
+        crate::variant_stock::Held::Reserved,
+    )
+    .await
+    .map_err(|e| ResolutionFailure::Internal("hold release".into(), e.to_string()))?
+    {
+        return Err(ResolutionFailure::Internal(
+            "hold release".into(),
+            "auction reservation is no longer held by its listing".into(),
+        ));
+    }
+    let (new_revision,): (i64,) = sqlx::query_as(&format!(
+        "UPDATE listings SET server_revision = server_revision + 1, state = {}, \
+         updated_at = $2 WHERE aggregate_id = $1 RETURNING server_revision",
+        crate::variant_stock::STATE_FROM_TOTALS_SQL
+    ))
+    .bind(&res.listing_aggregate_id)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| ResolutionFailure::Internal("listing release update".into(), e.to_string()))?;
+    if expired {
+        sqlx::query(
+            "INSERT INTO events (id, command_id, aggregate_id, revision, actor_pubky, kind, \
+             occurred_at) VALUES ($1, $2, $3, $4, $5, 'inventory.reservation_expired', $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(res.id)
+        .bind(&res.listing_aggregate_id)
+        .bind(new_revision)
+        .bind(&res.buyer_pubky)
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| {
+            ResolutionFailure::Internal("reservation expiry event".into(), e.to_string())
+        })?;
+    }
+    Ok(())
+}
+
 /// The #50 stock-gone shape: payment `manual_review` with
 /// `review_reason = refund_required`, a pending order cancelled with any
 /// hold it still holds released, both parties notified, no receipt. Shared
-/// by late money whose unit is gone and by a digital order that cannot be
-/// delivered when its money arrives.
+/// by late money whose unit is gone, expired-unswept auction holds, and a
+/// digital order that cannot be delivered when its money arrives.
+///
+/// Acquires all required reservation, drop, listing, and variant inventory
+/// locks before evaluating `sample_now()`, stamps every record with that
+/// single authoritative post-lock timestamp, and returns `(event_id, now)`.
 pub(crate) async fn refund_required(
     tx: &mut Transaction<'_, Postgres>,
     payment: &PaymentRow,
@@ -1928,20 +2492,14 @@ pub(crate) async fn refund_required(
     cancellation_reason: &str,
     command_id: Uuid,
     event_actor: &str,
-    now: DateTime<Utc>,
-) -> Result<Uuid, ResolutionFailure> {
-    let event_id = stamp_review_reason(
-        tx,
-        payment,
-        "refund_required",
-        "manual_review",
-        command_id,
-        event_actor,
-        now,
-    )
-    .await?;
+    sample_now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<(Uuid, DateTime<Utc>), ResolutionFailure> {
+    let locked_reservation = lock_release_rows(tx, order).await?;
+    let now = sample_now();
     if order.state == "pending_payment" {
-        if order.stock_held && order.auction_aggregate_id.is_none() {
+        if let Some(res) = locked_reservation.as_ref() {
+            release_locked_auction_reservation(tx, res, now).await?;
+        } else if order.stock_held && order.auction_aggregate_id.is_none() {
             crate::handlers::cancellation::credit_order_drop(tx, order, now)
                 .await
                 .map_err(|e| ResolutionFailure::Internal("drop credit".into(), e.to_string()))?
@@ -1958,6 +2516,18 @@ pub(crate) async fn refund_required(
                     )
                 })?;
         }
+    }
+    let event_id = stamp_review_reason(
+        tx,
+        payment,
+        "refund_required",
+        "manual_review",
+        command_id,
+        event_actor,
+        now,
+    )
+    .await?;
+    if order.state == "pending_payment" {
         // Same revision-bumping path as `expire_held_order`: the event
         // revision is the `RETURNING` value, never in-memory
         // `order.revision + 1` against an unbumped row.
@@ -2001,7 +2571,7 @@ pub(crate) async fn refund_required(
         .await
         .map_err(|e| ResolutionFailure::Internal("refund notification".into(), e.to_string()))?;
     }
-    Ok(event_id)
+    Ok((event_id, now))
 }
 
 async fn complete_late_order(
@@ -2012,7 +2582,33 @@ async fn complete_late_order(
     command_id: Uuid,
     event_actor: &str,
     now: DateTime<Utc>,
-) -> Result<(), ResolutionFailure> {
+) -> Result<DateTime<Utc>, ResolutionFailure> {
+    let order_for_confirm = fetch_order_for_update(tx, order.id)
+        .await
+        .map_err(|e| ResolutionFailure::Internal("late order re-read".into(), e.to_string()))?
+        .ok_or_else(|| {
+            ResolutionFailure::Internal("late order re-read".into(), "order missing".into())
+        })?;
+    let (confirmed, confirm_now) = match Box::pin(crate::handlers::payment::confirm_order(
+        tx,
+        event_actor,
+        command_id,
+        payment,
+        order_for_confirm,
+        keys,
+        now,
+    ))
+    .await
+    .map_err(|e| ResolutionFailure::Internal("late confirmation".into(), e.to_string()))?
+    {
+        Ok((confirmed, _receipt, _event, confirm_now)) => (confirmed, confirm_now),
+        Err(failure) => {
+            return Err(ResolutionFailure::Internal(
+                "late confirmation".into(),
+                failure.message().to_string(),
+            ));
+        }
+    };
     let cas: Option<(i64,)> = sqlx::query_as(
         "UPDATE payments SET state = 'confirmed', revision = revision + 1, \
          review_reason = NULL, updated_at = $2 \
@@ -2020,7 +2616,7 @@ async fn complete_late_order(
          AND resolution_outcome IS NULL RETURNING revision",
     )
     .bind(payment.id)
-    .bind(now)
+    .bind(confirm_now)
     .fetch_optional(&mut **tx)
     .await
     .map_err(|e| ResolutionFailure::Internal("late payment confirm".into(), e.to_string()))?;
@@ -2037,52 +2633,27 @@ async fn complete_late_order(
         revision,
         event_actor,
         "payment.confirmed",
-        now,
+        confirm_now,
     )
     .await
     .map_err(|e| ResolutionFailure::Internal("late confirm event".into(), e.to_string()))?;
-    let order_for_confirm = fetch_order_for_update(tx, order.id)
+    for recipient in [&confirmed.buyer_pubky, &confirmed.seller_pubky] {
+        insert_notification_intent(
+            tx,
+            event_id,
+            "payment_confirmed",
+            recipient,
+            event_actor,
+            &ids::order_aggregate_id(confirmed.id),
+            None,
+            confirm_now,
+        )
         .await
-        .map_err(|e| ResolutionFailure::Internal("late order re-read".into(), e.to_string()))?
-        .ok_or_else(|| {
-            ResolutionFailure::Internal("late order re-read".into(), "order missing".into())
+        .map_err(|e| {
+            ResolutionFailure::Internal("late confirm notification".into(), e.to_string())
         })?;
-    match crate::handlers::payment::confirm_order(
-        tx,
-        event_actor,
-        command_id,
-        payment,
-        order_for_confirm,
-        keys,
-        now,
-    )
-    .await
-    .map_err(|e| ResolutionFailure::Internal("late confirmation".into(), e.to_string()))?
-    {
-        Ok((confirmed, _receipt, _event)) => {
-            for recipient in [&confirmed.buyer_pubky, &confirmed.seller_pubky] {
-                insert_notification_intent(
-                    tx,
-                    event_id,
-                    "payment_confirmed",
-                    recipient,
-                    event_actor,
-                    &ids::order_aggregate_id(confirmed.id),
-                    None,
-                    now,
-                )
-                .await
-                .map_err(|e| {
-                    ResolutionFailure::Internal("late confirm notification".into(), e.to_string())
-                })?;
-            }
-            Ok(())
-        }
-        Err(failure) => Err(ResolutionFailure::Internal(
-            "late confirmation".into(),
-            failure.message().to_string(),
-        )),
     }
+    Ok(confirm_now)
 }
 
 async fn stamp_review_reason(
@@ -2141,19 +2712,20 @@ async fn apply_refunded_effects(
     order: &OrderRow,
     _payment: &PaymentRow,
     input: &ResolutionInput<'_>,
-    now: DateTime<Utc>,
-) -> Result<OrderRow, ResolutionFailure> {
-    let mut current = order.clone();
-    if current.state == "pending_payment" {
-        current = cancel_held_order(
+    sample_now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<(OrderRow, DateTime<Utc>), ResolutionFailure> {
+    let (current, now) = if order.state == "pending_payment" {
+        cancel_held_order(
             tx,
-            &current,
+            order,
             input,
             "refunded by the seller after manual review",
-            now,
+            sample_now,
         )
-        .await?;
-    }
+        .await?
+    } else {
+        (order.clone(), sample_now())
+    };
     if current.state != "cancelled" {
         return Err(ResolutionFailure::Internal(
             "refund effects".into(),
@@ -2242,7 +2814,7 @@ async fn apply_refunded_effects(
     )
     .await
     .map_err(|e| ResolutionFailure::Internal("refund notification".into(), e.to_string()))?;
-    Ok(updated)
+    Ok((updated, now))
 }
 
 /// `abandoned`: payment expired, the order cancels and releases its hold
@@ -2252,13 +2824,13 @@ async fn apply_abandoned_effects(
     tx: &mut Transaction<'_, Postgres>,
     order: &OrderRow,
     input: &ResolutionInput<'_>,
-    now: DateTime<Utc>,
-) -> Result<OrderRow, ResolutionFailure> {
+    sample_now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<(OrderRow, DateTime<Utc>), ResolutionFailure> {
     match order.state.as_str() {
         "pending_payment" => {
-            cancel_held_order(tx, order, input, "closed after manual review", now).await
+            cancel_held_order(tx, order, input, "closed after manual review", sample_now).await
         }
-        "cancelled" => Ok(order.clone()),
+        "cancelled" => Ok((order.clone(), sample_now())),
         _ => Err(ResolutionFailure::Internal(
             "abandon effects".into(),
             format!("order in unexpected state {}", order.state),
@@ -2267,22 +2839,24 @@ async fn apply_abandoned_effects(
 }
 
 /// Cancels a held `pending_payment` order inside the caller's transaction:
-/// the drop credit (stamped drop, drop lock first), the hold release (or
-/// the auction reservation's compare-and-swap), and the state move with
-/// its event. Mirrors `expire_held_order`'s inventory discipline.
+/// locks the reservation, drop, listing, and variant rows first, samples one
+/// authoritative post-lock timestamp, then credits any drop, releases the
+/// hold, and writes the cancellation event.
 async fn cancel_held_order(
     tx: &mut Transaction<'_, Postgres>,
     order: &OrderRow,
     input: &ResolutionInput<'_>,
     reason: &str,
-    now: DateTime<Utc>,
-) -> Result<OrderRow, ResolutionFailure> {
+    sample_now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<(OrderRow, DateTime<Utc>), ResolutionFailure> {
     if order.state != "pending_payment" {
         return Err(ResolutionFailure::Internal(
             "cancel effects".into(),
             "order is not pending payment".into(),
         ));
     }
+    let _locked_reservation = lock_release_rows(tx, order).await?;
+    let now = sample_now();
     if order.auction_aggregate_id.is_some() {
         crate::handlers::cancellation::release_reserved_hold(tx, order, now)
             .await
@@ -2342,7 +2916,7 @@ async fn cancel_held_order(
     )
     .await
     .map_err(|e| ResolutionFailure::Internal("cancel notification".into(), e.to_string()))?;
-    Ok(updated)
+    Ok((updated, now))
 }
 
 // ---------------------------------------------------------------------------
@@ -2566,7 +3140,7 @@ pub async fn watch_manual_reviews(
             request_hash: &request_hash,
             event_actor: SYSTEM_ACTOR,
         };
-        match apply_manual_review_resolution(state, order_id, &input, now).await {
+        match Box::pin(apply_manual_review_resolution(state, order_id, &input, now)).await {
             Ok(_) => {
                 abandoned += 1;
                 tracing::info!(

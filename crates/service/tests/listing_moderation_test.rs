@@ -859,3 +859,275 @@ async fn an_index_without_the_moderation_route_is_unavailable_not_clear() {
         ModerationLookup::Unavailable
     );
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn clear_moderation_cache_dedupes_burst_and_enforces_moderation_after_ttl(pool: PgPool) {
+    let mut app = test_app(pool).await;
+    let index = Arc::new(FakeIndex::default());
+    let gate = ListingModerationGate::with_ttls(
+        index.clone(),
+        Duration::from_secs(60),
+        Duration::from_millis(120),
+    );
+    app.state = app
+        .state
+        .clone()
+        .with_listing_moderation(Some(Arc::new(gate)));
+    app.router = build_router(app.state.clone());
+
+    let seller = new_actor(&app).await;
+    let buyer = new_actor(&app).await;
+    let (status, body) = execute(&app, &seller.token, &register_command(&seller.pubky, 5)).await;
+    assert_eq!(status, StatusCode::OK, "register: {body}");
+
+    // Three sequential checkouts on the same clear listing within the short
+    // Clear TTL hit Nexus only once instead of hammering it on every order.
+    for number in 0..3 {
+        let mut command = checkout_command_with_id(
+            &seller.pubky,
+            &format!("00000000-0000-4000-8000-00000000900{number}"),
+        );
+        command["payload"]["lines"][0]["expected_revision"] = json!(1);
+        let (status, body) = execute(&app, &buyer.token, &command).await;
+        assert_eq!(status, StatusCode::OK, "checkout {number}: {body}");
+    }
+    assert_eq!(
+        index.lookups(),
+        1,
+        "burst checkouts reuse the short-TTL Clear cache"
+    );
+
+    // Once moderated and the short Clear TTL elapses, the block is enforced.
+    index.moderate(&seller.pubky, "boots_01");
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let mut blocked =
+        checkout_command_with_id(&seller.pubky, "00000000-0000-4000-8000-000000009099");
+    blocked["payload"]["lines"][0]["expected_revision"] = json!(1);
+    let (status, body) = execute(&app, &buyer.token, &blocked).await;
+    assert_moderated_refusal(status, &body);
+    assert_eq!(index.lookups(), 2);
+}
+
+/// Deterministic moderation client that parks the first lookup behind a
+/// barrier (returning `Moderated` once released) while immediately answering
+/// all subsequent lookups `Clear`.
+struct ParkFirstModeratedThenClear {
+    calls: AtomicUsize,
+    first_parked: Arc<tokio::sync::Notify>,
+    release_first: Arc<tokio::sync::Notify>,
+}
+
+impl ParkFirstModeratedThenClear {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            first_parked: Arc::new(tokio::sync::Notify::new()),
+            release_first: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl ListingModerationClient for ParkFirstModeratedThenClear {
+    fn lookup<'a>(
+        &'a self,
+        _seller_pubky: &'a str,
+        _listing_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ModerationLookup> + Send + 'a>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let parked = self.first_parked.clone();
+        let release = self.release_first.clone();
+        Box::pin(async move {
+            if call == 0 {
+                parked.notify_one();
+                release.notified().await;
+                ModerationLookup::Moderated
+            } else {
+                ModerationLookup::Clear
+            }
+        })
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn concurrent_preflight_refusal_after_commit_returns_stored_result_or_idempotency_conflict(
+    pool: PgPool,
+) {
+    use marketplace_service::refusal_audit::{
+        AuditKeys, RefusalAuditRuntime, WRITER_POOL_MAX_CONNECTIONS,
+    };
+
+    let login = common::claim_refusal_audit_writer_login(&pool).await;
+    let writer_pool = common::pool_with_limit(&login.url, WRITER_POOL_MAX_CONNECTIONS).await;
+    let root = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [9u8; 32]);
+    let keys = AuditKeys::parse(&root, "1", None, None).expect("audit keys");
+    let audit_runtime = Arc::new(RefusalAuditRuntime::spawn(writer_pool, keys));
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !audit_runtime.is_ready() {
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "refusal audit writer did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Exact duplicate: submission 2 misses the upfront stored-result lookup
+    //    and parks inside the moderation preflight gate while submission 1
+    //    commits; once unblocked with `Moderated`, submission 2 must return
+    //    submission 1's committed stored result (200 OK) with zero refusal
+    //    audit rows written.
+    let index_dup = Arc::new(ParkFirstModeratedThenClear::new());
+    let mut app_dup = test_app(pool.clone()).await;
+    app_dup.state = app_dup
+        .state
+        .clone()
+        .with_listing_moderation(Some(Arc::new(ListingModerationGate::new(
+            index_dup.clone(),
+        ))))
+        .with_refusal_audit(audit_runtime.clone());
+    app_dup.router = build_router(app_dup.state.clone());
+
+    let seller_a = new_actor(&app_dup).await;
+    let buyer_a = new_actor(&app_dup).await;
+    let (status, body) = execute(
+        &app_dup,
+        &seller_a.token,
+        &register_command(&seller_a.pubky, 5),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register A: {body}");
+
+    let dup_cmd_id = "00000000-0000-4000-8000-000000009101";
+    let mut dup_cmd = checkout_command_with_id(&seller_a.pubky, dup_cmd_id);
+    dup_cmd["payload"]["lines"][0]["expected_revision"] = json!(1);
+
+    let parked_a = index_dup.first_parked.notified();
+    let router_a = app_dup.router.clone();
+    let token_a = buyer_a.token.clone();
+    let dup_cmd_bg = dup_cmd.clone();
+    let sub2_dup = tokio::spawn(async move {
+        common::send(
+            router_a,
+            "POST",
+            "/v1/commands",
+            Some(&token_a),
+            &dup_cmd_bg,
+        )
+        .await
+    });
+    parked_a.await;
+
+    let (status1, body1) = execute(&app_dup, &buyer_a.token, &dup_cmd).await;
+    assert_eq!(status1, StatusCode::OK, "submission 1 A: {body1}");
+
+    index_dup.release_first.notify_one();
+    let (status2, body2) = sub2_dup.await.expect("submission 2 A joins");
+    assert_eq!(
+        status2,
+        StatusCode::OK,
+        "exact duplicate unblocking from preflight refusal must return stored result: {body2}"
+    );
+    assert_eq!(
+        body2["result"]["orders"][0]["id"], body1["result"]["orders"][0]["id"],
+        "stored replay must return submission 1's committed order"
+    );
+
+    let total_audit_after_dup: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM command_refusal_audit_buckets")
+            .fetch_one(&pool)
+            .await
+            .expect("audit count after exact duplicate");
+    assert_eq!(
+        total_audit_after_dup, 0,
+        "exact replay must record zero refusal-audit rows"
+    );
+
+    // 2. Changed-payload reuse: submission 2 uses the same `(actor, command_id)`
+    //    with a different quantity, misses the upfront lookup, and parks inside
+    //    the moderation gate while submission 1 commits; once unblocked with
+    //    `Moderated`, submission 2 must return 409 IDEMPOTENCY_CONFLICT (not
+    //    LISTING_MODERATED) and audit only `idempotency_conflict`, never
+    //    `invalid_state`.
+    let index_conflict = Arc::new(ParkFirstModeratedThenClear::new());
+    let mut app_conflict = test_app(pool.clone()).await;
+    app_conflict.state = app_conflict
+        .state
+        .clone()
+        .with_listing_moderation(Some(Arc::new(ListingModerationGate::new(
+            index_conflict.clone(),
+        ))))
+        .with_refusal_audit(audit_runtime.clone());
+    app_conflict.router = build_router(app_conflict.state.clone());
+
+    let seller_b = new_actor(&app_conflict).await;
+    let buyer_b = new_actor(&app_conflict).await;
+    let (status, body) = execute(
+        &app_conflict,
+        &seller_b.token,
+        &register_command(&seller_b.pubky, 5),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register B: {body}");
+
+    let conflict_cmd_id = "00000000-0000-4000-8000-000000009102";
+    let mut cmd_first = checkout_command_with_id(&seller_b.pubky, conflict_cmd_id);
+    cmd_first["payload"]["lines"][0]["expected_revision"] = json!(1);
+    let mut cmd_changed = cmd_first.clone();
+    cmd_changed["payload"]["lines"][0]["quantity"] = json!(2);
+
+    let parked_b = index_conflict.first_parked.notified();
+    let router_b = app_conflict.router.clone();
+    let token_b = buyer_b.token.clone();
+    let sub2_conflict = tokio::spawn(async move {
+        common::send(
+            router_b,
+            "POST",
+            "/v1/commands",
+            Some(&token_b),
+            &cmd_changed,
+        )
+        .await
+    });
+    parked_b.await;
+
+    let (status1, body1) = execute(&app_conflict, &buyer_b.token, &cmd_first).await;
+    assert_eq!(status1, StatusCode::OK, "submission 1 B: {body1}");
+
+    index_conflict.release_first.notify_one();
+    let (status2, body2) = sub2_conflict.await.expect("submission 2 B joins");
+    assert_eq!(
+        status2,
+        StatusCode::CONFLICT,
+        "changed payload reuse unblocking from preflight refusal must conflict: {body2}"
+    );
+    assert_eq!(
+        body2["error"]["code"],
+        json!("IDEMPOTENCY_CONFLICT"),
+        "changed payload must return IDEMPOTENCY_CONFLICT, not LISTING_MODERATED: {body2}"
+    );
+
+    audit_runtime.wait_until_envelopes_settled(1).await;
+    let invalid_state_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM command_refusal_audit_buckets \
+         WHERE refusal_kind = $1",
+    )
+    .bind(marketplace_service::refusal_audit::RefusalKind::InvalidState as i16)
+    .fetch_one(&pool)
+    .await
+    .expect("invalid_state audit count");
+    let conflict_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM command_refusal_audit_buckets \
+         WHERE refusal_kind = $1",
+    )
+    .bind(marketplace_service::refusal_audit::RefusalKind::IdempotencyConflict as i16)
+    .fetch_one(&pool)
+    .await
+    .expect("idempotency_conflict audit count");
+    assert_eq!(
+        invalid_state_rows, 0,
+        "preflight moderation refusal must not be audited when a stored result exists"
+    );
+    assert_eq!(
+        conflict_rows, 1,
+        "conflicting payload reuse must audit idempotency_conflict once"
+    );
+}

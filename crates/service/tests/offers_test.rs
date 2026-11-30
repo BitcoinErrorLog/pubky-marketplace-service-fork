@@ -1767,3 +1767,83 @@ async fn offer_notifications_carry_the_offer_amount(pool: PgPool) {
         ]
     );
 }
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn offer_checkout_blocked_on_inventory_lock_across_award_deadline_fails_closed(pool: PgPool) {
+    let app = test_app(pool.clone()).await;
+    let seller = new_actor(&app).await;
+    let buyer = new_actor(&app).await;
+    let (offer_id, award_id, listing, revision, hash, quantity) =
+        accepted_offer_fixture(&app, &seller, &buyer).await;
+
+    // Hold FOR UPDATE on the listing's variant inventory row so `offer.checkout`
+    // passes both `offers FOR UPDATE` and `reservations FOR UPDATE` and then
+    // blocks on `variant_stock::lock_rows`.
+    let mut blocker_tx = pool.begin().await.expect("inventory lock blocker tx");
+    let _: String = sqlx::query_scalar(
+        "SELECT listing_aggregate_id FROM listing_variant_inventory \
+         WHERE listing_aggregate_id = $1 FOR UPDATE",
+    )
+    .bind(&listing)
+    .fetch_one(&mut *blocker_tx)
+    .await
+    .expect("lock listing_variant_inventory row");
+
+    let command = offer_checkout_command(
+        &offer_id,
+        &award_id,
+        &listing,
+        revision,
+        &hash,
+        "boots_01",
+        quantity,
+        "00000000-0000-4000-8000-000000001129",
+    );
+    let router = app.router.clone();
+    let token = buyer.token.clone();
+    let checkout_task = tokio::spawn(async move {
+        common::send(router, "POST", "/v1/commands", Some(&token), &command).await
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity \
+             WHERE datname = current_database() \
+               AND pid <> pg_backend_pid() \
+               AND state = 'active' \
+               AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("query pg_stat_activity");
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for offer.checkout to block on inventory lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Advance past the 30-minute award deadline while blocked on the inventory
+    // row lock, then release the lock.
+    app.clock.advance_seconds(1_801);
+    blocker_tx.rollback().await.expect("release inventory lock");
+
+    let (status, body) = checkout_task.await.expect("offer.checkout task joins");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "offer.checkout crossing award deadline during inventory lock wait must fail closed: {body}"
+    );
+    assert_eq!(body["error"]["code"], json!("AWARD_EXPIRED"));
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM orders").await, 0);
+    let offer_state: String = sqlx::query_scalar("SELECT state FROM offers WHERE id = $1::uuid")
+        .bind(&offer_id)
+        .fetch_one(&pool)
+        .await
+        .expect("offer state");
+    assert_eq!(offer_state, "accepted");
+}

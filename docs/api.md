@@ -2431,11 +2431,15 @@ check must not treat these flags as failures.
 
 ### `GET /ready`
 
-Readiness for traffic. `200 {"status":"ready"}` when the service can serve;
-`503 {"status":"unavailable"}` when it cannot. A `503` is returned when the
-refusal-audit pipeline is not ready, the database probe fails, or buyer
-delivery emails are held beyond their retention window (in that case the body
-also carries `"reason":"delivery_email_purge_overdue"`).
+Readiness for traffic. Returns `200 {"status":"ready"}` whenever the core
+database probe succeeds, and `503 {"status":"unavailable"}` when the database
+probe fails. Non-commerce diagnostics (an unready refusal-audit writer or buyer
+delivery emails awaiting retention purge) are reported as structured warning
+logs and an optional `"warnings"` array on the `200` response (for example
+`["refusal_audit_not_ready"]`, `["delivery_email_purge_overdue"]`, or
+`["delivery_email_purge_check_failed"]`) instead of returning `503`. The
+delivery-email retention diagnostic runs under a short bounded lock and
+statement timeout so a table lock cannot stall readiness probes.
 
 The service publishes no version endpoint. `GET /health` reports `commit`; for
 the authoritative record use the digest of the image that is deployed and its
@@ -2491,22 +2495,27 @@ and `SHOP_BFF_REQUEST_VERIFYING_KEYS_JSON`.
 Once the signer's approval arrives in the relay inbox, the worker exchanges the
 approved grant, with a proof of possession of the flow's client key, for a
 session at the grant issuer's homeserver
-(`POST /auth/grant/session`). The service reads every pubky from the one
-homeserver at `HOMESERVER_URL`, so it exchanges grants only there:
-`HOMESERVER_PUBKY` is that homeserver's pubky (52-character z-base-32,
-surrounding whitespace ignored), and the service refuses to boot with the
-grant flow enabled and without it, or with a malformed value. The
-issuer's Pkarr record names its homeserver; a flow whose issuer names any other
-homeserver ends as `invalid` with terminal code `homeserver_not_allowed`
-before a request is sent to that homeserver. A user on another homeserver can
-still sign in with `POST /v1/auth/sessions`.
+(`POST /auth/grant/session`). Under `HOMESERVER_RESOLUTION=fixed`, the service
+reads every pubky from the one homeserver at `HOMESERVER_URL`; under
+`HOMESERVER_RESOLUTION=pkarr`, there is no fixed `HOMESERVER_URL` and
+homeserver reads resolve each pubky via Pkarr. In both modes, the grant
+exchange accepts only the homeserver named by `HOMESERVER_PUBKY` (52-character
+z-base-32, surrounding whitespace ignored), and the service refuses to boot
+with the grant flow enabled and without `HOMESERVER_PUBKY`, or with a malformed
+value. The issuer's Pkarr record names its homeserver; a flow whose issuer
+names any other homeserver ends as `invalid` with terminal code
+`homeserver_not_allowed` before a request is sent to that homeserver. A user on
+another homeserver can still sign in with `POST /v1/auth/sessions`.
 
-At boot the service also reads `HOMESERVER_PUBKY`'s Pkarr record in the
-background, for at most 10 s and connecting to no endpoint; the check never
-delays or fails the boot. It logs an error once when the record is missing,
-does not name `HOMESERVER_URL`'s host (the key itself, one of its ICANN
-targets or one of its own addresses), or names no endpoint the exchange may
-connect to.
+Under `HOMESERVER_RESOLUTION=fixed`, at boot the service also reads
+`HOMESERVER_PUBKY`'s Pkarr record in the background, for at most 10 s and
+connecting to no endpoint; the check never delays or fails the boot. It logs an
+error once when the record is missing, does not name `HOMESERVER_URL`'s host
+(the key itself, one of its ICANN targets or one of its own addresses), or
+names no endpoint the exchange may connect to. Under
+`HOMESERVER_RESOLUTION=pkarr`, `HOMESERVER_URL` is intentionally unset, so this
+fixed-URL boot consistency check is skipped (with an informational notice)
+while the `HOMESERVER_PUBKY` grant-issuer restriction above remains enforced.
 
 Deploy note: set `HOMESERVER_PUBKY` before enabling
 `MARKETPLACE_GRANT_FLOW_ENABLED`, or before rolling out a build that requires

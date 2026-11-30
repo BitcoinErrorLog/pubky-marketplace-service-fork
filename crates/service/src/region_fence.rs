@@ -614,14 +614,37 @@ pub async fn check_limits(
 /// goes to `manual_review`, nothing is marked paid, no receipt is issued and
 /// the seller and ops decide the refund. [`is_limit_at_payment`] names these
 /// refusals for those paths.
+/// Acquires the per-seller counter advisory lock before reservation or
+/// inventory locks when any nuanced EU country mode is active, preserving
+/// the canonical lock order (`docs/lock-order.md`) for paths that must
+/// inspect or materialize an auction reservation before `recheck_at_payment`.
+pub(crate) async fn lock_seller_for_payment(
+    tx: &mut Transaction<'_, Postgres>,
+    modes: Option<&RegionModes>,
+    seller_pubky: &str,
+) -> Result<(), sqlx::Error> {
+    if modes.is_some_and(RegionModes::has_nuanced_eu_country) {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
+            .bind(seller_pubky)
+            .bind(SELLER_LOCK_SEED)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Re-checks EU seller limits at payment start or confirmation under the
+/// per-seller advisory lock and returns the authoritative post-lock timestamp
+/// evaluated by the fence so confirmation events are stamped in the same
+/// calendar-year policy window.
 pub async fn recheck_at_payment(
     tx: &mut Transaction<'_, Postgres>,
     modes: &RegionModes,
     order_id: Uuid,
-    now: DateTime<Utc>,
-) -> Result<(), CommandFailure> {
+    sample_now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<DateTime<Utc>, CommandFailure> {
     if !modes.has_nuanced_eu_country() {
-        return Ok(());
+        return Ok(sample_now());
     }
     let row: Option<OrderToPay> = sqlx::query_as(
         "SELECT seller_pubky, seller_country, seller_status, buyer_country, \
@@ -645,7 +668,7 @@ pub async fn recheck_at_payment(
             .as_deref()
             .is_some_and(|country| modes.reconfirmation_applies(country));
     if !annual_limit && !reconfirmation {
-        return Ok(());
+        return Ok(sample_now());
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
         .bind(&order.seller_pubky)
@@ -656,6 +679,7 @@ pub async fn recheck_at_payment(
             tracing::error!(%error, "eu fence could not lock the seller's counters");
             unavailable()
         })?;
+    let now = sample_now();
     let new_cents = eur_cents(tx, &order.currency, order.exponent, order.total_minor, now).await?;
     let refusal = if annual_limit {
         let annual = usage(
@@ -697,7 +721,7 @@ pub async fn recheck_at_payment(
         None => None,
     };
     match refusal {
-        None => Ok(()),
+        None => Ok(now),
         Some((failure, reason, counted)) => {
             tracing::error!(
                 order_id = %order_id,

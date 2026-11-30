@@ -38,8 +38,12 @@ pub async fn expire_due_reservations(pool: &PgPool, now: DateTime<Utc>) -> anyho
          WHERE status = 'active' AND expires_at <= $1 \
          AND offer_award_id IS NULL \
          AND NOT EXISTS (\
-             SELECT 1 FROM orders o JOIN payments p ON p.order_id = o.id \
-             WHERE o.auction_aggregate_id = reservations.listing_aggregate_id \
+             SELECT 1 FROM orders o \
+             JOIN payments p ON p.order_id = o.id \
+             JOIN events e ON e.aggregate_id = 'order:' || o.id::text \
+                          AND e.revision = 1 AND e.kind = 'order.created' \
+             WHERE e.command_id = reservations.id \
+             AND o.auction_aggregate_id = reservations.listing_aggregate_id \
              AND o.buyer_pubky = reservations.buyer_pubky \
              AND o.payment_method IN ('bitcoin', 'paykit') AND p.adapter = 'paykit' \
              AND (o.paykit_request_state = 'awaiting_seller_confirmation' \

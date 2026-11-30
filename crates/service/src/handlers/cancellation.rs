@@ -588,10 +588,14 @@ pub(crate) async fn release_reserved_hold(
         .auction_aggregate_id
         .as_ref()
         .expect("only auction orders release through the reservation");
+    let Some(res_id) = crate::handlers::auction_reservation_id(&mut **tx, order.id).await? else {
+        return Ok(Ok(()));
+    };
     let released = sqlx::query(
-        "UPDATE reservations SET status = 'released', updated_at = $3 \
-         WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active'",
+        "UPDATE reservations SET status = 'released', updated_at = $4 \
+         WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 AND status = 'active'",
     )
+    .bind(res_id)
     .bind(auction_aggregate_id)
     .bind(&order.buyer_pubky)
     .bind(now)

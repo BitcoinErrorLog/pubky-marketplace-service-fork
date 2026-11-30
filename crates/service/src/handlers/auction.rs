@@ -65,7 +65,7 @@ pub async fn place_bid(
     payload: &PlaceBidPayload,
     fx: crate::fx::FxFeedAdmission,
     shipping: &crate::shipping::ShippingPlan,
-    now: DateTime<Utc>,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<HandlerResult, sqlx::Error> {
     let Some(listing) = fetch_live_listing_for_update(tx, &command.aggregate_id).await? else {
         return Ok(Err(CommandFailure::refused(
@@ -91,7 +91,7 @@ pub async fn place_bid(
     // The bidder read the listing before this command started it, so the
     // revision they hold is the one before the start.
     let revision_before_start = listing.server_revision;
-    let listing = apply_start_transition(tx, listing, command.command_id, now).await?;
+    let listing = apply_start_transition(tx, listing, command.command_id, clock.now()).await?;
     let auction = match parse_auction(&listing) {
         Some(auction) => auction,
         None => {
@@ -109,6 +109,7 @@ pub async fn place_bid(
             "The auction reserve authority is missing.",
         )));
     };
+    let now = clock.now();
     if auction.status != "active" {
         return Ok(Err(CommandFailure::refused(
             crate::refusal_audit::RefusalKind::AuctionClosed,
@@ -319,7 +320,7 @@ pub async fn close(
     actor: &str,
     command: &Command,
     _payload: &CloseAuctionPayload,
-    now: DateTime<Utc>,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<HandlerResult, sqlx::Error> {
     let Some(listing) = fetch_listing_for_update(tx, &command.aggregate_id).await? else {
         return Ok(Err(CommandFailure::refused(
@@ -335,6 +336,7 @@ pub async fn close(
             "Only the seller may close this sandbox auction.",
         )));
     }
+    let now = clock.now();
     let revision_before_start = listing.server_revision;
     let listing = apply_start_transition(tx, listing, command.command_id, now).await?;
     let auction = parse_auction(&listing);
@@ -361,8 +363,16 @@ pub async fn close(
         )));
     }
 
-    let outcome =
-        close_locked_auction(tx, &listing, auction, actor, command.command_id, false, now).await?;
+    let outcome = close_locked_auction(
+        tx,
+        &listing,
+        auction,
+        actor,
+        command.command_id,
+        false,
+        || clock.now(),
+    )
+    .await?;
     Ok(Ok(HandlerSuccess {
         revision: outcome.listing.server_revision,
         event_ids: outcome.event_ids.clone(),
@@ -420,7 +430,7 @@ pub async fn close_locked_auction(
     actor: &str,
     command_id: Uuid,
     withdrawn: bool,
-    now: DateTime<Utc>,
+    sample_now: impl FnOnce() -> DateTime<Utc>,
 ) -> Result<AuctionCloseOutcome, sqlx::Error> {
     let reserve = fetch_auction_reserve_for_update(tx, &listing.aggregate_id)
         .await?
@@ -458,6 +468,7 @@ pub async fn close_locked_auction(
             return Err(sqlx::Error::RowNotFound);
         }
     }
+    let now = sample_now();
     let updated_listing: ListingRow = sqlx::query_as(&format!(
         "UPDATE listings SET server_revision = server_revision + 1, state = $2, \
          auction = $3, updated_at = $4 \

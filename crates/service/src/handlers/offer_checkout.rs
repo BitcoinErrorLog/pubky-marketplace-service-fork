@@ -197,6 +197,7 @@ pub async fn handle(
             "The inventory reserved for this accepted offer is no longer held.",
         )));
     };
+    let lock_now = clock.now();
     if reservation.status != "active" || reservation.expires_at <= lock_now {
         return Ok(Err(CommandFailure::refused(
             crate::refusal_audit::RefusalKind::AwardExpired,
@@ -220,6 +221,14 @@ pub async fn handle(
         )));
     }
     let rows = crate::variant_stock::lock_rows(tx, &listing.aggregate_id).await?;
+    let lock_now = clock.now();
+    if reservation.expires_at <= lock_now {
+        return Ok(Err(CommandFailure::refused(
+            crate::refusal_audit::RefusalKind::AwardExpired,
+            ErrorCode::AwardExpired,
+            "This accepted offer's checkout window has expired. Nothing was ordered.",
+        )));
+    }
     let still_reserved =
         crate::variant_stock::resolve_held(&rows, reservation.variant_id.as_deref())
             .is_ok_and(|row| row.reserved_quantity >= reservation.quantity);

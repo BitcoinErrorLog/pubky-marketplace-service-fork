@@ -161,6 +161,7 @@ pub async fn advance(
     // awaiting_entitlement is the payment start, so it acquires the order's
     // inventory hold (or re-arms a drop claim's window) before anything
     // else moves.
+    let mut now = keys.clock.map_or(now, |clock| now.max(clock.now()));
     let order = if payment.state == "awaiting_entitlement" {
         if let Err(TermsNotRead) =
             crate::seller_terms::capture_for_order(tx, terms, order.id, &order.seller_pubky, now)
@@ -175,19 +176,22 @@ pub async fn advance(
         // The annual limit at payment start, before any listing lock so the
         // per-seller counter lock stays first (`docs/lock-order.md`).
         if let (Some(modes), SandboxPaymentTarget::Confirmed) = (keys.fence, payload.target) {
-            if let Err(failure) =
-                crate::region_fence::recheck_at_payment(tx, modes, order.id, now).await
+            match crate::region_fence::recheck_at_payment(tx, modes, order.id, || {
+                keys.clock.map_or(now, crate::clock::Clock::now)
+            })
+            .await
             {
-                return Ok(Err(failure));
+                Ok(fence_now) => now = fence_now,
+                Err(failure) => return Ok(Err(failure)),
             }
         }
-        match crate::handlers::holds::acquire_payment_hold(
+        match Box::pin(crate::handlers::holds::acquire_payment_hold(
             tx,
             order,
             sandbox_payment_window_seconds,
             crate::handlers::holds::HOLD_SOURCE_SANDBOX,
-            now,
-        )
+            || keys.clock.map_or(now, crate::clock::Clock::now),
+        ))
         .await?
         {
             Ok(order) => order,
@@ -203,15 +207,15 @@ pub async fn advance(
     if payload.target == SandboxPaymentTarget::Confirmed
         && crate::handlers::digital_orders::unpinnable(tx, &order).await?
     {
-        let event_id = crate::bitcoin_review::refund_required(
+        let (event_id, _) = Box::pin(crate::bitcoin_review::refund_required(
             tx,
             &payment,
             &order,
             "digital delivery unavailable at payment",
             command.command_id,
             actor,
-            now,
-        )
+            || keys.clock.map_or(now, |clock| now.max(clock.now())),
+        ))
         .await
         .map_err(|failure| {
             sqlx::Error::Protocol(format!(
@@ -241,51 +245,79 @@ pub async fn advance(
         }));
     }
 
-    let updated_payment: PaymentRow = sqlx::query_as(&format!(
-        "UPDATE payments SET revision = revision + 1, state = $2, confirmations = $3, \
-         manual_review_entered_at = CASE WHEN $2 = 'manual_review' THEN $4 ELSE NULL END, \
-         updated_at = $4 WHERE id = $1 RETURNING {PAYMENT_COLUMNS}"
-    ))
-    .bind(payment.id)
-    .bind(target)
-    .bind(i32::try_from(payload.confirmations).expect("confirmations validated to 0..=6"))
-    .bind(now)
-    .fetch_one(&mut **tx)
-    .await?;
-    let payment_event_id = insert_event(
-        tx,
-        command.command_id,
-        &command.aggregate_id,
-        updated_payment.revision,
-        actor,
-        &format!("payment.{target}"),
-        now,
-    )
-    .await?;
-    let mut event_ids = vec![payment_event_id];
-
-    let (updated_order, receipt) = if payload.target == SandboxPaymentTarget::Confirmed {
-        let (order, receipt, receipt_event_id) =
-            match confirm_order(tx, actor, command.command_id, &payment, order, keys, now).await? {
+    let (updated_payment, updated_order, receipt, event_ids) =
+        if payload.target == SandboxPaymentTarget::Confirmed {
+            let (confirmed_order, receipt, receipt_event_id, confirm_now) = match Box::pin(
+                confirm_order(tx, actor, command.command_id, &payment, order, keys, now),
+            )
+            .await?
+            {
                 Ok(confirmed) => confirmed,
                 Err(failure) => return Ok(Err(failure)),
             };
-        event_ids.push(receipt_event_id);
-        insert_notification_intent(
-            tx,
-            payment_event_id,
-            "payment_confirmed",
-            &order.seller_pubky,
-            actor,
-            &ids::order_aggregate_id(order.id),
-            None,
-            now,
-        )
-        .await?;
-        (order, Some(receipt))
-    } else {
-        (order, None)
-    };
+            let updated_payment: PaymentRow = sqlx::query_as(&format!(
+                "UPDATE payments SET revision = revision + 1, state = $2, confirmations = $3, \
+                 manual_review_entered_at = NULL, updated_at = $4 WHERE id = $1 \
+                 RETURNING {PAYMENT_COLUMNS}"
+            ))
+            .bind(payment.id)
+            .bind(target)
+            .bind(i32::try_from(payload.confirmations).expect("confirmations validated to 0..=6"))
+            .bind(confirm_now)
+            .fetch_one(&mut **tx)
+            .await?;
+            let payment_event_id = insert_event(
+                tx,
+                command.command_id,
+                &command.aggregate_id,
+                updated_payment.revision,
+                actor,
+                "payment.confirmed",
+                confirm_now,
+            )
+            .await?;
+            insert_notification_intent(
+                tx,
+                payment_event_id,
+                "payment_confirmed",
+                &confirmed_order.seller_pubky,
+                actor,
+                &ids::order_aggregate_id(confirmed_order.id),
+                None,
+                confirm_now,
+            )
+            .await?;
+            (
+                updated_payment,
+                confirmed_order,
+                Some(receipt),
+                vec![payment_event_id, receipt_event_id],
+            )
+        } else {
+            let event_now = keys.clock.map_or(now, crate::clock::Clock::now);
+            let updated_payment: PaymentRow = sqlx::query_as(&format!(
+                "UPDATE payments SET revision = revision + 1, state = $2, confirmations = $3, \
+                 manual_review_entered_at = CASE WHEN $2 = 'manual_review' THEN $4 ELSE NULL END, \
+                 updated_at = $4 WHERE id = $1 RETURNING {PAYMENT_COLUMNS}"
+            ))
+            .bind(payment.id)
+            .bind(target)
+            .bind(i32::try_from(payload.confirmations).expect("confirmations validated to 0..=6"))
+            .bind(event_now)
+            .fetch_one(&mut **tx)
+            .await?;
+            let payment_event_id = insert_event(
+                tx,
+                command.command_id,
+                &command.aggregate_id,
+                updated_payment.revision,
+                actor,
+                &format!("payment.{target}"),
+                event_now,
+            )
+            .await?;
+            (updated_payment, order, None, vec![payment_event_id])
+        };
 
     let reviews = fetch_order_reviews(tx, updated_order.id).await?;
     Ok(Ok(HandlerSuccess {
@@ -299,6 +331,10 @@ pub async fn advance(
         }),
     }))
 }
+
+/// Typed refusal reason emitted when an auction order's winning reservation
+/// has reached or passed `expires_at` on post-lock server time.
+pub const REASON_AUCTION_WINDOW_ENDED: &str = "auction_window_ended";
 
 /// Applies the confirmation effects: the order moves to `paid` with its
 /// receipt issued exactly once, the held inventory converts from reserved
@@ -323,7 +359,7 @@ pub(crate) async fn confirm_order(
     order: OrderRow,
     keys: crate::ConfirmKeys<'_>,
     now: DateTime<Utc>,
-) -> Result<Result<(OrderRow, ReceiptRow, Uuid), CommandFailure>, sqlx::Error> {
+) -> Result<Result<(OrderRow, ReceiptRow, Uuid, DateTime<Utc>), CommandFailure>, sqlx::Error> {
     if !can_transition(&order_machine(), &order.state, "paid") {
         return Ok(Err(CommandFailure::refused(
             crate::refusal_audit::RefusalKind::InvalidState,
@@ -332,18 +368,67 @@ pub(crate) async fn confirm_order(
         )));
     }
     // The EU seller's annual limit (legal launch plan C4): a payment that
-    // would cross 29 sales or EUR 2,000 is not marked paid. Every caller
-    // already treats a refusal here as "money seen, order cannot confirm",
-    // which is the manual-review route. First among the confirmation locks:
-    // the per-seller counter lock comes before the drop and listing rows
-    // (`docs/lock-order.md`).
-    if let Some(modes) = keys.fence {
-        if let Err(failure) =
-            crate::region_fence::recheck_at_payment(tx, modes, order.id, now).await
+    // would cross 29 sales or EUR 2,000 is not marked paid. The per-seller
+    // counter lock comes first (`docs/lock-order.md`: payments, orders,
+    // seller advisory lock 6381, reservations, drops, listings, variants),
+    // preventing AB/BA deadlocks against `apply_late_money` and
+    // `apply_paid_effects`.
+    let mut now = if let Some(modes) = keys.fence {
+        match crate::region_fence::recheck_at_payment(tx, modes, order.id, || {
+            keys.clock.map_or(now, |clock| now.max(clock.now()))
+        })
+        .await
         {
-            return Ok(Err(failure));
+            Ok(fence_now) => fence_now,
+            Err(failure) => return Ok(Err(failure)),
         }
+    } else {
+        keys.clock.map_or(now, |clock| now.max(clock.now()))
+    };
+
+    // Lock this auction order's own winning reservation (identified by the
+    // `command_id` on its `order.created` event) in canonical order and sample
+    // post-lock time before allowing direct conversion: an expired-but-unswept
+    // reservation or one whose lock wait crossed `expires_at` must never
+    // convert directly, and a separate `inventory.reserve` by the same buyer
+    // on the same listing can never be substituted for it.
+    let mut locked_auction_reservation: Option<(Uuid, DateTime<Utc>)> = None;
+    if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+        let active: Option<(Uuid, DateTime<Utc>)> = if let Some(res_id) =
+            crate::handlers::auction_reservation_id(&mut **tx, order.id).await?
+        {
+            sqlx::query_as(
+                "SELECT id, expires_at FROM reservations \
+                     WHERE id = $1 AND listing_aggregate_id = $2 AND buyer_pubky = $3 \
+                       AND status = 'active' FOR UPDATE",
+            )
+            .bind(res_id)
+            .bind(auction_aggregate_id)
+            .bind(&order.buyer_pubky)
+            .fetch_optional(&mut **tx)
+            .await?
+        } else {
+            None
+        };
+        now = keys.clock.map_or(now, |clock| now.max(clock.now()));
+        let Some((reservation_id, expires_at)) = active else {
+            return Ok(Err(CommandFailure::refused(
+                crate::refusal_audit::RefusalKind::InvalidState,
+                ErrorCode::InvalidState,
+                "The reserved inventory for this order is no longer held.",
+            )));
+        };
+        if expires_at <= now {
+            return Ok(Err(CommandFailure::refused_with_reason(
+                crate::refusal_audit::RefusalKind::InvalidState,
+                ErrorCode::InvalidState,
+                "Your window to pay for this auction has ended.",
+                REASON_AUCTION_WINDOW_ENDED,
+            )));
+        }
+        locked_auction_reservation = Some((reservation_id, expires_at));
     }
+
     // The money rails route an undeliverable digital order to the refund
     // path before calling this (§6 D3); every other caller is refused
     // here, before any write, so no receipt is ever issued for it.
@@ -360,7 +445,7 @@ pub(crate) async fn confirm_order(
     // construction ("only a payment locks an item"), so a non-auction order
     // that does not hold stock here is an invariant violation, never a race
     // to tolerate. Auction orders hold through their winning reservation,
-    // checked below.
+    // locked and verified live above.
     if order.auction_aggregate_id.is_none() && !order.stock_held {
         return Ok(Err(CommandFailure::refused(
             crate::refusal_audit::RefusalKind::InvariantViolation,
@@ -369,20 +454,47 @@ pub(crate) async fn confirm_order(
         )));
     }
 
-    // A lapsed winning reservation means the hold was already released back
-    // to the listing; confirming then would sell inventory the order no
-    // longer holds.
-    if let Some(auction_aggregate_id) = &order.auction_aggregate_id {
+    // Acquire all drop, listing, and variant inventory locks in canonical
+    // order before sampling the final authoritative confirmation timestamp
+    // and performing any mutation, so waiting on inventory rows cannot cross
+    // `expires_at` or write a stale pre-lock timestamp.
+    if let Some(drop_aggregate_id) = &order.drop_aggregate_id {
+        if crate::handlers::drops::fetch_drop_for_update(tx, drop_aggregate_id)
+            .await?
+            .is_some()
+        {
+            crate::handlers::drops::lock_listing_bindings(tx, drop_aggregate_id).await?;
+        }
+    }
+    let mut listing_ids: Vec<&str> = crate::handlers::order_line_listings(&order).collect();
+    listing_ids.sort_unstable();
+    listing_ids.dedup();
+    crate::handlers::lock_listings_in_order(tx, listing_ids.iter().copied()).await?;
+    for aggregate_id in &listing_ids {
+        let _ = crate::variant_stock::lock_rows(tx, aggregate_id).await?;
+    }
+    now = keys.clock.map_or(now, |clock| now.max(clock.now()));
+    if let Some((_, expires_at)) = locked_auction_reservation {
+        if expires_at <= now {
+            return Ok(Err(CommandFailure::refused_with_reason(
+                crate::refusal_audit::RefusalKind::InvalidState,
+                ErrorCode::InvalidState,
+                "Your window to pay for this auction has ended.",
+                REASON_AUCTION_WINDOW_ENDED,
+            )));
+        }
+    }
+
+    if let Some((reservation_id, _)) = locked_auction_reservation {
         let converted = sqlx::query(
-            "UPDATE reservations SET status = 'converted', updated_at = $3 \
-             WHERE listing_aggregate_id = $1 AND buyer_pubky = $2 AND status = 'active'",
+            "UPDATE reservations SET status = 'converted', updated_at = $2 \
+             WHERE id = $1 AND status = 'active'",
         )
-        .bind(auction_aggregate_id)
-        .bind(&order.buyer_pubky)
+        .bind(reservation_id)
         .bind(now)
         .execute(&mut **tx)
         .await?;
-        if converted.rows_affected() == 0 {
+        if converted.rows_affected() != 1 {
             return Ok(Err(CommandFailure::refused(
                 crate::refusal_audit::RefusalKind::InvalidState,
                 ErrorCode::InvalidState,
@@ -614,5 +726,5 @@ pub(crate) async fn confirm_order(
         .await?;
     }
 
-    Ok(Ok((updated_order, receipt, receipt_event_id)))
+    Ok(Ok((updated_order, receipt, receipt_event_id, now)))
 }

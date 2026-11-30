@@ -289,7 +289,7 @@ async fn legacy_auction_migrates_to_no_reserve_then_bids_and_closes_sold(pool: P
     let closed = marketplace_service::workers::close_due_auctions(
         &app.pool,
         app.state.homeserver.as_deref(),
-        app.clock.now(),
+        app.state.clock.as_ref(),
     )
     .await
     .expect("worker closes migrated auction");
@@ -437,7 +437,7 @@ async fn malformed_auction_documents_are_isolated_from_a_due_peer(pool: PgPool) 
     let summary = marketplace_service::workers::close_due_auctions(
         &app.pool,
         app.state.homeserver.as_deref(),
-        app.clock.now(),
+        app.state.clock.as_ref(),
     )
     .await
     .expect("malformed rows do not abort the bounded batch");
@@ -553,7 +553,7 @@ async fn calendar_invalid_timestamps_cannot_starve_a_due_peer(pool: PgPool) {
     let summary = marketplace_service::workers::close_due_auctions(
         &app.pool,
         app.state.homeserver.as_deref(),
-        app.clock.now(),
+        app.state.clock.as_ref(),
     )
     .await
     .expect("calendar-invalid rows cannot abort or starve the bounded batch");
@@ -632,7 +632,7 @@ async fn due_auction_selection_is_bounded_and_drains_oldest_first(pool: PgPool) 
     let first = marketplace_service::workers::close_due_auctions(
         &app.pool,
         app.state.homeserver.as_deref(),
-        app.clock.now(),
+        app.state.clock.as_ref(),
     )
     .await
     .expect("first bounded close batch runs");
@@ -669,7 +669,7 @@ async fn due_auction_selection_is_bounded_and_drains_oldest_first(pool: PgPool) 
     let second = marketplace_service::workers::close_due_auctions(
         &app.pool,
         app.state.homeserver.as_deref(),
-        app.clock.now(),
+        app.state.clock.as_ref(),
     )
     .await
     .expect("remaining due auction drains next pass");
