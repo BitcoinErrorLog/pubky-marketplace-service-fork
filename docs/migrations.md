@@ -993,6 +993,8 @@ assume it is free:
 | 0101 | `0101_single_seller_refusals.sql` | the `seller_not_served` refusal kind and the `seller_route` surface and command kind (single-seller mode), stacked on 0100 |
 | 0102 | `0102_store_seller_binding.sql` | permanent one-row seller binding, release triggers and first-boot claim |
 | 0103 | `0103_fx_remove_static_rate_ceilings.sql` | replace static FX rate bands with finite positive checks, drop the 1.0 BTC fiat-quote cap, and admit built-in single-seller FX feed providers |
+| 0104 to 0112 | `0104_events_sequence_idx.sql` to `0112_offers_negotiating_expiry_idx.sql` | non-blocking concurrent indexes for hot `events`, `orders`, and `offers` queries and sweeps |
+| 0113 | `0113_outbox_paykit_quarantine_and_connector_poll_state.sql` | `connector_catalog_poll_state` table for multi-tick catalog cursor persistence and widened `outbox_quarantine_check` for malformed Paykit outbox rows |
 
 This table describes unmerged work and goes stale as pull requests land; trust
 `crates/service/migrations/` on `main` over it. sqlx does not reject two files
