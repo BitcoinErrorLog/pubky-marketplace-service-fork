@@ -33,6 +33,8 @@ pub struct OrderSnapshot {
     pub currency: String,
     pub exponent: i32,
     pub payment_method: Option<String>,
+    pub payment_asset: Option<String>,
+    pub payment_finality: Option<String>,
     pub external_refund: Option<Value>,
     pub checkout_command_id: Option<Uuid>,
     pub connector_share_domain: Option<String>,
@@ -47,9 +49,10 @@ pub async fn load_order(
 ) -> Result<Option<OrderSnapshot>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, buyer_pubky, seller_pubky, state, lines, subtotal_minor, shipping_minor, \
-                total_minor, currency, exponent, payment_method, external_refund, \
-                checkout_command_id, connector_share_domain, connector_address_envelope, \
-                connector_key_id, created_at \
+                total_minor, currency, exponent, payment_method, payment_asset, \
+                payment_finality, external_refund, checkout_command_id, \
+                connector_share_domain, connector_address_envelope, connector_key_id, \
+                created_at \
          FROM orders WHERE id = $1",
     )
     .bind(order_id)
@@ -160,6 +163,18 @@ pub async fn build_push(
             )));
         }
         _ => {}
+    }
+    let is_usdt = order.payment_method.as_deref() == Some("usdt")
+        || order.payment_asset.as_deref() == Some("USDT");
+    if matches!(
+        order.payment_finality.as_deref(),
+        Some("pending" | "reverted")
+    ) || (is_usdt && order.payment_finality.as_deref() != Some("final"))
+    {
+        return Ok(Err(withheld(
+            reason::PAYMENT_NOT_FINAL,
+            "The USDT payment is not final yet, so this order cannot be pushed to the store.",
+        )));
     }
     let Some(lines) = order.lines.as_array() else {
         return Ok(Err(withheld(

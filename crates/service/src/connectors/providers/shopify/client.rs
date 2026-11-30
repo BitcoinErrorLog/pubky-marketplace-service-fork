@@ -9,9 +9,9 @@
 //!   not run, so it is [`ProviderError::RateLimited`], even for a mutation;
 //!   the client waits and retries it a couple of times itself before it
 //!   hands that back to the framework;
-//! * a response that never arrived or that is a 5xx may have been applied:
-//!   [`ProviderError::Unknown`];
-//! * 401/402/403/404/423 mean the store no longer accepts the app's access:
+//! * a response that never arrived, or HTTP 404, 423, or 5xx, may be transient
+//!   or may have been applied: [`ProviderError::Unknown`];
+//! * 401/402/403 mean the store no longer accepts the app's access:
 //!   [`ProviderError::Unauthorized`];
 //! * GraphQL errors (a missing scope, a query over the cost cap, a bad
 //!   variable) were refused before anything ran: [`ProviderError::Rejected`].
@@ -200,7 +200,15 @@ impl Client {
         let retry_after = retry_after(response.headers());
         match status.as_u16() {
             429 => return Err(ProviderError::RateLimited { retry_after }),
-            401 | 402 | 403 | 404 | 423 => return Err(ProviderError::Unauthorized),
+            401..=403 => return Err(ProviderError::Unauthorized),
+            404 => {
+                return Err(ProviderError::Unknown("shopify answered 404".into()));
+            }
+            423 => {
+                return Err(ProviderError::Unknown(
+                    "shopify answered 423 (shop temporarily locked)".into(),
+                ));
+            }
             code if status.is_server_error() => {
                 return Err(ProviderError::Unknown(format!("shopify answered {code}")));
             }
@@ -448,6 +456,59 @@ mod tests {
         assert_eq!(
             fixed.endpoint("a.myshopify.com"),
             "http://127.0.0.1:9/admin/api/2026-10/graphql.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_404_and_423_do_not_revoke_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(status_line: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let url_404 = serve_once("404 Not Found").await;
+        let err_404 = Client::new(Origin::Fixed(url_404))
+            .send("a.myshopify.com", "tok", "{ shop { name } }", &json!({}))
+            .await
+            .expect_err("404 error");
+        assert!(
+            matches!(err_404, ProviderError::Unknown(_)),
+            "404 must be retryable Unknown without revoking credentials or quarantining: {err_404:?}"
+        );
+
+        let url_423 = serve_once("423 Locked").await;
+        let err_423 = Client::new(Origin::Fixed(url_423))
+            .send("a.myshopify.com", "tok", "{ shop { name } }", &json!({}))
+            .await
+            .expect_err("423 error");
+        assert!(
+            matches!(err_423, ProviderError::Unknown(_)),
+            "423 must be retryable Unknown, not Unauthorized: {err_423:?}"
+        );
+
+        let url_401 = serve_once("401 Unauthorized").await;
+        let err_401 = Client::new(Origin::Fixed(url_401))
+            .send("a.myshopify.com", "tok", "{ shop { name } }", &json!({}))
+            .await
+            .expect_err("401 error");
+        assert!(
+            matches!(err_401, ProviderError::Unauthorized),
+            "401 still revokes credentials: {err_401:?}"
         );
     }
 }

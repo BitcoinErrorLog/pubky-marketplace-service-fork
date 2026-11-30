@@ -1672,3 +1672,96 @@ async fn a_retry_after_beyond_any_date_is_cut_to_a_day() {
         );
     }
 }
+
+#[tokio::test]
+async fn woocommerce_fetch_product_returns_live_product_and_none_on_404_or_draft() {
+    use axum::routing::get;
+
+    let app = axum::Router::new()
+        .route(
+            "/wp-json/wc/v3/settings/general/woocommerce_currency",
+            get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [("content-type", "application/json")],
+                    r#"{"id":"woocommerce_currency","value":"USD"}"#,
+                )
+            }),
+        )
+        .route(
+            "/wp-json/wc/v3/products/42",
+            get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [("content-type", "application/json")],
+                    r#"{"id":42,"name":"Live Boots","type":"simple","status":"publish","permalink":"https://shop.example/p/42","description":"Good","short_description":"","sku":"B42","price":"19.50","manage_stock":true,"stock_quantity":5,"stock_status":"instock","images":[],"categories":[],"attributes":[],"variations":[],"parent_id":0}"#,
+                )
+            }),
+        )
+        .route(
+            "/wp-json/wc/v3/products/43",
+            get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [("content-type", "application/json")],
+                    r#"{"id":43,"name":"Draft Boots","type":"simple","status":"draft","permalink":"https://shop.example/p/43","description":"","short_description":"","sku":"B43","price":"19.50","manage_stock":true,"stock_quantity":5,"stock_status":"instock","images":[],"categories":[],"attributes":[],"variations":[],"parent_id":0}"#,
+                )
+            }),
+        )
+        .route(
+            "/wp-json/wc/v3/products/44",
+            get(|| async {
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    [("content-type", "application/json")],
+                    r#"{"code":"woocommerce_rest_product_invalid_id","message":"Invalid ID.","data":{"status":404}}"#,
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let provider = WooCommerceProvider::with_options(
+        WooOptions::local_testing(true, Vec::new()),
+        Some(RETURN_URL.to_string()),
+    );
+    let connection = ConnectionContext {
+        connection_id: Uuid::new_v4(),
+        seller_pubky: "seller".into(),
+        shop: provider.normalize_shop(&addr.to_string()).expect("shop"),
+        scopes: vec![],
+        credentials: StoredCredentials::new(
+            "ck_test".into(),
+            "cs_test".into(),
+            AuthMode::Basic,
+            "a".repeat(64),
+        )
+        .into_secret(),
+        app: None,
+    };
+
+    let live = provider
+        .fetch_product(&connection, "42")
+        .await
+        .expect("fetch live")
+        .expect("live product present");
+    assert_eq!(live.provider_product_id, "42");
+    assert_eq!(live.variants[0].stock, Some(5));
+
+    let draft = provider
+        .fetch_product(&connection, "43")
+        .await
+        .expect("fetch draft");
+    assert!(draft.is_none(), "draft product treated as not sellable");
+
+    let missing = provider
+        .fetch_product(&connection, "44")
+        .await
+        .expect("fetch 404");
+    assert!(missing.is_none(), "404 product confirmed removed");
+}

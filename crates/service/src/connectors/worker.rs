@@ -17,6 +17,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
+use crate::clock::Clock;
 use crate::AppState;
 
 use super::config::after;
@@ -98,27 +99,45 @@ pub async fn consume_events(state: &AppState) -> Result<(u64, u64), sqlx::Error>
     Ok((scanned, queued))
 }
 
+const CONNECTOR_HTTP_CONCURRENCY: usize = 8;
+/// Claim at most one concurrent wave so every claimed push/action starts
+/// immediately and finishes within `2 * provider_timeout < lease`.
+const CONNECTOR_CLAIM_BATCH_SIZE: usize = CONNECTOR_HTTP_CONCURRENCY;
+const CATALOG_CURSOR_MAX_AGE_HOURS: i64 = 24;
+/// Smaller per-tick chunk for multi-tick catalog continuations so requested
+/// mapping-save stock refreshes stay responsive between continuation passes.
+const MAX_CATALOG_PAGES_PER_CONTINUATION: usize = 10;
+
 pub async fn drive_pushes(state: &AppState, limit: usize) -> Result<u64, sqlx::Error> {
     let Some(runtime) = runtime_of(state) else {
         return Ok(0);
     };
     let providers = provider_names(runtime);
-    let mut handled = 0;
-    for _ in 0..limit {
-        let Some(claim) = ledger::claim_next_push(
+    let mut handled = 0usize;
+    while handled < limit {
+        let batch_size = (limit - handled).min(CONNECTOR_CLAIM_BATCH_SIZE);
+        let claimed = ledger::claim_due_pushes(
             &state.pool,
             state.clock.now(),
             runtime.settings.lease,
             &providers,
+            batch_size,
         )
-        .await?
-        else {
+        .await?;
+        if claimed.is_empty() {
             break;
-        };
-        process_push(state, runtime, claim).await?;
-        handled += 1;
+        }
+        let batch_len = claimed.len();
+        let results = crate::run_bounded(claimed, CONNECTOR_HTTP_CONCURRENCY, |claim| async move {
+            process_push(state, runtime, claim).await
+        })
+        .await;
+        for result in results {
+            result?;
+        }
+        handled += batch_len;
     }
-    Ok(handled)
+    Ok(handled as u64)
 }
 
 pub async fn drive_actions(state: &AppState, limit: usize) -> Result<u64, sqlx::Error> {
@@ -126,22 +145,33 @@ pub async fn drive_actions(state: &AppState, limit: usize) -> Result<u64, sqlx::
         return Ok(0);
     };
     let providers = provider_names(runtime);
-    let mut handled = 0;
-    for _ in 0..limit {
-        let Some((action, push)) = ledger::claim_next_action(
+    let mut handled = 0usize;
+    while handled < limit {
+        let batch_size = (limit - handled).min(CONNECTOR_CLAIM_BATCH_SIZE);
+        let claimed = ledger::claim_due_actions(
             &state.pool,
             state.clock.now(),
             runtime.settings.lease,
             &providers,
+            batch_size,
         )
-        .await?
-        else {
+        .await?;
+        if claimed.is_empty() {
             break;
-        };
-        process_action(state, runtime, action, push).await?;
-        handled += 1;
+        }
+        let batch_len = claimed.len();
+        let results = crate::run_bounded(
+            claimed,
+            CONNECTOR_HTTP_CONCURRENCY,
+            |(action, push)| async move { process_action(state, runtime, action, push).await },
+        )
+        .await;
+        for result in results {
+            result?;
+        }
+        handled += batch_len;
     }
-    Ok(handled)
+    Ok(handled as u64)
 }
 
 pub async fn drive_inbound(state: &AppState, limit: usize) -> Result<u64, sqlx::Error> {
@@ -244,6 +274,15 @@ async fn process_push(
         }
     };
     if claim.lookup_first {
+        if row.lease_until.is_some_and(|until| {
+            after(state.clock.now(), runtime.settings.provider_timeout) >= until
+        }) {
+            tracing::warn!(
+                push_id = %row.id,
+                "push lease remaining is shorter than provider_timeout before remote lookup; yielding to next claim"
+            );
+            return Ok(());
+        }
         let found = with_timeout(
             runtime.settings.provider_timeout,
             provider.find_pushed_order(&context, row.pubky_order_id),
@@ -292,11 +331,34 @@ async fn process_push(
     let push =
         match order_push::build_push(pool, &runtime.keys, &connection, &order, paid_at).await? {
             Ok(push) => push,
+            Err(Withheld { reason, .. }) if reason == reason::PAYMENT_NOT_FINAL => {
+                // USDT finality is still pending or reverted: release back to
+                // pending without charging an attempt or quarantining so the
+                // push runs automatically once finality settles.
+                ledger::defer_push_without_attempt(
+                    pool,
+                    row,
+                    after(state.clock.now(), runtime.settings.tick),
+                    state.clock.now(),
+                )
+                .await?;
+                return Ok(());
+            }
             Err(Withheld { reason, detail }) => {
                 ledger::quarantine_push(pool, row, &connection, reason, &detail, now).await?;
                 return Ok(());
             }
         };
+    if row
+        .lease_until
+        .is_some_and(|until| after(state.clock.now(), runtime.settings.provider_timeout) >= until)
+    {
+        tracing::warn!(
+            push_id = %row.id,
+            "push lease remaining is shorter than provider_timeout before remote create; yielding to next claim"
+        );
+        return Ok(());
+    }
     match with_timeout(
         runtime.settings.provider_timeout,
         provider.push_order(&context, &push),
@@ -536,11 +598,33 @@ async fn process_action(
             return Ok(());
         }
     };
+    if action
+        .lease_until
+        .is_some_and(|until| after(state.clock.now(), runtime.settings.provider_timeout) >= until)
+    {
+        tracing::warn!(
+            action_id = %action.id,
+            "mirror action lease remaining is shorter than provider_timeout before provider call; yielding to next claim"
+        );
+        return Ok(());
+    }
     let order = ExternalOrder { id: external_id };
-    let result = run_action(runtime, provider.as_ref(), &context, &order, &action, &push).await;
+    let result = run_action(
+        runtime,
+        state.clock.as_ref(),
+        provider.as_ref(),
+        &context,
+        &order,
+        &action,
+        &push,
+    )
+    .await;
     match result {
-        Ok(()) => {
+        Ok(ActionOutcome::Done) => {
             ledger::mark_action_done(pool, &action, state.clock.now()).await?;
+        }
+        Ok(ActionOutcome::LeaseExpired) => {
+            return Ok(());
         }
         Err(ProviderError::Rejected { code, message }) => {
             ledger::quarantine_action(
@@ -612,14 +696,20 @@ async fn process_action(
     Ok(())
 }
 
+enum ActionOutcome {
+    Done,
+    LeaseExpired,
+}
+
 async fn run_action(
     runtime: &ConnectorRuntime,
+    clock: &dyn Clock,
     provider: &dyn ConnectorProvider,
     context: &ConnectionContext,
     order: &ExternalOrder,
     action: &ledger::ActionRow,
     push: &ledger::PushRow,
-) -> Result<(), ProviderError> {
+) -> Result<ActionOutcome, ProviderError> {
     let timeout = runtime.settings.provider_timeout;
     match action.kind.as_str() {
         "cancel" => {
@@ -633,7 +723,9 @@ async fn run_action(
                 pubky_order_id: push.pubky_order_id,
                 reason,
             };
-            with_timeout(timeout, provider.cancel_order(context, order, &cancel)).await
+            with_timeout(timeout, provider.cancel_order(context, order, &cancel))
+                .await
+                .map(|()| ActionOutcome::Done)
         }
         "refund" => {
             let payload = &action.payload;
@@ -666,7 +758,7 @@ async fn run_action(
             let Some(amount_minor) =
                 refund::amount_to_mirror(recorded_total_minor, &order_currency, &store)?
             else {
-                return Ok(());
+                return Ok(ActionOutcome::Done);
             };
             let refund = RefundRecord {
                 refund_id: action.action_key.clone(),
@@ -695,7 +787,19 @@ async fn run_action(
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string),
             };
-            with_timeout(timeout, provider.record_refund(context, order, &refund)).await
+            if action
+                .lease_until
+                .is_some_and(|until| after(clock.now(), timeout) >= until)
+            {
+                tracing::warn!(
+                    action_id = %action.id,
+                    "refund action lease remaining is shorter than provider_timeout before record_refund; yielding to next claim"
+                );
+                return Ok(ActionOutcome::LeaseExpired);
+            }
+            with_timeout(timeout, provider.record_refund(context, order, &refund))
+                .await
+                .map(|()| ActionOutcome::Done)
         }
         other => Err(ProviderError::Invalid(format!(
             "unknown action kind {other}"
@@ -706,17 +810,55 @@ async fn run_action(
 /// Reads each mapped connection's catalog and applies the stock it reports,
 /// and compares each linked product with its base (`product_sync`). The
 /// webhook path is the fast one; this closes the gaps a missed webhook leaves.
-/// It first deletes the old snapshot rows of unlinked products, on every
-/// connection, disconnected ones included, so a mapping save only ever writes
-/// the products it changes. Returns how many listings' stock changed.
+/// It first deletes the old snapshot rows of unlinked products and any expired
+/// or orphaned catalog walk cursors. Returns how many listings' stock changed.
 pub async fn poll_stock(state: &AppState) -> Result<u64, sqlx::Error> {
     let Some(runtime) = runtime_of(state) else {
         return Ok(0);
     };
-    product_sync::delete_old_orphans(&state.pool, state.clock.now()).await?;
+    let now = state.clock.now();
+    product_sync::delete_old_orphans(&state.pool, now).await?;
+    store::delete_stale_or_orphaned_catalog_poll_states(
+        &state.pool,
+        now,
+        CATALOG_CURSOR_MAX_AGE_HOURS,
+    )
+    .await?;
     let mut applied = 0;
     for connection in store::connected_with_mappings(&state.pool).await? {
-        applied += poll_connection_stock(state, runtime, &connection).await?;
+        applied +=
+            poll_connection_stock(state, runtime, &connection, MAX_CATALOG_PAGES_PER_POLL).await?;
+    }
+    Ok(applied)
+}
+
+/// Continues ONLY connections that currently have a due, unexpired,
+/// active-mapped multi-tick catalog cursor in bounded continuation chunks so
+/// fast continuation ticks never poll unrelated stores, never hammer errored
+/// connections, and keep requested mapping-save refreshes responsive.
+pub async fn continue_pending_stock_walks(state: &AppState) -> Result<u64, sqlx::Error> {
+    let Some(runtime) = runtime_of(state) else {
+        return Ok(0);
+    };
+    let now = state.clock.now();
+    store::delete_stale_or_orphaned_catalog_poll_states(
+        &state.pool,
+        now,
+        CATALOG_CURSOR_MAX_AGE_HOURS,
+    )
+    .await?;
+    let mut applied = 0;
+    for connection in
+        store::connections_with_due_catalog_cursor(&state.pool, now, CATALOG_CURSOR_MAX_AGE_HOURS)
+            .await?
+    {
+        applied += poll_connection_stock(
+            state,
+            runtime,
+            &connection,
+            MAX_CATALOG_PAGES_PER_CONTINUATION,
+        )
+        .await?;
     }
     Ok(applied)
 }
@@ -733,16 +875,70 @@ pub async fn refresh_requested_stock(state: &AppState) -> Result<u64, sqlx::Erro
     for (connection, requested_at) in
         store::stock_refresh_due(&state.pool, state.clock.now()).await?
     {
-        applied += poll_connection_stock(state, runtime, &connection).await?;
+        store::clear_catalog_poll_state(&state.pool, connection.id).await?;
+        applied +=
+            poll_connection_stock(state, runtime, &connection, MAX_CATALOG_PAGES_PER_POLL).await?;
         store::clear_stock_refresh(&state.pool, connection.id, requested_at).await?;
     }
     Ok(applied)
+}
+
+async fn apply_catalog_product(
+    state: &AppState,
+    connection: &store::ConnectionRow,
+    linked: &std::collections::BTreeSet<String>,
+    seen: &mut std::collections::BTreeSet<String>,
+    read_at: chrono::DateTime<chrono::Utc>,
+    product: &super::provider::CatalogProduct,
+) -> Result<u64, sqlx::Error> {
+    let mut applied = 0;
+    if linked.contains(&product.provider_product_id) {
+        seen.insert(product.provider_product_id.clone());
+        product_sync::observe(&state.pool, read_at, connection.id, product).await?;
+    }
+    for variant in &product.variants {
+        if !variant.made_to_order && variant.stock.is_none() {
+            continue;
+        }
+        let Some(mapping) = store::mapping_for_provider_variant(
+            &state.pool,
+            connection.id,
+            &product.provider_product_id,
+            &variant.provider_variant_id,
+        )
+        .await?
+        else {
+            continue;
+        };
+        let outcome = match variant.stock {
+            Some(level) if !variant.made_to_order => {
+                stock::apply_stock_level(state, connection, &mapping, level, None).await?
+            }
+            _ => stock::apply_made_to_order(state, connection, &mapping).await?,
+        };
+        if matches!(
+            outcome,
+            StockOutcome::Applied { .. } | StockOutcome::Switched { .. }
+        ) {
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
+enum CatalogWalkStop {
+    Complete,
+    PageCapPaused,
+    Unauthorized,
+    InvalidCursor,
+    TransientError { retry_after: Option<Duration> },
 }
 
 async fn poll_connection_stock(
     state: &AppState,
     runtime: &ConnectorRuntime,
     connection: &store::ConnectionRow,
+    max_pages: usize,
 ) -> Result<u64, sqlx::Error> {
     let Some(provider) = connection
         .provider_kind()
@@ -756,11 +952,40 @@ async fn poll_connection_stock(
     };
     let mut applied = 0;
     let linked = product_sync::linked_products(&state.pool, connection.id).await?;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut complete = false;
-    let walk_started = state.clock.now();
-    let mut page: Option<String> = None;
-    for _ in 0..MAX_CATALOG_PAGES_PER_POLL {
+    let now = state.clock.now();
+    let existing = store::load_catalog_poll_state(&state.pool, connection.id).await?;
+    let saved = match existing {
+        Some(saved)
+            if saved.next_page.is_some()
+                && saved.walk_started_at
+                    + chrono::Duration::hours(CATALOG_CURSOR_MAX_AGE_HOURS)
+                    > now =>
+        {
+            Some(saved)
+        }
+        Some(_) => {
+            // Discard expired or empty walk state explicitly so it cannot linger.
+            store::clear_catalog_poll_state(&state.pool, connection.id).await?;
+            None
+        }
+        None => None,
+    };
+    let resumed_walk = saved.is_some();
+    let (mut page, walk_started, mut seen): (
+        Option<String>,
+        chrono::DateTime<chrono::Utc>,
+        std::collections::BTreeSet<String>,
+    ) = match saved {
+        Some(saved) => (
+            saved.next_page,
+            saved.walk_started_at,
+            saved.seen_product_ids.into_iter().collect(),
+        ),
+        None => (None, now, std::collections::BTreeSet::new()),
+    };
+    let mut pages_fetched = 0usize;
+    let mut stop = CatalogWalkStop::PageCapPaused;
+    for _ in 0..max_pages.max(1) {
         let read_at = state.clock.now();
         let catalog = match with_timeout(
             runtime.settings.provider_timeout,
@@ -771,79 +996,217 @@ async fn poll_connection_stock(
             Ok(catalog) => catalog,
             Err(ProviderError::Unauthorized) => {
                 credentials_rejected(&state.pool, connection, state.clock.now()).await?;
+                stop = CatalogWalkStop::Unauthorized;
                 break;
             }
-            Err(error) => {
+            Err(ProviderError::Rejected { code, message }) => {
                 tracing::warn!(
                     connection_id = %connection.id,
-                    error = %error,
-                    "stock poll could not read the catalog"
+                    code = %code,
+                    message = %message,
+                    "stock poll rejected cursor or request; resetting walk cursor"
                 );
+                stop = CatalogWalkStop::InvalidCursor;
+                break;
+            }
+            Err(ProviderError::Invalid(message)) => {
+                tracing::warn!(
+                    connection_id = %connection.id,
+                    message = %message,
+                    "stock poll cursor is invalid; resetting walk cursor"
+                );
+                stop = CatalogWalkStop::InvalidCursor;
+                break;
+            }
+            Err(ProviderError::RateLimited { retry_after }) => {
+                tracing::warn!(
+                    connection_id = %connection.id,
+                    ?retry_after,
+                    "stock poll rate limited; deferring cursor continuation"
+                );
+                stop = CatalogWalkStop::TransientError { retry_after };
+                break;
+            }
+            Err(ProviderError::Unknown(message)) => {
+                tracing::warn!(
+                    connection_id = %connection.id,
+                    message = %message,
+                    "stock poll could not read the catalog; deferring cursor continuation"
+                );
+                stop = CatalogWalkStop::TransientError { retry_after: None };
                 break;
             }
         };
+        pages_fetched += 1;
         for product in &catalog.products {
-            if linked.contains(&product.provider_product_id) {
-                seen.insert(product.provider_product_id.clone());
-                product_sync::observe(&state.pool, read_at, connection.id, product).await?;
-            }
-            for variant in &product.variants {
-                if !variant.made_to_order && variant.stock.is_none() {
-                    continue;
-                }
-                let Some(mapping) = store::mapping_for_provider_variant(
-                    &state.pool,
-                    connection.id,
-                    &product.provider_product_id,
-                    &variant.provider_variant_id,
-                )
-                .await?
-                else {
-                    continue;
-                };
-                let outcome = match variant.stock {
-                    Some(level) if !variant.made_to_order => {
-                        stock::apply_stock_level(state, connection, &mapping, level, None).await?
-                    }
-                    _ => stock::apply_made_to_order(state, connection, &mapping).await?,
-                };
-                if matches!(
-                    outcome,
-                    StockOutcome::Applied { .. } | StockOutcome::Switched { .. }
-                ) {
-                    applied += 1;
-                }
-            }
+            applied +=
+                apply_catalog_product(state, connection, &linked, &mut seen, read_at, product)
+                    .await?;
         }
         page = catalog.next_page;
         if page.is_none() {
-            complete = true;
+            stop = CatalogWalkStop::Complete;
             break;
         }
     }
-    // The catalog lists only what the store sells, so a linked product that a
-    // whole walk did not meet was deleted, archived or made a draft, as known
-    // when the walk started. A walk cut short (an error, the page cap) proves
-    // nothing.
-    if complete {
-        for product in linked.difference(&seen) {
-            product_sync::observe_removed(&state.pool, walk_started, connection.id, product)
+    match stop {
+        CatalogWalkStop::Complete => {
+            let verify_missing = resumed_walk || pages_fetched > 1;
+            let missing: Vec<String> = linked.difference(&seen).cloned().collect();
+            for product_id in missing {
+                if verify_missing {
+                    let read_at = state.clock.now();
+                    match with_timeout(
+                        runtime.settings.provider_timeout,
+                        provider.fetch_product(&context, &product_id),
+                    )
+                    .await
+                    {
+                        Ok(Some(live_product)) => {
+                            // Live product shifted across a page boundary during a
+                            // multi-page/multi-tick walk: apply it instead of
+                            // falsely marking it removed.
+                            applied += apply_catalog_product(
+                                state,
+                                connection,
+                                &linked,
+                                &mut seen,
+                                read_at,
+                                &live_product,
+                            )
+                            .await?;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(ProviderError::Unauthorized) => {
+                            credentials_rejected(&state.pool, connection, state.clock.now())
+                                .await?;
+                            break;
+                        }
+                        Err(ProviderError::RateLimited { retry_after }) => {
+                            tracing::warn!(
+                                connection_id = %connection.id,
+                                provider_product_id = %product_id,
+                                ?retry_after,
+                                "stopping missing-product verification after rate limit; leaving remaining candidates unremoved"
+                            );
+                            break;
+                        }
+                        Err(ProviderError::Unknown(message)) => {
+                            tracing::warn!(
+                                connection_id = %connection.id,
+                                provider_product_id = %product_id,
+                                message = %message,
+                                "stopping missing-product verification after transient provider error; leaving remaining candidates unremoved"
+                            );
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                connection_id = %connection.id,
+                                provider_product_id = %product_id,
+                                error = %error,
+                                "stopping missing-product verification after single-product check failure; leaving remaining candidates unremoved"
+                            );
+                            break;
+                        }
+                    }
+                }
+                product_sync::observe_removed(
+                    &state.pool,
+                    walk_started,
+                    connection.id,
+                    &product_id,
+                )
                 .await?;
+            }
+            store::clear_catalog_poll_state(&state.pool, connection.id).await?;
+        }
+        CatalogWalkStop::Unauthorized | CatalogWalkStop::InvalidCursor => {
+            store::clear_catalog_poll_state(&state.pool, connection.id).await?;
+        }
+        CatalogWalkStop::PageCapPaused => {
+            if let Some(next_page) = page.as_deref() {
+                let seen_vec: Vec<String> = seen.into_iter().collect();
+                store::save_catalog_poll_state(
+                    &state.pool,
+                    connection.id,
+                    Some(next_page),
+                    walk_started,
+                    &seen_vec,
+                    state.clock.now(),
+                )
+                .await?;
+            }
+        }
+        CatalogWalkStop::TransientError { retry_after } => {
+            if let Some(next_page) = page.as_deref() {
+                // Defer continuation via `updated_at` so fast ticks do not
+                // storm the store while it is returning 5xx/429/timeouts.
+                let delay = retry_after
+                    .unwrap_or(runtime.settings.stock_poll_interval)
+                    .min(super::config::MAX_RETRY_DELAY);
+                let seen_vec: Vec<String> = seen.into_iter().collect();
+                store::save_catalog_poll_state(
+                    &state.pool,
+                    connection.id,
+                    Some(next_page),
+                    walk_started,
+                    &seen_vec,
+                    after(state.clock.now(), delay),
+                )
+                .await?;
+            }
         }
     }
     Ok(applied)
 }
 
-/// The `connector-worker` loop: a pass every tick, a stock poll every poll
-/// interval, a credential re-seal while a previous key is configured, until
-/// the process is told to stop.
+/// The `connector-worker` loop: runs order pushes, mirror actions, inbound
+/// webhooks, and credential re-seal on the fast tick loop, while running
+/// periodic stock polling and requested refreshes in a supervised background
+/// task so slow catalog walks never block order pushes or webhook processing.
 pub async fn run_forever(state: AppState) -> anyhow::Result<()> {
     let Some(runtime) = runtime_of(&state).cloned() else {
         anyhow::bail!("connectors are not enabled");
     };
+    let (shutdown_tx, mut stock_shutdown_rx) = tokio::sync::watch::channel(false);
+    let stock_state = state.clone();
+    let stock_tick_interval = runtime.settings.tick;
+    let stock_poll_interval = runtime.settings.stock_poll_interval;
+    let stock_task = tokio::spawn(async move {
+        let mut stock_tick = tokio::time::interval(stock_tick_interval);
+        stock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_poll = tokio::time::Instant::now();
+        loop {
+            tokio::select! {
+                _ = stock_shutdown_rx.changed() => {
+                    if *stock_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = stock_tick.tick() => {
+                    // Requested mapping-save refreshes run on every stock tick
+                    // independently so multi-tick catalog walks never starve them.
+                    if let Err(error) = refresh_requested_stock(&stock_state).await {
+                        tracing::error!(error = %error, "connector stock refresh failed");
+                    }
+                    if last_poll.elapsed() >= stock_poll_interval {
+                        last_poll = tokio::time::Instant::now();
+                        if let Err(error) = poll_stock(&stock_state).await {
+                            tracing::error!(error = %error, "connector stock poll failed");
+                        }
+                    } else if let Err(error) = continue_pending_stock_walks(&stock_state).await {
+                        tracing::error!(error = %error, "connector stock walk continuation failed");
+                    }
+                }
+            }
+        }
+    });
+    tokio::pin!(stock_task);
+
     let mut tick = tokio::time::interval(runtime.settings.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_poll = tokio::time::Instant::now();
     let mut last_reseal: Option<tokio::time::Instant> = None;
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -851,7 +1214,21 @@ pub async fn run_forever(state: AppState) -> anyhow::Result<()> {
         tokio::select! {
             _ = &mut shutdown => {
                 tracing::info!("connector worker stopping");
+                let _ = shutdown_tx.send(true);
+                let _ = stock_task.await;
                 return Ok(());
+            }
+            outcome = &mut stock_task => {
+                match outcome {
+                    Ok(()) => {
+                        tracing::error!("connector stock polling task exited unexpectedly");
+                        anyhow::bail!("connector stock polling task exited unexpectedly");
+                    }
+                    Err(error) => {
+                        tracing::error!(error = %error, "connector stock polling task panicked");
+                        anyhow::bail!("connector stock polling task panicked: {error}");
+                    }
+                }
             }
             _ = tick.tick() => {
                 if let Err(error) = run_pass(&state).await {
@@ -869,14 +1246,6 @@ pub async fn run_forever(state: AppState) -> anyhow::Result<()> {
                         ),
                         Err(error) => tracing::error!(error = %error, "connector credential re-seal failed"),
                     }
-                }
-                if last_poll.elapsed() >= runtime.settings.stock_poll_interval {
-                    last_poll = tokio::time::Instant::now();
-                    if let Err(error) = poll_stock(&state).await {
-                        tracing::error!(error = %error, "connector stock poll failed");
-                    }
-                } else if let Err(error) = refresh_requested_stock(&state).await {
-                    tracing::error!(error = %error, "connector stock refresh failed");
                 }
             }
         }

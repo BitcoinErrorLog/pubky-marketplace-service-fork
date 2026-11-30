@@ -166,16 +166,25 @@ fn order_id_of(aggregate_id: &str) -> Option<Uuid> {
         .and_then(|id| Uuid::parse_str(id).ok())
 }
 
+fn payment_id_of(aggregate_id: &str) -> Option<Uuid> {
+    aggregate_id
+        .strip_prefix("payment:")
+        .and_then(|id| Uuid::parse_str(id).ok())
+}
+
 async fn on_payment_confirmed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     now: DateTime<Utc>,
     event: &EventRow,
 ) -> Result<u64, sqlx::Error> {
+    let Some(payment_id) = payment_id_of(&event.aggregate_id) else {
+        return Ok(0);
+    };
     let order: Option<(Uuid, String, serde_json::Value)> = sqlx::query_as(
         "SELECT o.id, o.seller_pubky, o.lines FROM payments p JOIN orders o ON o.id = p.order_id \
-         WHERE 'payment:' || p.id::text = $1",
+         WHERE p.id = $1",
     )
-    .bind(&event.aggregate_id)
+    .bind(payment_id)
     .fetch_optional(&mut **tx)
     .await?;
     let Some((order_id, seller, lines)) = order else {

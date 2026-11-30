@@ -46,10 +46,10 @@ use serde_json::Value;
 
 use crate::connectors::config::ENV_CONNECTOR_RETURN_URL;
 use crate::connectors::provider::{
-    CallbackParams, CancelOrder, CatalogPage, CompleteRequest, ConnectCompleted, ConnectRequest,
-    ConnectStart, ConnectionContext, ConnectorProvider, ExternalOrder, InboundEvent, OrderPush,
-    ProviderError, ProviderKind, RefundRecord, StoreRefundTotals, VerifiedWebhook, WebhookContext,
-    WebhookHeaders,
+    CallbackParams, CancelOrder, CatalogPage, CatalogProduct, CompleteRequest, ConnectCompleted,
+    ConnectRequest, ConnectStart, ConnectionContext, ConnectorProvider, ExternalOrder,
+    InboundEvent, OrderPush, ProviderError, ProviderKind, RefundRecord, StoreRefundTotals,
+    VerifiedWebhook, WebhookContext, WebhookHeaders,
 };
 
 use self::api::{Session, REST_ROOT};
@@ -565,6 +565,57 @@ impl ConnectorProvider for WooCommerceProvider {
             products,
             next_page: (number < total_pages).then(|| format!("p{}", number + 1)),
         })
+    }
+
+    async fn fetch_product(
+        &self,
+        connection: &ConnectionContext,
+        provider_product_id: &str,
+    ) -> Result<Option<CatalogProduct>, ProviderError> {
+        let id: i64 = provider_product_id
+            .parse()
+            .map_err(|_| ProviderError::Invalid("invalid WooCommerce product id".into()))?;
+        if id <= 0 {
+            return Err(ProviderError::Invalid(
+                "invalid WooCommerce product id".into(),
+            ));
+        }
+        let session = Session::open(self, connection)?;
+        let currency = self.store_currency(&session).await?;
+        let exponent = money::exponent_for(&currency);
+        let reply = match session
+            .api(&self.http)
+            .get(
+                &format!("/products/{id}"),
+                &[("_fields", PRODUCT_FIELDS.into())],
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(ProviderError::Rejected { ref code, .. })
+                if code == "http_404"
+                    || code == "product_invalid_id"
+                    || code == "invalid_product_id" =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let item = reply.json()?;
+        if !catalog::is_sellable_type(&item) {
+            return Ok(None);
+        }
+        let variations = if catalog::is_variable(&item) {
+            self.variations_of(&session, id).await?
+        } else {
+            Vec::new()
+        };
+        Ok(catalog::normalize_product(
+            &item,
+            &variations,
+            &currency,
+            exponent,
+        ))
     }
 
     async fn push_order(

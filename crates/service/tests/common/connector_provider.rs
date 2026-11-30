@@ -78,6 +78,19 @@ pub enum PushScript {
     Unauthorized,
 }
 
+#[derive(Debug, Clone)]
+pub enum CatalogFault {
+    Unknown,
+    Rejected(&'static str),
+}
+
+#[derive(Debug, Clone)]
+pub enum FetchProductFault {
+    RateLimited,
+    Unknown,
+    Invalid,
+}
+
 #[derive(Default)]
 pub struct Gate {
     pub entered: Notify,
@@ -92,14 +105,22 @@ pub struct TestStore {
     pub cancel_calls: AtomicUsize,
     pub refund_calls: AtomicUsize,
     pub catalog_calls: AtomicUsize,
+    pub fetch_product_calls: AtomicUsize,
     pub disconnect_calls: AtomicUsize,
     pub script: Mutex<VecDeque<PushScript>>,
     pub gate: Mutex<Option<Arc<Gate>>>,
+    /// Holds `find_pushed_order` open for one call.
+    pub find_gate: Mutex<Option<Arc<Gate>>>,
     /// Holds `record_refund` open, like `gate` does for `push_order`: a slow
     /// store.
     pub refund_gate: Mutex<Option<Arc<Gate>>>,
+    /// Holds `resolve_inventory` open for one call.
+    pub inventory_gate: Mutex<Option<Arc<Gate>>>,
+    pub inventory_results: Mutex<VecDeque<Result<Option<ResolvedStock>, ProviderError>>>,
     pub push_delay: Mutex<Duration>,
     pub catalog: Mutex<Vec<CatalogProduct>>,
+    pub catalog_fault_at_page: Mutex<Option<(usize, CatalogFault)>>,
+    pub fetch_product_fault: Mutex<Option<FetchProductFault>>,
     pub reject_credentials: AtomicBool,
     pub cancel_unknown_once: AtomicBool,
     /// The next cancel is rate limited with this `retry_after`.
@@ -133,9 +154,21 @@ impl TestStore {
         gate
     }
 
+    pub fn open_find_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.find_gate.lock().expect("find gate lock") = Some(gate.clone());
+        gate
+    }
+
     pub fn open_refund_gate(&self) -> Arc<Gate> {
         let gate = Arc::new(Gate::default());
         *self.refund_gate.lock().expect("refund gate lock") = Some(gate.clone());
+        gate
+    }
+
+    pub fn open_inventory_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.inventory_gate.lock().expect("inventory gate lock") = Some(gate.clone());
         gate
     }
 
@@ -401,13 +434,66 @@ impl ConnectorProvider for TestProvider {
         if self.store.reject_credentials.load(Ordering::SeqCst) {
             return Err(ProviderError::Unauthorized);
         }
-        let products = self.store.catalog.lock().expect("catalog lock").clone();
         let index: usize = page.and_then(|page| page.parse().ok()).unwrap_or(0);
+        if let Some((fault_page, fault)) = self
+            .store
+            .catalog_fault_at_page
+            .lock()
+            .expect("catalog fault lock")
+            .clone()
+        {
+            if index == fault_page {
+                return Err(match fault {
+                    CatalogFault::Unknown => ProviderError::Unknown("store 503".into()),
+                    CatalogFault::Rejected(code) => ProviderError::Rejected {
+                        code: code.into(),
+                        message: "rejected cursor".into(),
+                    },
+                });
+            }
+        }
+        let products = self.store.catalog.lock().expect("catalog lock").clone();
         let next_page = (index + 1 < products.len()).then(|| (index + 1).to_string());
         Ok(CatalogPage {
             products: products.get(index).cloned().into_iter().collect(),
             next_page,
         })
+    }
+
+    async fn fetch_product(
+        &self,
+        connection: &ConnectionContext,
+        provider_product_id: &str,
+    ) -> Result<Option<CatalogProduct>, ProviderError> {
+        self.store
+            .fetch_product_calls
+            .fetch_add(1, Ordering::SeqCst);
+        blob(connection)?;
+        if self.store.reject_credentials.load(Ordering::SeqCst) {
+            return Err(ProviderError::Unauthorized);
+        }
+        if let Some(fault) = self
+            .store
+            .fetch_product_fault
+            .lock()
+            .expect("fetch fault lock")
+            .clone()
+        {
+            return Err(match fault {
+                FetchProductFault::RateLimited => ProviderError::RateLimited {
+                    retry_after: Some(Duration::from_secs(30)),
+                },
+                FetchProductFault::Unknown => ProviderError::Unknown("store 503".into()),
+                FetchProductFault::Invalid => {
+                    ProviderError::Invalid("provider lacks single-product read".into())
+                }
+            });
+        }
+        let products = self.store.catalog.lock().expect("catalog lock");
+        Ok(products
+            .iter()
+            .find(|product| product.provider_product_id == provider_product_id)
+            .cloned())
     }
 
     async fn push_order(
@@ -459,6 +545,11 @@ impl ConnectorProvider for TestProvider {
     ) -> Result<Option<ExternalOrder>, ProviderError> {
         self.store.find_calls.fetch_add(1, Ordering::SeqCst);
         blob(connection)?;
+        let gate = self.store.find_gate.lock().expect("find gate lock").take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         Ok(self
             .store
             .orders
@@ -469,6 +560,32 @@ impl ConnectorProvider for TestProvider {
             .map(|order| ExternalOrder {
                 id: order.id.clone(),
             }))
+    }
+
+    async fn resolve_inventory(
+        &self,
+        connection: &ConnectionContext,
+        _inventory_item_id: &str,
+    ) -> Result<Option<ResolvedStock>, ProviderError> {
+        blob(connection)?;
+        let result = self
+            .store
+            .inventory_results
+            .lock()
+            .expect("inventory results lock")
+            .pop_front()
+            .unwrap_or(Ok(None));
+        let gate = self
+            .store
+            .inventory_gate
+            .lock()
+            .expect("inventory gate lock")
+            .take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        result
     }
 
     async fn cancel_order(
@@ -610,6 +727,9 @@ impl ConnectorProvider for TestProvider {
                 provider_product_id: text("product"),
                 provider_variant_id: text("variant"),
                 available: value.get("available").and_then(Value::as_i64).unwrap_or(0),
+            },
+            "inventory_changed" => InboundEvent::InventoryChanged {
+                inventory_item_id: text("item_id"),
             },
             "made_to_order" => InboundEvent::MadeToOrder {
                 provider_product_id: text("product"),

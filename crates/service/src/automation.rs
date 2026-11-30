@@ -1484,18 +1484,22 @@ async fn enqueue_webhook_deliveries(state: &AppState, now: DateTime<Utc>) -> any
         .bind(limit)
         .fetch_all(&mut *tx)
         .await?;
-        for row in &rows {
+        if !rows.is_empty() {
+            let event_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+            let bodies: Vec<Value> = rows.iter().map(|row| event_value(&seller, row)).collect();
             sqlx::query(
                 "INSERT INTO webhook_deliveries \
                  (endpoint_id, event_id, key_id, signing_key, body, next_attempt_at, created_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $6) ON CONFLICT DO NOTHING",
+                 SELECT $1, u.event_id, $2, $3, u.body, $4, $4 \
+                 FROM UNNEST($5::uuid[], $6::jsonb[]) AS u(event_id, body) \
+                 ON CONFLICT DO NOTHING",
             )
             .bind(endpoint_id)
-            .bind(row.id)
             .bind(key_id)
             .bind(&signing_key)
-            .bind(event_value(&seller, row))
             .bind(now)
+            .bind(&event_ids)
+            .bind(&bodies)
             .execute(&mut *tx)
             .await?;
         }

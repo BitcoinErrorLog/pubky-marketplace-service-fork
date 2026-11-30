@@ -111,76 +111,125 @@ enum Handled {
     Applied(String),
     Ignored(String),
     Retry(String),
+    LeaseExpired,
 }
 
-/// Applies every due inbound event, one at a time. Returns how many reached
-/// a final state.
+const INBOUND_MAX_BATCH_SIZE: usize = 8;
+
+/// Sizes one sequential inbound claim batch so worst-case processing stays
+/// strictly inside `lease` (`(lease / provider_timeout - 1).clamp(1, 8)`),
+/// preventing a sequential batch from outliving its lease under tight configs.
+pub(crate) fn inbound_batch_size(
+    lease: std::time::Duration,
+    provider_timeout: std::time::Duration,
+) -> usize {
+    let timeout_secs = provider_timeout.as_secs().max(1);
+    let lease_secs = lease.as_secs();
+    usize::try_from((lease_secs / timeout_secs).saturating_sub(1))
+        .unwrap_or(1)
+        .clamp(1, INBOUND_MAX_BATCH_SIZE)
+}
+
+/// Claims and applies due inbound events in lease-safe batches. Returns how
+/// many reached a final state.
 pub async fn process_due(
     state: &AppState,
     runtime: &ConnectorRuntime,
     limit: usize,
 ) -> Result<u64, sqlx::Error> {
-    let mut finished = 0;
-    for _ in 0..limit {
+    let mut finished = 0u64;
+    let mut handled = 0usize;
+    let max_batch = inbound_batch_size(runtime.settings.lease, runtime.settings.provider_timeout);
+    while handled < limit {
+        let batch_size = (limit - handled).min(max_batch);
         let now = state.clock.now();
         let lease_until = super::config::after(now, runtime.settings.lease);
-        let due: Option<DueEvent> = sqlx::query_as(
-            "UPDATE connector_inbound_events SET attempts = attempts + 1, lease_until = $2 \
-             WHERE id = ( \
+        let claimed: Vec<DueEvent> = sqlx::query_as(
+            "WITH due AS ( \
                  SELECT id FROM connector_inbound_events \
                  WHERE state = 'pending' AND next_attempt_at <= $1 \
                    AND (lease_until IS NULL OR lease_until <= $1) \
-                 ORDER BY next_attempt_at, id FOR UPDATE SKIP LOCKED LIMIT 1) \
-             RETURNING id, connection_id, provider_event_id, event, attempts, received_at",
+                 ORDER BY next_attempt_at, id FOR UPDATE SKIP LOCKED LIMIT $3 \
+             ) \
+             UPDATE connector_inbound_events e SET attempts = e.attempts + 1, lease_until = $2 \
+             FROM due WHERE e.id = due.id \
+             RETURNING e.id, e.connection_id, e.provider_event_id, e.event, e.attempts, e.received_at",
         )
         .bind(now)
         .bind(lease_until)
-        .fetch_optional(&state.pool)
+        .bind(i64::try_from(batch_size).unwrap_or(i64::MAX))
+        .fetch_all(&state.pool)
         .await?;
-        let Some(due) = due else {
+        if claimed.is_empty() {
             break;
-        };
-        let handled = match serde_json::from_value::<InboundEvent>(due.event.clone()) {
-            Ok(event) => handle(state, runtime, &due, event).await?,
-            Err(_) => Handled::Ignored("unreadable_event".to_string()),
-        };
-        let now = state.clock.now();
-        match handled {
-            Handled::Applied(outcome) => {
-                settle(&state.pool, due.id, "applied", &outcome, now).await?;
-                finished += 1;
+        }
+        handled += claimed.len();
+        for due in claimed {
+            if super::config::after(state.clock.now(), runtime.settings.provider_timeout)
+                >= lease_until
+            {
+                tracing::warn!(
+                    event_id = %due.id,
+                    "inbound batch lease remaining is shorter than provider_timeout; yielding"
+                );
+                break;
             }
-            Handled::Ignored(outcome) => {
-                settle(&state.pool, due.id, "ignored", &outcome, now).await?;
-                finished += 1;
-            }
-            Handled::Retry(outcome) if due.attempts >= runtime.settings.max_attempts => {
-                settle(&state.pool, due.id, "failed", &outcome, now).await?;
-                if let Some(connection) = store::get(&state.pool, due.connection_id).await? {
-                    store::raise_alert(
-                        &state.pool,
-                        now,
-                        &connection,
-                        AlertKind::InboundFailed,
-                        None,
-                        &format!("A store event could not be applied: {outcome}"),
-                        &format!("inbound|{}", due.id),
+            let handled_outcome = match serde_json::from_value::<InboundEvent>(due.event.clone()) {
+                Ok(event) => handle(state, runtime, &due, event, lease_until).await?,
+                Err(_) => Handled::Ignored("unreadable_event".to_string()),
+            };
+            let now = state.clock.now();
+            match handled_outcome {
+                Handled::LeaseExpired => {
+                    tracing::warn!(
+                        event_id = %due.id,
+                        "inbound event lease remaining is shorter than provider_timeout before remote call; yielding"
+                    );
+                    break;
+                }
+                Handled::Applied(outcome) => {
+                    if settle(&state.pool, due.id, due.attempts, "applied", &outcome, now).await? {
+                        finished += 1;
+                    }
+                }
+                Handled::Ignored(outcome) => {
+                    if settle(&state.pool, due.id, due.attempts, "ignored", &outcome, now).await? {
+                        finished += 1;
+                    }
+                }
+                Handled::Retry(outcome) if due.attempts >= runtime.settings.max_attempts => {
+                    if settle(&state.pool, due.id, due.attempts, "failed", &outcome, now).await? {
+                        if let Some(connection) = store::get(&state.pool, due.connection_id).await?
+                        {
+                            store::raise_alert(
+                                &state.pool,
+                                now,
+                                &connection,
+                                AlertKind::InboundFailed,
+                                None,
+                                &format!("A store event could not be applied: {outcome}"),
+                                &format!("inbound|{}", due.id),
+                            )
+                            .await?;
+                        }
+                        finished += 1;
+                    }
+                }
+                Handled::Retry(outcome) => {
+                    let retry_at =
+                        super::config::after(now, runtime.settings.backoff(due.attempts));
+                    sqlx::query(
+                        "UPDATE connector_inbound_events SET lease_until = NULL, \
+                         next_attempt_at = $2, outcome = $3 \
+                         WHERE id = $1 AND state = 'pending' AND attempts = $4",
                     )
+                    .bind(due.id)
+                    .bind(retry_at)
+                    .bind(store::truncate(&outcome, 500))
+                    .bind(due.attempts)
+                    .execute(&state.pool)
                     .await?;
                 }
-                finished += 1;
-            }
-            Handled::Retry(outcome) => {
-                let retry_at = super::config::after(now, runtime.settings.backoff(due.attempts));
-                sqlx::query(
-                    "UPDATE connector_inbound_events SET lease_until = NULL, \
-                     next_attempt_at = $2, outcome = $3 WHERE id = $1",
-                )
-                .bind(due.id)
-                .bind(retry_at)
-                .bind(store::truncate(&outcome, 500))
-                .execute(&state.pool)
-                .await?;
             }
         }
     }
@@ -190,21 +239,24 @@ pub async fn process_due(
 async fn settle(
     pool: &PgPool,
     id: Uuid,
+    expected_attempts: i32,
     final_state: &str,
     outcome: &str,
     now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<bool, sqlx::Error> {
+    let rows = sqlx::query(
         "UPDATE connector_inbound_events SET state = $2, outcome = $3, lease_until = NULL, \
-         processed_at = $4 WHERE id = $1",
+         processed_at = $4 WHERE id = $1 AND state = 'pending' AND attempts = $5",
     )
     .bind(id)
     .bind(final_state)
     .bind(store::truncate(outcome, 500))
     .bind(now)
+    .bind(expected_attempts)
     .execute(pool)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
 }
 
 async fn handle(
@@ -212,6 +264,7 @@ async fn handle(
     runtime: &ConnectorRuntime,
     due: &DueEvent,
     event: InboundEvent,
+    lease_until: DateTime<Utc>,
 ) -> Result<Handled, sqlx::Error> {
     let Some(connection) = store::get(&state.pool, due.connection_id).await? else {
         return Ok(Handled::Ignored("connection_missing".to_string()));
@@ -225,7 +278,9 @@ async fn handle(
     }
     let event = match event {
         InboundEvent::InventoryChanged { inventory_item_id } => {
-            match resolve_inventory(state, runtime, &connection, &inventory_item_id).await? {
+            match resolve_inventory(state, runtime, &connection, &inventory_item_id, lease_until)
+                .await?
+            {
                 Ok(resolved) => resolved,
                 Err(handled) => return Ok(handled),
             }
@@ -433,7 +488,17 @@ async fn handle(
         }
         InboundEvent::ProductChanged {
             provider_product_id,
-        } => product_changed(state, runtime, &connection, due, &provider_product_id).await,
+        } => {
+            product_changed(
+                state,
+                runtime,
+                &connection,
+                due,
+                &provider_product_id,
+                lease_until,
+            )
+            .await
+        }
         InboundEvent::ProductRemoved {
             provider_product_id,
         } => {
@@ -716,6 +781,7 @@ async fn resolve_inventory(
     runtime: &ConnectorRuntime,
     connection: &ConnectionRow,
     inventory_item_id: &str,
+    lease_until: DateTime<Utc>,
 ) -> Result<Result<InboundEvent, Handled>, sqlx::Error> {
     let Some(provider) = connection
         .provider_kind()
@@ -728,6 +794,9 @@ async fn resolve_inventory(
         Err(store::OpenError::Database(error)) => return Err(error),
         Err(_) => return Ok(Err(Handled::Retry("connection_unavailable".to_string()))),
     };
+    if super::config::after(state.clock.now(), runtime.settings.provider_timeout) >= lease_until {
+        return Ok(Err(Handled::LeaseExpired));
+    }
     let resolved = tokio::time::timeout(
         runtime.settings.provider_timeout,
         provider.resolve_inventory(&context, inventory_item_id),
@@ -787,6 +856,7 @@ async fn product_changed(
     connection: &ConnectionRow,
     due: &DueEvent,
     provider_product_id: &str,
+    lease_until: DateTime<Utc>,
 ) -> Result<Handled, sqlx::Error> {
     if !is_linked(&state.pool, connection.id, provider_product_id).await? {
         return Ok(Handled::Ignored("unlinked_product".to_string()));
@@ -812,6 +882,9 @@ async fn product_changed(
         Err(store::OpenError::Database(error)) => return Err(error),
         Err(_) => return Ok(Handled::Retry("connection_unavailable".to_string())),
     };
+    if super::config::after(state.clock.now(), runtime.settings.provider_timeout) >= lease_until {
+        return Ok(Handled::LeaseExpired);
+    }
     let read_at = state.clock.now();
     let fetched = tokio::time::timeout(
         runtime.settings.provider_timeout,
@@ -1022,4 +1095,29 @@ async fn apply_tracking(
     )
     .await?;
     Ok(Handled::Ignored(outcome))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn inbound_batch_size_stays_strictly_within_lease() {
+        // Tight valid lease: lease = 61s, provider_timeout = 30s -> 1 item.
+        assert_eq!(
+            inbound_batch_size(Duration::from_secs(61), Duration::from_secs(30)),
+            1
+        );
+        // 90s / 30s = 3, minus 1 margin = 2 items.
+        assert_eq!(
+            inbound_batch_size(Duration::from_secs(90), Duration::from_secs(30)),
+            2
+        );
+        // Default 300s / 30s = 10, minus 1 = 9, clamped to 8.
+        assert_eq!(
+            inbound_batch_size(Duration::from_secs(300), Duration::from_secs(30)),
+            8
+        );
+    }
 }
