@@ -2601,7 +2601,8 @@ async fn bind_payment_method_inner(
         "UPDATE orders SET revision = revision + 1, payment_method = $2, \
          fiat_checkout_url = $3, paykit_request_reference = $4, \
          paykit_request_state = CASE WHEN $4::text IS NULL THEN NULL ELSE 'preparing' END, \
-         paykit_delivery_state = NULL, paykit_api = NULL, paykit_payment_reference = NULL, \
+         paykit_delivery_state = NULL, paykit_last_checked_at = NULL, \
+         paykit_last_check_completed_at = NULL, paykit_api = NULL, paykit_payment_reference = NULL, \
          paykit_operation_id = NULL, paykit_payment_window_seconds = NULL, paykit_asset = NULL, \
          paykit_amount_minor = NULL, paykit_accepted_assets = NULL, \
          paykit_payment_amounts = NULL, payment_finality = NULL, payment_finality_at = NULL, \

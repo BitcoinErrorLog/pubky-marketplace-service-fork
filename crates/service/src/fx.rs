@@ -189,24 +189,14 @@ impl FxFeedProvider {
     }
 
     /// The fiat currencies a full response from `self` at `feed_url` is
-    /// expected to supply. Used by the FX sampler's per-bucket skip guard so
-    /// partial buckets retry while single-pair or subset endpoints do not
-    /// refetch every tick.
-    pub fn expected_currencies(self, feed_url: &str) -> Vec<Currency> {
-        match self {
-            Self::Bitstamp => match bitstamp_single_pair_currency(feed_url) {
-                Some(currency) => vec![currency],
-                None => vec![Currency::Usd, Currency::Eur, Currency::Gbp],
-            },
-            Self::Coinbase => match coinbase_single_pair_currency(feed_url) {
-                Some(currency) => vec![currency],
-                None => Currency::FIAT.to_vec(),
-            },
-            Self::Kraken => {
-                kraken_query_currencies(feed_url).unwrap_or_else(|| Currency::FIAT.to_vec())
-            }
-            Self::Blocktank | Self::Mempool => Currency::FIAT.to_vec(),
-        }
+    /// expected to supply, derived from [`FxFeedConfig::resolve`] so the FX
+    /// sampler's per-bucket skip guard uses the exact URL-scoped fiat set
+    /// accepted at startup (falling back to the provider-wide set only when
+    /// `feed_url` does not resolve).
+    pub fn expected_currencies(self, feed_url: &str) -> &'static [Currency] {
+        FxFeedConfig::resolve(self, feed_url)
+            .map(|feed| feed.supported_currencies())
+            .unwrap_or_else(|_| self.supported_currencies())
     }
 }
 
@@ -1158,83 +1148,6 @@ fn parse_kraken_envelope(body: &[u8]) -> Result<HashMap<String, Box<RawValue>>, 
         return Err(FxError::Malformed);
     }
     payload.result.map(|obj| obj.0).ok_or(FxError::Malformed)
-}
-
-fn percent_decode_path_segment(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%' {
-            let hi = *bytes.get(idx + 1)?;
-            let lo = *bytes.get(idx + 2)?;
-            let hex_nibble = |b: u8| match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                b'A'..=b'F' => Some(b - b'A' + 10),
-                _ => None,
-            };
-            decoded.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
-            idx += 3;
-        } else {
-            decoded.push(bytes[idx]);
-            idx += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
-}
-
-/// Derives the fiat currency from a Coinbase single-pair spot URL path
-/// (`/v2/prices/BTC-<CCY>/spot` or percent-encoded equivalents).
-fn coinbase_single_pair_currency(feed_url: &str) -> Option<Currency> {
-    let parsed = Url::parse(feed_url).ok()?;
-    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
-    let prices_idx = segments
-        .iter()
-        .position(|segment| segment.eq_ignore_ascii_case("prices"))?;
-    let raw_pair = segments.get(prices_idx + 1)?;
-    let decoded_pair = percent_decode_path_segment(raw_pair)?;
-    let (base, quote) = decoded_pair.split_once('-')?;
-    if !base.eq_ignore_ascii_case("BTC") {
-        return None;
-    }
-    Currency::FIAT
-        .into_iter()
-        .find(|currency| currency.code().eq_ignore_ascii_case(quote))
-}
-
-/// Derives the requested fiat currencies from a Kraken `?pair=...` query
-/// parameter subset. Returns `None` when no `pair=` query is present or no
-/// supported BTC fiat pairs match, falling back to `Currency::FIAT`.
-fn kraken_query_currencies(feed_url: &str) -> Option<Vec<Currency>> {
-    let parsed = Url::parse(feed_url).ok()?;
-    let mut matched = Vec::new();
-    for (key, value) in parsed.query_pairs() {
-        if !key.eq_ignore_ascii_case("pair") {
-            continue;
-        }
-        for raw_token in value.split(',') {
-            let normalized: String = raw_token
-                .trim()
-                .chars()
-                .filter(|c| *c != '/' && *c != '-' && *c != '_')
-                .map(|c| c.to_ascii_uppercase())
-                .collect();
-            if normalized.is_empty() {
-                continue;
-            }
-            for currency in Currency::FIAT {
-                let btc_pair = format!("BTC{}", currency.code());
-                if (kraken_pair_keys(currency).contains(&normalized.as_str())
-                    || normalized == btc_pair)
-                    && !matched.contains(&currency)
-                {
-                    matched.push(currency);
-                }
-            }
-        }
-    }
-    (!matched.is_empty()).then_some(matched)
 }
 
 fn parse_kraken_trade_entry(fields: &[Box<RawValue>]) -> Result<(Decimal, DateTime<Utc>), FxError> {
@@ -5361,65 +5274,56 @@ mod tests {
     }
 
     #[test]
-    fn expected_currencies_derives_coinbase_spot_and_kraken_pair_subsets() {
+    fn expected_currencies_matches_resolved_supported_currencies() {
         assert_eq!(
-            FxFeedProvider::Coinbase
-                .expected_currencies("https://api.coinbase.com/v2/prices/BTC-USD/spot"),
-            vec![Currency::Usd]
+            FxFeedProvider::Blocktank.expected_currencies(FX_URL),
+            &Currency::FIAT
         );
         assert_eq!(
-            FxFeedProvider::Coinbase
-                .expected_currencies("https://api.coinbase.com/v2/prices/btc-eur/spot"),
-            vec![Currency::Eur]
-        );
-        assert_eq!(
-            FxFeedProvider::Coinbase
-                .expected_currencies("https://api.coinbase.com/v2/prices/BTC%2DUSD/spot"),
-            vec![Currency::Usd]
-        );
-        assert_eq!(
-            FxFeedProvider::Coinbase
-                .expected_currencies("https://api.coinbase.com/v2/prices/btc%2deur/spot"),
-            vec![Currency::Eur]
-        );
-        assert_eq!(
-            FxFeedProvider::Coinbase
-                .expected_currencies("https://api.coinbase.com/v2/prices/BTC-U%53D/spot"),
-            vec![Currency::Usd]
-        );
-        assert_eq!(
-            FxFeedProvider::Coinbase
-                .expected_currencies("https://api.coinbase.com/v2/prices/BTC%2D%FF/spot"),
-            Currency::FIAT.to_vec()
-        );
-        assert_eq!(
-            FxFeedProvider::Coinbase
-                .expected_currencies("https://api.coinbase.com/v2/prices/BTC%ZZUSD/spot"),
-            Currency::FIAT.to_vec()
+            FxFeedProvider::Mempool.expected_currencies(MEMPOOL_FX_URL),
+            &Currency::FIAT
         );
         assert_eq!(
             FxFeedProvider::Coinbase.expected_currencies(COINBASE_FX_URL),
-            Currency::FIAT.to_vec()
+            &Currency::FIAT
+        );
+        assert_eq!(
+            FxFeedProvider::Coinbase.expected_currencies("http://127.0.0.1:8080/v2/exchange-rates"),
+            &Currency::FIAT
+        );
+        assert_eq!(
+            FxFeedProvider::Kraken.expected_currencies(KRAKEN_FX_URL),
+            &Currency::FIAT
         );
         assert_eq!(
             FxFeedProvider::Kraken
-                .expected_currencies("https://api.kraken.com/0/public/Ticker?pair=XBTUSD"),
-            vec![Currency::Usd]
+                .expected_currencies("https://api.kraken.com/0/public/Trades?pair=XXBTZUSD"),
+            &[Currency::Usd]
         );
         assert_eq!(
             FxFeedProvider::Kraken.expected_currencies(
-                "https://api.kraken.com/0/public/Ticker?pair=XXBTZUSD,XXBTZEUR"
+                "https://api.kraken.com/0/public/Trades?pair=XXBTZEUR&count=1"
             ),
-            vec![Currency::Usd, Currency::Eur]
+            &[Currency::Eur]
         );
         assert_eq!(
-            FxFeedProvider::Kraken.expected_currencies("https://api.kraken.com/0/public/Ticker"),
-            Currency::FIAT.to_vec()
+            FxFeedProvider::Bitstamp.expected_currencies(BITSTAMP_FX_URL),
+            &[Currency::Usd, Currency::Eur, Currency::Gbp]
         );
         assert_eq!(
             FxFeedProvider::Bitstamp
                 .expected_currencies("https://www.bitstamp.net/api/v2/ticker/btcusd/"),
-            vec![Currency::Usd]
+            &[Currency::Usd]
+        );
+        assert_eq!(
+            FxFeedProvider::Bitstamp
+                .expected_currencies("https://www.bitstamp.net/api/v2/ticker/btceur/"),
+            &[Currency::Eur]
+        );
+        assert_eq!(
+            FxFeedProvider::Bitstamp
+                .expected_currencies("https://www.bitstamp.net/api/v2/ticker/btcgbp/"),
+            &[Currency::Gbp]
         );
     }
 }

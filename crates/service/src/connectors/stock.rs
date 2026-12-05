@@ -68,6 +68,58 @@ pub enum StockOutcome {
     Switched { made_to_order: bool },
 }
 
+/// Required pre-read fence for catalog-originated stock writes. Carrying a
+/// non-optional `expected_revision` and atomic `CatalogStockFence` ensures a
+/// catalog poll can never degrade into an unfenced current-revision write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogStockWriteFence {
+    pub catalog_fence: crate::inventory::CatalogStockFence,
+    pub expected_revision: i64,
+}
+
+/// Mandatory fence for every connector stock write (catalog poll OR inbound
+/// webhook). Eliminates any unfenced connector stock write path at compile time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StockWriteFence {
+    Catalog(CatalogStockWriteFence),
+    Webhook(crate::inventory::WebhookStockFence),
+}
+
+impl StockWriteFence {
+    fn webhook(
+        connection: &ConnectionRow,
+        mapping: &MappingRow,
+        mapping_id: Option<uuid::Uuid>,
+        event_order: Option<(chrono::DateTime<chrono::Utc>, i64)>,
+    ) -> Self {
+        Self::Webhook(crate::inventory::WebhookStockFence {
+            connection_id: connection.id,
+            mapping_id,
+            listing_id: mapping.listing_id.clone(),
+            variant_id: mapping.variant_id.clone(),
+            provider_product_id: mapping.provider_product_id.clone(),
+            provider_variant_id: mapping.provider_variant_id.clone(),
+            event_order,
+        })
+    }
+
+    fn expected_revision(&self) -> Option<i64> {
+        match self {
+            Self::Catalog(c) => Some(c.expected_revision),
+            Self::Webhook(_) => None,
+        }
+    }
+
+    fn to_inventory_fence(&self) -> crate::inventory::ConnectorStockFence {
+        match self {
+            Self::Catalog(c) => {
+                crate::inventory::ConnectorStockFence::Catalog(c.catalog_fence.clone())
+            }
+            Self::Webhook(w) => crate::inventory::ConnectorStockFence::Webhook(w.clone()),
+        }
+    }
+}
+
 /// One store variant's sellable stock, to be applied to the Pubky variant it
 /// is mapped to.
 #[derive(Debug, Clone)]
@@ -80,6 +132,9 @@ pub struct VariantStockRequest<'a> {
     /// The provider's webhook event id, or `None` for a poll. Use it as the
     /// adjustment's external reference so a replay cannot apply twice.
     pub event_id: Option<&'a str>,
+    /// Mandatory connector stock-write fence enforced inside the inventory
+    /// mutation transaction.
+    pub fence: &'a StockWriteFence,
 }
 
 /// Where per-variant store stock lands. The service has listing-level
@@ -122,16 +177,180 @@ fn worker_session(seller_pubky: &str) -> AuthSession {
     }
 }
 
-/// Applies a store stock level to the mapped listing. `event_id` is the
+/// Applies a webhook-originated store stock level to the mapped listing while
+/// atomically validating the live connection + mapping row and bumping
+/// `stock_epoch` inside the inventory mutation transaction. `event_id` is the
 /// provider's event id for a webhook (it also becomes the adjustment's
-/// external reference, so a replay can never apply twice); `None` for a
-/// poll.
+/// external reference, so a replay can never apply twice).
 pub async fn apply_stock_level(
     state: &AppState,
     connection: &ConnectionRow,
     mapping: &MappingRow,
     level: i64,
     event_id: Option<&str>,
+) -> Result<StockOutcome, sqlx::Error> {
+    let fence = StockWriteFence::webhook(connection, mapping, None, None);
+    apply_stock_level_inner(state, connection, mapping, level, event_id, &fence).await
+}
+
+/// Same as [`apply_stock_level`], additionally pinning the exact
+/// `connector_variant_map.id` UUID loaded by the webhook handler so even a
+/// delete-and-recreate mapping replacement fences out the stale webhook.
+pub async fn apply_stock_level_for_webhook(
+    state: &AppState,
+    connection: &ConnectionRow,
+    live: &store::LiveMappingRow,
+    level: i64,
+    event_id: Option<&str>,
+) -> Result<StockOutcome, sqlx::Error> {
+    apply_stock_level_for_webhook_event(state, connection, live, level, event_id, None).await
+}
+
+/// Same as [`apply_stock_level_for_webhook`], additionally enforcing a
+/// monotonic `(stock_observed_at, arrival_seq)` inbound-event watermark so a
+/// delayed retry of an older absolute-stock webhook cannot overwrite a newer
+/// webhook.
+pub async fn apply_stock_level_for_webhook_event(
+    state: &AppState,
+    connection: &ConnectionRow,
+    live: &store::LiveMappingRow,
+    level: i64,
+    event_id: Option<&str>,
+    event_order: Option<(chrono::DateTime<chrono::Utc>, i64)>,
+) -> Result<StockOutcome, sqlx::Error> {
+    let fence = StockWriteFence::webhook(connection, &live.mapping, Some(live.id), event_order);
+    apply_stock_level_inner(state, connection, &live.mapping, level, event_id, &fence).await
+}
+
+const MAX_CATALOG_REBASE_ATTEMPTS: usize = 3;
+
+enum RebaseOutcome {
+    Rebased(CatalogStockWriteFence),
+    Stale,
+    RevisionConflict,
+}
+
+async fn rebase_catalog_fence(
+    pool: &sqlx::PgPool,
+    seller_pubky: &str,
+    fence: &CatalogStockWriteFence,
+) -> Result<RebaseOutcome, sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct RebaseRow {
+        stock_epoch: i64,
+        webhook_revision_bumps: i64,
+        server_revision: i64,
+        last_webhook_received_at: Option<chrono::DateTime<chrono::Utc>>,
+        last_webhook_arrival_seq: Option<i64>,
+        last_catalog_observed_at: Option<chrono::DateTime<chrono::Utc>>,
+        last_catalog_observed_seq: i64,
+    }
+    let row: Option<RebaseRow> = sqlx::query_as(
+        "SELECT m.stock_epoch, m.webhook_revision_bumps, l.server_revision, \
+                m.last_webhook_received_at, m.last_webhook_arrival_seq, \
+                m.last_catalog_observed_at, m.last_catalog_observed_seq \
+         FROM connector_variant_map m \
+         JOIN listings l \
+           ON l.seller_pubky = $3 AND l.listing_id = m.listing_id AND l.deleted_at IS NULL \
+         WHERE m.id = $1 AND m.connection_id = $2",
+    )
+    .bind(fence.catalog_fence.mapping_id)
+    .bind(fence.catalog_fence.connection_id)
+    .bind(seller_pubky)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(RebaseOutcome::Stale);
+    };
+    if crate::inventory::catalog_superseded_by_catalog(
+        row.last_catalog_observed_at,
+        row.last_catalog_observed_seq,
+        fence.catalog_fence.observed_at,
+        fence.catalog_fence.observed_seq,
+    ) || crate::inventory::catalog_superseded_by_webhook(
+        row.last_webhook_received_at,
+        row.last_webhook_arrival_seq,
+        fence.catalog_fence.observed_at,
+        fence.catalog_fence.observed_seq,
+    ) {
+        return Ok(RebaseOutcome::Stale);
+    }
+    if row.stock_epoch != fence.catalog_fence.stock_epoch
+        && !crate::inventory::webhook_strictly_older_than_catalog(
+            row.last_webhook_received_at,
+            row.last_webhook_arrival_seq,
+            fence.catalog_fence.observed_at,
+            fence.catalog_fence.observed_seq,
+        )
+    {
+        return Ok(RebaseOutcome::Stale);
+    }
+    // Rebase ONLY if every intervening `listings.server_revision` increment was
+    // performed by older webhooks on this exact mapping. Any seller adjustment,
+    // order reservation, or sibling-variant write leaves an unaccounted
+    // revision increment and must fail closed as `RevisionConflict`.
+    if !crate::inventory::catalog_revisions_accounted_by_webhooks(
+        fence.expected_revision,
+        row.server_revision,
+        fence.catalog_fence.webhook_revision_bumps,
+        row.webhook_revision_bumps,
+    ) {
+        return Ok(RebaseOutcome::RevisionConflict);
+    }
+    let mut rebased = fence.clone();
+    rebased.catalog_fence.stock_epoch = row.stock_epoch;
+    rebased.catalog_fence.webhook_revision_bumps = row.webhook_revision_bumps;
+    rebased.expected_revision = row.server_revision;
+    Ok(RebaseOutcome::Rebased(rebased))
+}
+
+/// Applies a catalog-polled stock level strictly fenced on connection walk
+/// generation, exact mapping identity/epoch/webhook-revision-bumps, pre-read
+/// `(observed_at, observed_seq)`, and pre-read `expected_revision` inside the
+/// inventory mutation transaction. When ONLY older delayed webhooks on this
+/// exact mapping bumped `stock_epoch`/`server_revision` while this
+/// authoritative catalog read was in flight, rebases `(stock_epoch,
+/// webhook_revision_bumps, expected_revision)` in place up to
+/// [`MAX_CATALOG_REBASE_ATTEMPTS`] while preserving the original
+/// `(walk_generation, observed_at, observed_seq)`.
+pub async fn apply_stock_level_fenced(
+    state: &AppState,
+    connection: &ConnectionRow,
+    mapping: &MappingRow,
+    level: i64,
+    fence: &CatalogStockWriteFence,
+) -> Result<StockOutcome, sqlx::Error> {
+    let mut current = fence.clone();
+    for attempt in 0..=MAX_CATALOG_REBASE_ATTEMPTS {
+        let wrapped = StockWriteFence::Catalog(current.clone());
+        let outcome =
+            apply_stock_level_inner(state, connection, mapping, level, None, &wrapped).await?;
+        if matches!(&outcome, StockOutcome::Retry(code) if code == "catalog_rebase_required")
+            && attempt < MAX_CATALOG_REBASE_ATTEMPTS
+        {
+            match rebase_catalog_fence(&state.pool, &connection.seller_pubky, &current).await? {
+                RebaseOutcome::Rebased(rebased) => {
+                    current = rebased;
+                    continue;
+                }
+                RebaseOutcome::Stale => return Ok(StockOutcome::Ignored("catalog_fence_stale")),
+                RebaseOutcome::RevisionConflict => {
+                    return Ok(StockOutcome::Retry("revision_conflict".to_string()));
+                }
+            }
+        }
+        return Ok(outcome);
+    }
+    unreachable!("loop always returns on attempt == MAX_CATALOG_REBASE_ATTEMPTS")
+}
+
+async fn apply_stock_level_inner(
+    state: &AppState,
+    connection: &ConnectionRow,
+    mapping: &MappingRow,
+    level: i64,
+    event_id: Option<&str>,
+    fence: &StockWriteFence,
 ) -> Result<StockOutcome, sqlx::Error> {
     if let Ok(row) = tracking_row(state, connection, mapping).await? {
         if row_is_made_to_order(state, connection, mapping, row.as_deref()).await? {
@@ -141,6 +360,7 @@ pub async fn apply_stock_level(
                 mapping,
                 row.as_deref(),
                 crate::inventory::StockTracking::Counted(level.max(0)),
+                fence,
             )
             .await;
         }
@@ -166,6 +386,7 @@ pub async fn apply_stock_level(
                             mapping,
                             available: level.max(0),
                             event_id,
+                            fence,
                         },
                     )
                     .await?
@@ -173,7 +394,7 @@ pub async fn apply_stock_level(
             None => StockOutcome::Ignored("multi_variant_listing"),
         }
     } else {
-        apply_listing_stock(state, connection, mapping, level, event_id).await?
+        apply_listing_stock(state, connection, mapping, level, event_id, fence).await?
     };
     if let StockOutcome::MappingError(reason) = &outcome {
         raise_mapping_alert(state, connection, mapping, reason).await?;
@@ -181,12 +402,79 @@ pub async fn apply_stock_level(
     Ok(outcome)
 }
 
-/// Makes the mapped Pubky row made to order: the store sells the variant
-/// without a stock limit.
+/// Makes the mapped Pubky row made to order from a webhook while atomically
+/// validating the live connection + mapping row and bumping `stock_epoch`
+/// inside the inventory mutation transaction.
 pub async fn apply_made_to_order(
     state: &AppState,
     connection: &ConnectionRow,
     mapping: &MappingRow,
+) -> Result<StockOutcome, sqlx::Error> {
+    let fence = StockWriteFence::webhook(connection, mapping, None, None);
+    apply_made_to_order_inner(state, connection, mapping, &fence).await
+}
+
+/// Same as [`apply_made_to_order`], additionally pinning the exact
+/// `connector_variant_map.id` UUID loaded by the webhook handler.
+pub async fn apply_made_to_order_for_webhook(
+    state: &AppState,
+    connection: &ConnectionRow,
+    live: &store::LiveMappingRow,
+) -> Result<StockOutcome, sqlx::Error> {
+    apply_made_to_order_for_webhook_event(state, connection, live, None).await
+}
+
+/// Same as [`apply_made_to_order_for_webhook`], additionally enforcing a
+/// monotonic `(stock_observed_at, arrival_seq)` inbound-event watermark so a
+/// delayed retry cannot overwrite a newer authoritative stock webhook.
+pub async fn apply_made_to_order_for_webhook_event(
+    state: &AppState,
+    connection: &ConnectionRow,
+    live: &store::LiveMappingRow,
+    event_order: Option<(chrono::DateTime<chrono::Utc>, i64)>,
+) -> Result<StockOutcome, sqlx::Error> {
+    let fence = StockWriteFence::webhook(connection, &live.mapping, Some(live.id), event_order);
+    apply_made_to_order_inner(state, connection, &live.mapping, &fence).await
+}
+
+/// Makes the mapped Pubky row made to order while atomically enforcing a
+/// catalog-poll fence inside `inventory::set_stock_tracking_fenced`, rebasing
+/// in place if an older delayed webhook raced with this authoritative catalog
+/// read.
+pub async fn apply_made_to_order_fenced(
+    state: &AppState,
+    connection: &ConnectionRow,
+    mapping: &MappingRow,
+    fence: &CatalogStockWriteFence,
+) -> Result<StockOutcome, sqlx::Error> {
+    let mut current = fence.clone();
+    for attempt in 0..=MAX_CATALOG_REBASE_ATTEMPTS {
+        let wrapped = StockWriteFence::Catalog(current.clone());
+        let outcome = apply_made_to_order_inner(state, connection, mapping, &wrapped).await?;
+        if matches!(&outcome, StockOutcome::Retry(code) if code == "catalog_rebase_required")
+            && attempt < MAX_CATALOG_REBASE_ATTEMPTS
+        {
+            match rebase_catalog_fence(&state.pool, &connection.seller_pubky, &current).await? {
+                RebaseOutcome::Rebased(rebased) => {
+                    current = rebased;
+                    continue;
+                }
+                RebaseOutcome::Stale => return Ok(StockOutcome::Ignored("catalog_fence_stale")),
+                RebaseOutcome::RevisionConflict => {
+                    return Ok(StockOutcome::Retry("revision_conflict".to_string()));
+                }
+            }
+        }
+        return Ok(outcome);
+    }
+    unreachable!("loop always returns on attempt == MAX_CATALOG_REBASE_ATTEMPTS")
+}
+
+async fn apply_made_to_order_inner(
+    state: &AppState,
+    connection: &ConnectionRow,
+    mapping: &MappingRow,
+    fence: &StockWriteFence,
 ) -> Result<StockOutcome, sqlx::Error> {
     let row = match tracking_row(state, connection, mapping).await? {
         Ok(row) => row,
@@ -198,6 +486,7 @@ pub async fn apply_made_to_order(
         mapping,
         row.as_deref(),
         crate::inventory::StockTracking::MadeToOrder,
+        fence,
     )
     .await
 }
@@ -252,14 +541,18 @@ async fn switch_tracking(
     mapping: &MappingRow,
     variant: Option<&str>,
     tracking: crate::inventory::StockTracking,
+    fence: &StockWriteFence,
 ) -> Result<StockOutcome, sqlx::Error> {
     use crate::inventory::TrackingOutcome;
-    let outcome = crate::inventory::set_stock_tracking(
+    let inv_fence = fence.to_inventory_fence();
+    let outcome = crate::inventory::set_stock_tracking_fenced(
         &state.pool,
         &connection.seller_pubky,
         &mapping.listing_id,
         variant,
         tracking,
+        fence.expected_revision(),
+        Some(&inv_fence),
         state.clock.now(),
     )
     .await?;
@@ -268,6 +561,13 @@ async fn switch_tracking(
             made_to_order: tracking == crate::inventory::StockTracking::MadeToOrder,
         },
         TrackingOutcome::Unchanged => StockOutcome::Unchanged,
+        TrackingOutcome::StaleRevision => StockOutcome::Retry("revision_conflict".to_string()),
+        TrackingOutcome::RebaseRequired => {
+            StockOutcome::Retry("catalog_rebase_required".to_string())
+        }
+        TrackingOutcome::FenceSuperseded => StockOutcome::Ignored("catalog_fence_stale"),
+        TrackingOutcome::MappingStale => StockOutcome::Ignored("unmapped_variant"),
+        TrackingOutcome::WebhookSuperseded => StockOutcome::Ignored("superseded_stock_webhook"),
         TrackingOutcome::ListingNotFound => StockOutcome::Ignored("listing_not_found"),
         TrackingOutcome::VariantRequired => StockOutcome::MappingError("variant_required"),
         TrackingOutcome::VariantNotFound => StockOutcome::MappingError("variant_not_found"),
@@ -318,6 +618,69 @@ async fn listing_tracks_variants(
     .await
 }
 
+async fn classify_catalog_revision_mismatch(
+    pool: &sqlx::PgPool,
+    fence: &CatalogStockWriteFence,
+    current_revision: i64,
+) -> Result<StockOutcome, sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct MapEpochRow {
+        stock_epoch: i64,
+        webhook_revision_bumps: i64,
+        last_webhook_received_at: Option<chrono::DateTime<chrono::Utc>>,
+        last_webhook_arrival_seq: Option<i64>,
+        last_catalog_observed_at: Option<chrono::DateTime<chrono::Utc>>,
+        last_catalog_observed_seq: i64,
+    }
+    let row: Option<MapEpochRow> = sqlx::query_as(
+        "SELECT stock_epoch, webhook_revision_bumps, \
+                last_webhook_received_at, last_webhook_arrival_seq, \
+                last_catalog_observed_at, last_catalog_observed_seq \
+         FROM connector_variant_map \
+         WHERE id = $1 AND connection_id = $2",
+    )
+    .bind(fence.catalog_fence.mapping_id)
+    .bind(fence.catalog_fence.connection_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(StockOutcome::Ignored("catalog_fence_stale"));
+    };
+    if crate::inventory::catalog_superseded_by_catalog(
+        row.last_catalog_observed_at,
+        row.last_catalog_observed_seq,
+        fence.catalog_fence.observed_at,
+        fence.catalog_fence.observed_seq,
+    ) || crate::inventory::catalog_superseded_by_webhook(
+        row.last_webhook_received_at,
+        row.last_webhook_arrival_seq,
+        fence.catalog_fence.observed_at,
+        fence.catalog_fence.observed_seq,
+    ) {
+        return Ok(StockOutcome::Ignored("catalog_fence_stale"));
+    }
+    if row.stock_epoch != fence.catalog_fence.stock_epoch {
+        if !crate::inventory::webhook_strictly_older_than_catalog(
+            row.last_webhook_received_at,
+            row.last_webhook_arrival_seq,
+            fence.catalog_fence.observed_at,
+            fence.catalog_fence.observed_seq,
+        ) {
+            return Ok(StockOutcome::Ignored("catalog_fence_stale"));
+        }
+        if crate::inventory::catalog_revisions_accounted_by_webhooks(
+            fence.expected_revision,
+            current_revision,
+            fence.catalog_fence.webhook_revision_bumps,
+            row.webhook_revision_bumps,
+        ) {
+            return Ok(StockOutcome::Retry("catalog_rebase_required".to_string()));
+        }
+        return Ok(StockOutcome::Retry("revision_conflict".to_string()));
+    }
+    Ok(StockOutcome::Retry("revision_conflict".to_string()))
+}
+
 /// Listing-level stock: the listing's `available` is the figure the store's
 /// level is compared with.
 async fn apply_listing_stock(
@@ -326,6 +689,7 @@ async fn apply_listing_stock(
     mapping: &MappingRow,
     level: i64,
     event_id: Option<&str>,
+    fence: &StockWriteFence,
 ) -> Result<StockOutcome, sqlx::Error> {
     let listing: Option<(i64, i64)> = sqlx::query_as(
         "SELECT server_revision, available_quantity FROM listings \
@@ -338,20 +702,31 @@ async fn apply_listing_stock(
     let Some((revision, available)) = listing else {
         return Ok(StockOutcome::Ignored("listing_not_found"));
     };
+    let target_revision = match fence {
+        StockWriteFence::Catalog(c) => {
+            if revision != c.expected_revision {
+                return classify_catalog_revision_mismatch(&state.pool, c, revision).await;
+            }
+            c.expected_revision
+        }
+        StockWriteFence::Webhook(_) => revision,
+    };
     send_adjust(
         state,
         connection,
         mapping,
-        revision,
+        target_revision,
         level.max(0) - available,
         event_id,
         None,
+        fence,
     )
     .await
 }
 
 /// Sends one `inventory.adjust` of `delta`, addressed to a variant when
 /// `variant` names one, and classifies the answer.
+#[allow(clippy::too_many_arguments)]
 async fn send_adjust(
     state: &AppState,
     connection: &ConnectionRow,
@@ -360,8 +735,48 @@ async fn send_adjust(
     delta: i64,
     event_id: Option<&str>,
     variant: Option<&str>,
+    fence: &StockWriteFence,
 ) -> Result<StockOutcome, sqlx::Error> {
     if delta == 0 {
+        match fence {
+            StockWriteFence::Webhook(wf) => {
+                match crate::inventory::bump_webhook_mapping_epoch_if_live(&state.pool, wf).await? {
+                    crate::inventory::ConnectorFenceOutcome::Valid => {}
+                    crate::inventory::ConnectorFenceOutcome::WebhookSuperseded => {
+                        return Ok(StockOutcome::Ignored("superseded_stock_webhook"));
+                    }
+                    crate::inventory::ConnectorFenceOutcome::MappingStale
+                    | crate::inventory::ConnectorFenceOutcome::CatalogStale
+                    | crate::inventory::ConnectorFenceOutcome::CatalogRebaseRequired
+                    | crate::inventory::ConnectorFenceOutcome::RevisionConflict => {
+                        return Ok(StockOutcome::Ignored("unmapped_variant"));
+                    }
+                }
+            }
+            StockWriteFence::Catalog(cf) => {
+                match crate::inventory::record_catalog_observation_if_live(
+                    &state.pool,
+                    &cf.catalog_fence,
+                    &connection.seller_pubky,
+                    cf.expected_revision,
+                )
+                .await?
+                {
+                    crate::inventory::ConnectorFenceOutcome::Valid => {}
+                    crate::inventory::ConnectorFenceOutcome::CatalogRebaseRequired => {
+                        return Ok(StockOutcome::Retry("catalog_rebase_required".to_string()));
+                    }
+                    crate::inventory::ConnectorFenceOutcome::RevisionConflict => {
+                        return Ok(StockOutcome::Retry("revision_conflict".to_string()));
+                    }
+                    crate::inventory::ConnectorFenceOutcome::CatalogStale
+                    | crate::inventory::ConnectorFenceOutcome::MappingStale
+                    | crate::inventory::ConnectorFenceOutcome::WebhookSuperseded => {
+                        return Ok(StockOutcome::Ignored("catalog_fence_stale"));
+                    }
+                }
+            }
+        }
         return Ok(StockOutcome::Unchanged);
     }
     if delta.unsigned_abs() > 1_000_000 {
@@ -369,11 +784,12 @@ async fn send_adjust(
     }
     let request = adjust_request(connection, mapping, revision, delta, event_id, variant);
     let body = Bytes::from(serde_json::to_vec(&request).expect("adjust request serializes"));
-    let response = crate::inventory::adjust_inventory_for(
+    let response = crate::inventory::adjust_inventory_for_fenced(
         state,
         &worker_session(&connection.seller_pubky),
         Ok(body),
         false,
+        Some(fence.to_inventory_fence()),
     )
     .await;
     let status = response.status();
@@ -436,6 +852,9 @@ fn classify_adjust(status: StatusCode, code: &str, delta: i64) -> StockOutcome {
     match (status, code) {
         (StatusCode::OK, _) => StockOutcome::Applied { delta },
         (_, "external_reference_conflict") => StockOutcome::AlreadyApplied,
+        (_, "catalog_fence_stale") => StockOutcome::Ignored("catalog_fence_stale"),
+        (_, "mapping_stale") => StockOutcome::Ignored("unmapped_variant"),
+        (_, "webhook_superseded") => StockOutcome::Ignored("superseded_stock_webhook"),
         (_, "listing_not_found") => StockOutcome::Ignored("listing_not_found"),
         (_, "variant_required") => StockOutcome::MappingError("variant_required"),
         (_, "variant_assertion_mismatch") => {
@@ -443,9 +862,10 @@ fn classify_adjust(status: StatusCode, code: &str, delta: i64) -> StockOutcome {
         }
         // The row became made to order after it was read; the retry switches
         // it back to the store's count.
-        (_, "revision_conflict" | "rate_limited" | "stock_not_tracked") => {
-            StockOutcome::Retry(code.to_string())
-        }
+        (
+            _,
+            "revision_conflict" | "catalog_rebase_required" | "rate_limited" | "stock_not_tracked",
+        ) => StockOutcome::Retry(code.to_string()),
         (StatusCode::TOO_MANY_REQUESTS, _) => StockOutcome::Retry("rate_limited".to_string()),
         (_, "negative_stock" | "stock_overflow" | "inventory_invariant_violation") => {
             StockOutcome::Ignored("stock_refused")
@@ -491,6 +911,7 @@ impl VariantInventory for ServiceVariantInventory {
             mapping,
             available: target,
             event_id,
+            fence,
         } = request;
         if mapping.variant_id.is_empty() {
             return Ok(StockOutcome::MappingError("variant_required"));
@@ -521,14 +942,24 @@ impl VariantInventory for ServiceVariantInventory {
         let Some(variant_available) = variant_available else {
             return Ok(StockOutcome::MappingError("variant_not_found"));
         };
+        let target_revision = match fence {
+            StockWriteFence::Catalog(c) => {
+                if revision != c.expected_revision {
+                    return classify_catalog_revision_mismatch(&state.pool, c, revision).await;
+                }
+                c.expected_revision
+            }
+            StockWriteFence::Webhook(_) => revision,
+        };
         send_adjust(
             state,
             connection,
             mapping,
-            revision,
+            target_revision,
             target.max(0) - variant_available,
             event_id,
             Some(&mapping.variant_id),
+            fence,
         )
         .await
     }

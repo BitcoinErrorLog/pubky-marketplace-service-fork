@@ -42,14 +42,34 @@ pub const TRACKING_HISTORY_MAX: usize = 100;
 /// over are refused while its finality is `pending` or `reverted`. Orders
 /// paid any other way carry no finality and are never refused here.
 fn guard_payment_final(order: &OrderRow) -> Option<CommandFailure> {
-    match order.payment_finality.as_deref() {
-        Some("pending" | "reverted") => Some(CommandFailure::refused_with_reason(
+    let is_usdt = order.payment_method.as_deref() == Some("usdt")
+        || order.payment_asset.as_deref() == Some("USDT")
+        || order
+            .paykit_observation
+            .as_ref()
+            .and_then(|v| v.get("asset"))
+            .and_then(|v| v.as_str())
+            == Some("USDT");
+    let unknown_dual_rail = order.paykit_second_rail_at.is_some() && order.payment_asset.is_none();
+    let unknown_denomination = order.payment_method.as_deref() == Some("paykit")
+        && order.payment_asset.is_none()
+        && order.paykit_asset.as_deref().is_some_and(|asset| {
+            crate::payment_attempt::PaymentAsset::from_column(asset).is_none()
+        });
+    let unfinalized = matches!(
+        order.payment_finality.as_deref(),
+        Some("pending" | "reverted")
+    ) || ((is_usdt || unknown_dual_rail || unknown_denomination)
+        && order.payment_finality.as_deref() != Some("final"));
+    if unfinalized {
+        Some(CommandFailure::refused_with_reason(
             crate::refusal_audit::RefusalKind::InvalidState,
             ErrorCode::InvalidState,
             "The USDT payment is not final yet, so this order cannot be fulfilled.",
             REASON_PAYMENT_NOT_FINAL,
-        )),
-        _ => None,
+        ))
+    } else {
+        None
     }
 }
 

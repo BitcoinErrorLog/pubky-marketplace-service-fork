@@ -97,6 +97,7 @@ async fn made_to_order(app: &TestApp, seller: &str, variant: Option<&str>) -> Tr
         "boots_01",
         variant,
         StockTracking::MadeToOrder,
+        None,
         app.clock.now(),
     )
     .await
@@ -343,6 +344,7 @@ async fn counting_again_puts_the_stores_units_on_sale_and_keeps_every_sale(pool:
         "boots_01",
         None,
         StockTracking::Counted(4),
+        None,
         app.clock.now(),
     )
     .await
@@ -360,6 +362,7 @@ async fn counting_again_puts_the_stores_units_on_sale_and_keeps_every_sale(pool:
             "boots_01",
             None,
             StockTracking::Counted(9),
+            None,
             app.clock.now(),
         )
         .await
@@ -650,6 +653,7 @@ async fn a_tracking_switch_racing_holds_never_loses_or_invents_a_unit(pool: PgPo
             "boots_01",
             None,
             StockTracking::Counted(3),
+            None,
             app.clock.now(),
         );
         let (_, _, _, switched) = tokio::join!(
@@ -680,4 +684,86 @@ async fn a_tracking_switch_racing_holds_never_loses_or_invents_a_unit(pool: PgPo
         );
         assert_books_balance(&app.pool).await;
     }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn set_stock_tracking_enforces_expected_revision_atomically(pool: PgPool) {
+    let app = test_app(pool).await;
+    let seller = new_actor(&app).await;
+    execute(&app, &seller.token, &register_command(&seller.pubky, 5)).await;
+    let rev = revision(&app.pool, &seller.pubky).await;
+
+    // Stale expected_revision must fail atomically with StaleRevision without mutating.
+    assert_eq!(
+        set_stock_tracking(
+            &app.pool,
+            &seller.pubky,
+            "boots_01",
+            None,
+            StockTracking::MadeToOrder,
+            Some(rev - 1),
+            app.clock.now(),
+        )
+        .await
+        .expect("stale switch"),
+        TrackingOutcome::StaleRevision
+    );
+    assert_eq!(revision(&app.pool, &seller.pubky).await, rev);
+    assert!(!listing(&app.pool, &seller.pubky).await.5);
+
+    // Exact expected_revision switches and bumps server_revision by 1.
+    assert_eq!(
+        set_stock_tracking(
+            &app.pool,
+            &seller.pubky,
+            "boots_01",
+            None,
+            StockTracking::MadeToOrder,
+            Some(rev),
+            app.clock.now(),
+        )
+        .await
+        .expect("exact switch to made-to-order"),
+        TrackingOutcome::Switched {
+            server_revision: rev + 1
+        }
+    );
+    assert!(listing(&app.pool, &seller.pubky).await.5);
+
+    // Switching back to Counted with stale revision fails atomically; exact revision succeeds.
+    assert_eq!(
+        set_stock_tracking(
+            &app.pool,
+            &seller.pubky,
+            "boots_01",
+            None,
+            StockTracking::Counted(7),
+            Some(rev),
+            app.clock.now(),
+        )
+        .await
+        .expect("stale switch to counted"),
+        TrackingOutcome::StaleRevision
+    );
+    assert!(listing(&app.pool, &seller.pubky).await.5);
+    assert_eq!(
+        set_stock_tracking(
+            &app.pool,
+            &seller.pubky,
+            "boots_01",
+            None,
+            StockTracking::Counted(7),
+            Some(rev + 1),
+            app.clock.now(),
+        )
+        .await
+        .expect("exact switch to counted"),
+        TrackingOutcome::Switched {
+            server_revision: rev + 2
+        }
+    );
+    assert_eq!(
+        listing(&app.pool, &seller.pubky).await,
+        (7, 0, 0, 7, "available".to_string(), false)
+    );
 }

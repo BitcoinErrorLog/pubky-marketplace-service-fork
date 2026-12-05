@@ -917,10 +917,418 @@ impl ReviewOutcome {
     }
 }
 
+/// Appends an immutable operator resolution or finality-confirmation decision
+/// to `paykit_attempt_resolutions` inside the caller's transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_attempt_resolution(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    invoice_id: Uuid,
+    action: &str,
+    review_reason: Option<&str>,
+    observation_status: Option<&str>,
+    note: &str,
+    operator: &str,
+    recorded_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let inferred_hash = (action == "refunded")
+        .then(|| crate::refund_destination::normalize_nonzero_transaction_hash(note))
+        .flatten();
+    record_attempt_resolution_with_refund_tx(
+        tx,
+        order_id,
+        invoice_id,
+        action,
+        review_reason,
+        observation_status,
+        note,
+        inferred_hash.as_deref(),
+        operator,
+        recorded_at,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_attempt_resolution_with_refund_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    invoice_id: Uuid,
+    action: &str,
+    review_reason: Option<&str>,
+    observation_status: Option<&str>,
+    note: &str,
+    refund_tx_hash: Option<&str>,
+    operator: &str,
+    recorded_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO paykit_attempt_resolutions \
+             (id, order_id, invoice_id, action, review_reason, observation_status, \
+              note, refund_tx_hash, operator, recorded_at) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10 \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM paykit_attempt_resolutions r \
+             WHERE r.order_id = $2 \
+               AND r.invoice_id = $3 \
+               AND r.action = $4 \
+               AND r.note = $7 \
+               AND r.operator = $9 \
+               AND r.recorded_at = $10 \
+         )",
+    )
+    .bind(Uuid::new_v4())
+    .bind(order_id)
+    .bind(invoice_id)
+    .bind(action)
+    .bind(review_reason)
+    .bind(observation_status)
+    .bind(note)
+    .bind(refund_tx_hash)
+    .bind(operator)
+    .bind(recorded_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct SupersededDecisionRow {
+    state: String,
+    resolution_outcome: Option<String>,
+    review_reason: Option<String>,
+    observation_status: Option<String>,
+}
+
+/// Returns `true` when an operator already resolved a USDT finality review for
+/// `(order_id, invoice_id)` as `refunded` (checked under row lock on
+/// `paykit_superseded_attempts` and against immutable `paykit_attempt_resolutions`
+/// so a subsequent second-rail reopen cannot mask a prior refund).
+pub(crate) async fn has_refunded_usdt_finality_decision(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    invoice_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<SupersededDecisionRow> = sqlx::query_as(
+        "SELECT state, resolution_outcome, review_reason, \
+                observation->>'status' AS observation_status \
+         FROM paykit_superseded_attempts \
+         WHERE order_id = $1 AND invoice_id = $2 FOR UPDATE",
+    )
+    .bind(order_id)
+    .bind(invoice_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(row) = row {
+        if row.state == "resolved"
+            && row.resolution_outcome.as_deref() == Some("refunded")
+            && row.review_reason.as_deref() == Some("detected_unconfirmed")
+            && matches!(
+                row.observation_status.as_deref(),
+                Some("usdt_finality_pending" | "usdt_finality_reverted")
+            )
+        {
+            return Ok(true);
+        }
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM paykit_attempt_resolutions \
+             WHERE order_id = $1 AND invoice_id = $2 \
+               AND action = 'refunded' \
+               AND review_reason = 'detected_unconfirmed' \
+               AND observation_status IN ('usdt_finality_pending', 'usdt_finality_reverted') \
+         )",
+    )
+    .bind(order_id)
+    .bind(invoice_id)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+/// Harvests normalized lowercase alternate USDT txids from an observation JSON
+/// document, separating:
+/// - `explicit_refunded`: txids explicitly tied to `outcome == "refunded"` in
+///   `prior_resolution` chains or explicit `refunded_alternate_txids`;
+/// - `explicit_dismissed`: txids explicitly tied to `outcome == "dismissed"` in
+///   `prior_resolution` chains or `dismissed_unconfirmed_alternate_txids`;
+/// - `legacy_resolved`: untyped txids present in `resolved_alternate_txids`.
+fn partition_observation_alternate_txids(
+    obs: &serde_json::Value,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut explicit_refunded = Vec::new();
+    let mut explicit_dismissed = Vec::new();
+    let mut legacy_resolved = Vec::new();
+    let push_unique = |target: &mut Vec<String>, s: &str| {
+        let norm = s.to_ascii_lowercase();
+        if !target.contains(&norm) {
+            target.push(norm);
+        }
+    };
+    let extract_pr_txids = |pr: &serde_json::Value, target: &mut Vec<String>| {
+        if let Some(arr) = pr
+            .get("alternate_txids")
+            .and_then(serde_json::Value::as_array)
+        {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    push_unique(target, s);
+                }
+            }
+        }
+        if let Some(arr) = pr
+            .get("alternate_transfers")
+            .and_then(serde_json::Value::as_array)
+        {
+            for entry in arr {
+                if let Some(s) = entry.get("txid").and_then(serde_json::Value::as_str) {
+                    push_unique(target, s);
+                }
+            }
+        }
+        if let Some(s) = pr.get("alternate_txid").and_then(serde_json::Value::as_str) {
+            push_unique(target, s);
+        }
+    };
+    let mut harvest_from_obj = |obj: &serde_json::Value| {
+        if let Some(arr) = obj
+            .get("refunded_alternate_txids")
+            .and_then(serde_json::Value::as_array)
+        {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    push_unique(&mut explicit_refunded, s);
+                }
+            }
+        }
+        if let Some(map) = obj
+            .get("alternate_refunds")
+            .and_then(serde_json::Value::as_object)
+        {
+            for tx in map.keys() {
+                push_unique(&mut explicit_refunded, tx);
+            }
+        }
+        if let Some(arr) = obj
+            .get("resolved_alternate_txids")
+            .and_then(serde_json::Value::as_array)
+        {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    push_unique(&mut legacy_resolved, s);
+                }
+            }
+        }
+        if let Some(arr) = obj
+            .get("dismissed_unconfirmed_alternate_txids")
+            .and_then(serde_json::Value::as_array)
+        {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    push_unique(&mut explicit_dismissed, s);
+                }
+            }
+        }
+        // Walk any nested `prior_resolution` chain so multi-hop reopens retain
+        // explicit `refunded` vs `dismissed` attribution without letting a
+        // legacy multi-alternate single-hash resolution suppress unrefunded txids.
+        let mut cursor = obj.get("prior_resolution");
+        let mut depth = 0usize;
+        while let Some(pr) = cursor {
+            if depth >= 16 {
+                break;
+            }
+            depth += 1;
+            if pr.get("status").and_then(serde_json::Value::as_str)
+                == Some("usdt_different_transfer")
+            {
+                match pr.get("outcome").and_then(serde_json::Value::as_str) {
+                    Some("refunded") => {
+                        let has_explicit_coverage = pr.get("refunded_alternate_txids").is_some()
+                            || pr.get("alternate_refunds").is_some();
+                        if let Some(arr) = pr
+                            .get("refunded_alternate_txids")
+                            .and_then(serde_json::Value::as_array)
+                        {
+                            for v in arr {
+                                if let Some(s) = v.as_str() {
+                                    push_unique(&mut explicit_refunded, s);
+                                }
+                            }
+                        }
+                        if let Some(map) = pr
+                            .get("alternate_refunds")
+                            .and_then(serde_json::Value::as_object)
+                        {
+                            for tx in map.keys() {
+                                push_unique(&mut explicit_refunded, tx);
+                            }
+                        }
+                        if !has_explicit_coverage {
+                            let mut legacy_pr_txids = Vec::new();
+                            extract_pr_txids(pr, &mut legacy_pr_txids);
+                            if legacy_pr_txids.len() == 1 {
+                                push_unique(&mut explicit_refunded, &legacy_pr_txids[0]);
+                            }
+                        }
+                    }
+                    Some("dismissed") => extract_pr_txids(pr, &mut explicit_dismissed),
+                    _ => {}
+                }
+            }
+            cursor = pr.get("prior_resolution");
+        }
+    };
+    harvest_from_obj(obs);
+    for nested_key in ["usdt_different_transfer", "prior_usdt_different_transfer"] {
+        if let Some(nested) = obs.get(nested_key) {
+            harvest_from_obj(nested);
+        }
+    }
+    (explicit_refunded, explicit_dismissed, legacy_resolved)
+}
+
+/// Collects every per-transfer `alternate_refunds` mapping recorded anywhere in
+/// an observation document (top-level, nested `usdt_different_transfer` /
+/// `prior_usdt_different_transfer`, and bounded `prior_resolution` chains) so
+/// second-rail, finality-escalation, and handoff transitions never drop prior
+/// partial alternate refund hashes.
+pub(crate) fn collect_alternate_refunds(
+    obs: &serde_json::Value,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::new();
+    let mut harvest_from_obj = |obj: &serde_json::Value| {
+        if let Some(map) = obj
+            .get("alternate_refunds")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (k, v) in map {
+                out.entry(k.to_ascii_lowercase())
+                    .or_insert_with(|| v.clone());
+            }
+        }
+        let mut cursor = obj.get("prior_resolution");
+        let mut depth = 0usize;
+        while let Some(pr) = cursor {
+            depth += 1;
+            if depth > 16 {
+                break;
+            }
+            if let Some(map) = pr
+                .get("alternate_refunds")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (k, v) in map {
+                    out.entry(k.to_ascii_lowercase())
+                        .or_insert_with(|| v.clone());
+                }
+            }
+            cursor = pr.get("prior_resolution");
+        }
+    };
+    harvest_from_obj(obs);
+    for nested_key in ["usdt_different_transfer", "prior_usdt_different_transfer"] {
+        if let Some(nested) = obs.get(nested_key) {
+            harvest_from_obj(nested);
+        }
+    }
+    out
+}
+
+/// Collects every normalized lowercase alternate USDT `txid` permanently
+/// resolved as `refunded` in an observation document. Reconciles legacy
+/// untyped `resolved_alternate_txids` against explicit `dismissed` history: any
+/// txid with an explicit `dismissed` outcome and NO explicit `refunded` outcome
+/// is subtracted so legacy cumulative rows where a zero-conf alternate was
+/// dismissed never suppress it if it later confirms in a block.
+pub(crate) fn collect_resolved_alternate_txids(obs: &serde_json::Value) -> Vec<String> {
+    let (explicit_refunded, explicit_dismissed, legacy_resolved) =
+        partition_observation_alternate_txids(obs);
+    let mut txids = explicit_refunded;
+    for tx in legacy_resolved {
+        let explicitly_dismissed = explicit_dismissed
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&tx));
+        if !explicitly_dismissed && !txids.iter().any(|r| r.eq_ignore_ascii_case(&tx)) {
+            txids.push(tx);
+        }
+    }
+    txids
+}
+
+/// Collects every normalized lowercase alternate USDT `txid` previously
+/// dismissed while explicitly zero-confirmation (`outcome == "dismissed"`),
+/// excluding only txids with an explicit `refunded` outcome (NOT excluding
+/// legacy untyped `resolved_alternate_txids` entries that lack refund proof).
+/// These txids suppress duplicate zero-confirmation reopen spam, but MUST
+/// reopen immediately if the same txid later confirms or enters a block.
+pub(crate) fn collect_dismissed_unconfirmed_alternate_txids(
+    obs: &serde_json::Value,
+) -> Vec<String> {
+    let (explicit_refunded, explicit_dismissed, _legacy_resolved) =
+        partition_observation_alternate_txids(obs);
+    explicit_dismissed
+        .into_iter()
+        .filter(|tx| !explicit_refunded.iter().any(|r| r.eq_ignore_ascii_case(tx)))
+        .collect()
+}
+
+/// Returns `true` when resolving this `needs_review` attempt as
+/// `ReviewOutcome::Refunded` evidences an Arbitrum USDT refund (requiring a
+/// strict nonzero `0x` + 64-hex Arbitrum transaction hash and cross-order
+/// uniqueness via `refund_destination::claim_unique_usdt_refund_tx`).
+///
+/// Bitcoin-rail reviews (including `payment_settled` where the second rail is
+/// Bitcoin on a USDT-paid order) return `false` so Bitcoin refund references
+/// are not forced into EVM `0x` hash format.
+fn is_usdt_attempt_review(
+    review_reason: &str,
+    observation_status: Option<&str>,
+    observation: Option<&serde_json::Value>,
+) -> bool {
+    if matches!(
+        observation_status,
+        Some(
+            "usdt_finality_pending"
+                | "usdt_finality_reverted"
+                | "usdt_different_transfer"
+                | "usdt_on_released_attempt"
+        )
+    ) {
+        return true;
+    }
+    let Some(obs) = observation else {
+        return false;
+    };
+    let asset_is_usdt = |v: &serde_json::Value| {
+        v.get("asset")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("USDT"))
+    };
+    if asset_is_usdt(obs) {
+        return true;
+    }
+    if obs.get("observation").is_some_and(asset_is_usdt) {
+        return true;
+    }
+    if review_reason == "detected_unconfirmed"
+        && observation_status == Some("expired_detected_unconfirmed")
+        && obs.get("order_observation").is_some_and(asset_is_usdt)
+    {
+        return true;
+    }
+    false
+}
+
 /// Records an operator's outcome for one `needs_review` attempt. Returns
 /// false when the attempt is not waiting for review (unknown, or already
 /// resolved). The note (refund reference or reason) and the operator are
 /// required, and `Dismissed` is refused unless no money was confirmed.
+///
+/// For any USDT-rail review resolved as `ReviewOutcome::Refunded`, `note` MUST
+/// be a valid nonzero Arbitrum transaction hash (`0x` + 64 hex) not recorded
+/// on any other order (or pass an explicit `refund_tx_hash` via
+/// [`resolve_needs_review_with_refund_tx`]).
 pub async fn resolve_needs_review(
     pool: &PgPool,
     order_id: Uuid,
@@ -930,6 +1338,386 @@ pub async fn resolve_needs_review(
     operator: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
+    resolve_needs_review_with_refund_tx(
+        pool, order_id, invoice_id, outcome, note, None, operator, now,
+    )
+    .await
+}
+
+/// Filters already-resolved alternate USDT transfers out of a
+/// `usdt_different_transfer` observation object:
+/// - `refunded_txids` (permanently resolved via `Refunded`, compared
+///   case-insensitively) are always removed regardless of confirmation state;
+/// - `dismissed_unconfirmed_txids` (previously dismissed while explicitly
+///   zero-confirmation) are removed ONLY while the entry itself remains
+///   explicitly unconfirmed, so any confirmed/included/finalized/unknown entry
+///   is preserved as an unresolved mandatory-refund obligation.
+///
+/// Returns `None` when zero unresolved alternate transfers remain; otherwise
+/// returns a cleaned copy whose `alternate_transfers` array and top-level
+/// `alternate_*` summary fields reflect only the remaining unresolved transfers.
+pub(crate) fn filter_unresolved_alternate_diff(
+    diff_obj: &serde_json::Value,
+    refunded_txids: &[String],
+    dismissed_unconfirmed_txids: &[String],
+) -> Option<serde_json::Value> {
+    let is_refunded = |txid: &str| {
+        refunded_txids
+            .iter()
+            .any(|resolved| resolved.eq_ignore_ascii_case(txid))
+    };
+    let is_dismissed_unconfirmed = |txid: &str| {
+        dismissed_unconfirmed_txids
+            .iter()
+            .any(|dismissed| dismissed.eq_ignore_ascii_case(txid))
+    };
+    let entries: Vec<serde_json::Value> = if let Some(arr) = diff_obj
+        .get("alternate_transfers")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        arr.clone()
+    } else if let Some(txid) = diff_obj
+        .get("alternate_txid")
+        .and_then(serde_json::Value::as_str)
+    {
+        let mut entry = serde_json::json!({
+            "txid": txid,
+            "amount_minor": diff_obj.get("alternate_amount_minor").cloned().unwrap_or(serde_json::Value::Null),
+            "finalized": diff_obj.get("alternate_finalized").cloned().unwrap_or(serde_json::Value::Null),
+            "amount_matched": diff_obj.get("alternate_amount_matched").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            "confirmations": diff_obj.get("alternate_confirmations").cloned().unwrap_or(serde_json::Value::Null),
+            "observed_at": diff_obj.get("observed_at").cloned().unwrap_or(serde_json::Value::Null),
+        });
+        if let Some(inc) = diff_obj.get("alternate_included") {
+            entry["included"] = inc.clone();
+        }
+        if let Some(st) = diff_obj.get("alternate_status") {
+            entry["status"] = st.clone();
+        }
+        if let Some(on_time) = diff_obj.get("alternate_paid_on_time") {
+            entry["paid_on_time"] = on_time.clone();
+        }
+        if let Some(late) = diff_obj.get("late_settlement") {
+            entry["late_settlement"] = late.clone();
+        }
+        vec![entry]
+    } else {
+        Vec::new()
+    };
+
+    let remaining: Vec<serde_json::Value> = entries
+        .into_iter()
+        .filter(|entry| {
+            let Some(tx) = entry.get("txid").and_then(serde_json::Value::as_str) else {
+                return true;
+            };
+            if is_refunded(tx) {
+                return false;
+            }
+            if is_dismissed_unconfirmed(tx) && alternate_transfer_is_explicitly_unconfirmed(entry) {
+                return false;
+            }
+            true
+        })
+        .collect();
+    if remaining.is_empty() {
+        return None;
+    }
+
+    let mut cleaned = diff_obj.clone();
+    if let Some(map) = cleaned.as_object_mut() {
+        if let Some(latest) = remaining.last() {
+            if let Some(tx) = latest.get("txid") {
+                map.insert("alternate_txid".into(), tx.clone());
+            }
+            if let Some(amt) = latest.get("amount_minor") {
+                map.insert("alternate_amount_minor".into(), amt.clone());
+            }
+            if let Some(fin) = latest.get("finalized") {
+                map.insert("alternate_finalized".into(), fin.clone());
+            }
+            if let Some(inc) = latest.get("included") {
+                map.insert("alternate_included".into(), inc.clone());
+            } else {
+                map.remove("alternate_included");
+            }
+            if let Some(st) = latest.get("status") {
+                map.insert("alternate_status".into(), st.clone());
+            } else {
+                map.remove("alternate_status");
+            }
+            if let Some(matched) = latest.get("amount_matched") {
+                map.insert("alternate_amount_matched".into(), matched.clone());
+            }
+            if let Some(confs) = latest.get("confirmations") {
+                map.insert("alternate_confirmations".into(), confs.clone());
+            }
+            if let Some(on_time) = latest.get("paid_on_time") {
+                map.insert("alternate_paid_on_time".into(), on_time.clone());
+            }
+            if let Some(late) = latest.get("late_settlement") {
+                map.insert("late_settlement".into(), late.clone());
+            }
+        }
+        map.insert(
+            "alternate_transfers".into(),
+            serde_json::Value::Array(remaining),
+        );
+    }
+    Some(cleaned)
+}
+
+/// Returns `true` when an alternate USDT transfer entry is explicitly
+/// unconfirmed (zero confirmations, not finalized, not included, and status if
+/// present is `unconfirmed` / `zero_confirmation`). Missing or unknown
+/// confirmation metadata fails closed (`false`) so legacy or partial rows
+/// cannot be dismissed without refunding confirmed funds.
+fn alternate_transfer_is_explicitly_unconfirmed(entry: &serde_json::Value) -> bool {
+    let confirmations_zero = entry
+        .get("confirmations")
+        .and_then(serde_json::Value::as_u64)
+        == Some(0);
+    let not_finalized = entry.get("finalized").and_then(serde_json::Value::as_bool) == Some(false);
+    let not_included = match entry.get("included") {
+        Some(v) => v.as_bool() == Some(false),
+        None => true,
+    };
+    let status_ok = match entry.get("status") {
+        Some(v) => matches!(v.as_str(), Some("unconfirmed" | "zero_confirmation")),
+        None => true,
+    };
+    confirmations_zero && not_finalized && not_included && status_ok
+}
+
+/// Returns `true` when a `usdt_different_transfer` review carries any
+/// unresolved alternate transfer that is confirmed, included, finalized, or
+/// has unknown confirmation metadata (fail-closed), meaning `Dismissed` must
+/// be refused and the row can close only as `Refunded` with a valid nonzero
+/// Arbitrum transaction hash. Already-resolved txids recorded in
+/// `resolved_alternate_txids` / `prior_resolution` are excluded so an
+/// already-refunded transfer can never force a duplicate refund.
+fn usdt_different_transfer_requires_refund(observation: Option<&serde_json::Value>) -> bool {
+    let Some(obs) = observation else {
+        return true;
+    };
+    let resolved_txids = collect_resolved_alternate_txids(obs);
+    let is_resolved = |txid: &str| {
+        resolved_txids
+            .iter()
+            .any(|resolved| resolved.eq_ignore_ascii_case(txid))
+    };
+    if let Some(arr) = obs
+        .get("alternate_transfers")
+        .and_then(serde_json::Value::as_array)
+    {
+        if !arr.is_empty() {
+            return arr
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .get("txid")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|tx| !is_resolved(tx))
+                })
+                .any(|entry| !alternate_transfer_is_explicitly_unconfirmed(entry));
+        }
+    }
+    if obs
+        .get("alternate_txid")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_resolved)
+    {
+        return false;
+    }
+    let confirmations_zero = obs
+        .get("alternate_confirmations")
+        .and_then(serde_json::Value::as_u64)
+        == Some(0);
+    let not_finalized = obs
+        .get("alternate_finalized")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    let not_included = match obs.get("alternate_included") {
+        Some(v) => v.as_bool() == Some(false),
+        None => true,
+    };
+    let status_ok = match obs.get("alternate_status") {
+        Some(v) => matches!(v.as_str(), Some("unconfirmed" | "zero_confirmation")),
+        None => true,
+    };
+    !(confirmations_zero && not_finalized && not_included && status_ok)
+}
+
+fn is_usdt_different_transfer_row(
+    reason: &str,
+    observation_status: Option<&str>,
+    observation: Option<&serde_json::Value>,
+) -> bool {
+    reason == "upstream_inconsistent"
+        && (observation_status == Some("usdt_different_transfer")
+            || observation.is_some_and(|obs| {
+                obs.get("alternate_transfers").is_some() || obs.get("alternate_txid").is_some()
+            }))
+}
+
+/// One per-transfer Arbitrum USDT refund entry mapping a specific alternate
+/// transfer tx hash (`alternate_txid`) on a `usdt_different_transfer` review to
+/// its verified nonzero Arbitrum refund transaction hash (`refund_tx_hash`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlternateTransferRefund {
+    pub alternate_txid: String,
+    pub refund_tx_hash: String,
+}
+
+fn truncate_audit_note(text: &str) -> String {
+    text.chars().take(500).collect()
+}
+
+/// Same as [`resolve_needs_review`], accepting an explicit `refund_tx_hash`
+/// when resolving a USDT review as `ReviewOutcome::Refunded` with a separate
+/// human-readable `note`. `Dismissed` is refused for confirmed-money reasons
+/// (`payment_settled`, `other_rail`, and any `usdt_different_transfer` row
+/// carrying a confirmed, included, finalized, or unknown-confirmation
+/// alternate transfer). For multi-alternate `usdt_different_transfer` rows
+/// carrying 2 or more unrefunded transfers, callers must use
+/// [`resolve_needs_review_for_alternates`] to target each transfer explicitly.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_needs_review_with_refund_tx(
+    pool: &PgPool,
+    order_id: Uuid,
+    invoice_id: Uuid,
+    outcome: ReviewOutcome,
+    note: &str,
+    refund_tx_hash: Option<&str>,
+    operator: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    resolve_needs_review_for_alternates(
+        pool,
+        order_id,
+        invoice_id,
+        outcome,
+        note,
+        refund_tx_hash,
+        &[],
+        operator,
+        now,
+    )
+    .await
+}
+
+/// Outcome of resolving an open `needs_review` Paykit attempt via
+/// [`resolve_needs_review_for_alternates_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlternateResolveOutcome {
+    /// No open `needs_review` row matched `(order_id, invoice_id)`.
+    NotFound,
+    /// One or more targeted alternate transfers were recorded as refunded while
+    /// the attempt remains in `needs_review` for `remaining_alternate_txids`.
+    PartialRefund {
+        remaining_alternate_txids: Vec<String>,
+    },
+    /// A non-`usdt_different_transfer` review was archived and handed off in
+    /// place to `needs_review` for unresolved nested alternate transfers.
+    HandedOff {
+        remaining_alternate_txids: Vec<String>,
+    },
+    /// The attempt transitioned to terminal `state = 'resolved'`.
+    Resolved,
+}
+
+/// Formats an [`AlternateResolveOutcome`] for the `paykit-attempts-admin` CLI,
+/// guaranteeing partial refunds and nested-alternate handoffs are never
+/// misreported as fully `resolved`.
+pub fn format_cli_resolve_outcome(outcome: &AlternateResolveOutcome) -> anyhow::Result<String> {
+    match outcome {
+        AlternateResolveOutcome::NotFound => {
+            anyhow::bail!("no released attempt with that order and invoice is waiting for review")
+        }
+        AlternateResolveOutcome::PartialRefund {
+            remaining_alternate_txids,
+        } => Ok(format!(
+            "partial_refund recorded (still needs_review; {} remaining alternate transfer(s): {})",
+            remaining_alternate_txids.len(),
+            remaining_alternate_txids.join(", ")
+        )),
+        AlternateResolveOutcome::HandedOff {
+            remaining_alternate_txids,
+        } => Ok(format!(
+            "handed_off (still needs_review; {} remaining alternate transfer(s): {})",
+            remaining_alternate_txids.len(),
+            remaining_alternate_txids.join(", ")
+        )),
+        AlternateResolveOutcome::Resolved => Ok("resolved".to_string()),
+    }
+}
+
+/// Resolves an open `needs_review` Paykit attempt with explicit per-transfer
+/// refund targeting for multi-alternate `usdt_different_transfer` rows.
+///
+/// Returns `Ok(true)` when a partial refund, handoff, or full resolution was
+/// recorded, and `Ok(false)` when no matching `needs_review` row existed.
+/// Callers that distinguish partial refunds from final resolution (such as
+/// `paykit-attempts-admin`) should use
+/// [`resolve_needs_review_for_alternates_outcome`].
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_needs_review_for_alternates(
+    pool: &PgPool,
+    order_id: Uuid,
+    invoice_id: Uuid,
+    outcome: ReviewOutcome,
+    note: &str,
+    refund_tx_hash: Option<&str>,
+    alternate_refunds: &[AlternateTransferRefund],
+    operator: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let result = resolve_needs_review_for_alternates_outcome(
+        pool,
+        order_id,
+        invoice_id,
+        outcome,
+        note,
+        refund_tx_hash,
+        alternate_refunds,
+        operator,
+        now,
+    )
+    .await?;
+    Ok(!matches!(result, AlternateResolveOutcome::NotFound))
+}
+
+/// Resolves an open `needs_review` Paykit attempt with explicit per-transfer
+/// refund targeting and returns a typed [`AlternateResolveOutcome`]
+/// distinguishing partial refunds and handoffs from final resolution.
+///
+/// When resolving a `usdt_different_transfer` review as `ReviewOutcome::Refunded`:
+/// - With empty `alternate_refunds` and at most 1 unrefunded alternate transfer,
+///   `refund_tx_hash` (or `note`) covers that single transfer and resolves the
+///   row cleanly.
+/// - With empty `alternate_refunds` and 2 or more unrefunded alternate transfers,
+///   returns an error so unrefunded transfers can never be silently marked refunded.
+/// - With `alternate_refunds` naming a strict subset of unrefunded alternates,
+///   records each targeted transfer's refund in `paykit_attempt_resolutions` and
+///   `observation.alternate_refunds` / `observation.refunded_alternate_txids`
+///   while keeping the attempt in `needs_review` and returning
+///   [`AlternateResolveOutcome::PartialRefund`].
+/// - Once all unrefunded alternates are covered (in one batch or on the final
+///   partial refund), transitions the attempt to `resolved` and returns
+///   [`AlternateResolveOutcome::Resolved`].
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_needs_review_for_alternates_outcome(
+    pool: &PgPool,
+    order_id: Uuid,
+    invoice_id: Uuid,
+    outcome: ReviewOutcome,
+    note: &str,
+    refund_tx_hash: Option<&str>,
+    alternate_refunds: &[AlternateTransferRefund],
+    operator: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<AlternateResolveOutcome> {
     let note = note.trim();
     let operator = operator.trim();
     if note.is_empty() || note.chars().count() > 500 {
@@ -938,19 +1726,75 @@ pub async fn resolve_needs_review(
     if operator.is_empty() || operator.chars().count() > 128 {
         anyhow::bail!("the operator must be 1 to 128 characters");
     }
+    if outcome == ReviewOutcome::Dismissed && refund_tx_hash.is_some() {
+        anyhow::bail!("refund_tx_hash cannot be supplied for a dismissed resolution");
+    }
+    if outcome == ReviewOutcome::Dismissed && !alternate_refunds.is_empty() {
+        anyhow::bail!("alternate_refunds cannot be supplied for a dismissed resolution");
+    }
+    if !alternate_refunds.is_empty() && refund_tx_hash.is_some() {
+        anyhow::bail!(
+            "supply refund transaction hashes inside alternate_refunds rather than both \
+             refund_tx_hash and alternate_refunds"
+        );
+    }
     let mut tx = pool.begin().await?;
-    let reason: Option<String> = sqlx::query_scalar(
-        "SELECT review_reason FROM paykit_superseded_attempts \
+    // Lock the parent order row FOR KEY SHARE before locking
+    // `paykit_superseded_attempts` so `resolve_needs_review` serializes
+    // cleanly against `recheck_stale_usdt_finality_once`, `confirm_usdt_finality`,
+    // and `apply_settled_status` (global DAG: payments -> orders ->
+    // paykit_superseded_attempts -> refund-tx advisory lock ->
+    // paykit_attempt_resolutions) and observes any concurrent finality promotion
+    // under lock.
+    let order_finality: Option<Option<String>> =
+        sqlx::query_scalar("SELECT payment_finality FROM orders WHERE id = $1 FOR KEY SHARE")
+            .bind(order_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let row: Option<(String, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT review_reason, observation->>'status', observation \
+         FROM paykit_superseded_attempts \
          WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' FOR UPDATE",
     )
     .bind(order_id)
     .bind(invoice_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(reason) = reason else {
+    let Some((reason, observation_status, observation)) = row else {
         tx.rollback().await?;
-        return Ok(false);
+        return Ok(AlternateResolveOutcome::NotFound);
     };
+    let preserved_resolved_alts = observation
+        .as_ref()
+        .map(collect_resolved_alternate_txids)
+        .unwrap_or_default();
+    let preserved_dismissed_alts = observation
+        .as_ref()
+        .map(collect_dismissed_unconfirmed_alternate_txids)
+        .unwrap_or_default();
+    let is_top_level_diff = is_usdt_different_transfer_row(
+        &reason,
+        observation_status.as_deref(),
+        observation.as_ref(),
+    );
+    if !alternate_refunds.is_empty() && !is_top_level_diff {
+        tx.rollback().await?;
+        anyhow::bail!("alternate_refunds is only valid for usdt_different_transfer reviews");
+    }
+    if outcome == ReviewOutcome::Refunded
+        && reason == "detected_unconfirmed"
+        && matches!(
+            observation_status.as_deref(),
+            Some("usdt_finality_pending" | "usdt_finality_reverted")
+        )
+        && order_finality.flatten().as_deref() == Some("final")
+    {
+        tx.rollback().await?;
+        anyhow::bail!(
+            "order {order_id} USDT payment finality is already final; cannot resolve its \
+             stale finality review as refunded"
+        );
+    }
     if outcome == ReviewOutcome::Dismissed
         && !matches!(
             reason.as_str(),
@@ -963,22 +1807,618 @@ pub async fn resolve_needs_review(
              with the refund reference"
         );
     }
-    let resolved = sqlx::query(
-        "UPDATE paykit_superseded_attempts SET state = 'resolved', resolution_outcome = $3, \
-         resolution_note = $4, resolved_by = $5, resolved_at = $6 \
-         WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' \
-         AND ($3 = 'refunded' OR review_reason IN ('detected_unconfirmed', 'upstream_inconsistent'))",
-    )
-    .bind(order_id)
-    .bind(invoice_id)
-    .bind(outcome.as_str())
-    .bind(note)
-    .bind(operator)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
+    if outcome == ReviewOutcome::Dismissed
+        && is_top_level_diff
+        && usdt_different_transfer_requires_refund(observation.as_ref())
+    {
+        tx.rollback().await?;
+        anyhow::bail!(
+            "usdt_different_transfer carries a confirmed, included, or unverified alternate \
+             USDT transfer: it closes only as refunded with a valid nonzero Arbitrum refund \
+             transaction hash"
+        );
+    }
+
+    // Per-transfer refund accounting for `usdt_different_transfer` rows: never
+    // let a single refund hash silently mark multiple unrefunded alternate
+    // transfers as refunded, and keep partial refunds in `needs_review` with
+    // the remaining unrefunded transfers intact.
+    if outcome == ReviewOutcome::Refunded && is_top_level_diff {
+        let existing_alt_refunds: serde_json::Map<String, serde_json::Value> = observation
+            .as_ref()
+            .map(collect_alternate_refunds)
+            .unwrap_or_default();
+        let unrefunded_txids: Vec<String> = observation
+            .as_ref()
+            .and_then(|obs| {
+                filter_unresolved_alternate_diff(
+                    obs,
+                    &preserved_resolved_alts,
+                    &preserved_dismissed_alts,
+                )
+            })
+            .and_then(|filtered| {
+                filtered
+                    .get("alternate_transfers")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        let mut out = Vec::new();
+                        for entry in arr {
+                            if let Some(tx_str) =
+                                entry.get("txid").and_then(serde_json::Value::as_str)
+                            {
+                                let norm = tx_str.to_ascii_lowercase();
+                                if !out.contains(&norm) {
+                                    out.push(norm);
+                                }
+                            }
+                        }
+                        out
+                    })
+            })
+            .unwrap_or_default();
+
+        let existing_hash_used_for_other_alt = |alt_tx: &str, ref_hash: &str| {
+            existing_alt_refunds.iter().any(|(other_alt, rec)| {
+                !other_alt.eq_ignore_ascii_case(alt_tx)
+                    && rec
+                        .get("refund_tx_hash")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|h| h.eq_ignore_ascii_case(ref_hash))
+            })
+        };
+
+        let mut covered: Vec<(String, String)> = Vec::new();
+        let fallback_single_hash: Option<String>;
+        if alternate_refunds.is_empty() {
+            if unrefunded_txids.len() > 1 {
+                tx.rollback().await?;
+                anyhow::bail!(
+                    "usdt_different_transfer has {} unrefunded alternate transfers ({}); \
+                     specify per-transfer alternate_refunds so unrefunded transfers are not \
+                     silently suppressed",
+                    unrefunded_txids.len(),
+                    unrefunded_txids.join(", ")
+                );
+            }
+            let candidate = refund_tx_hash.map(str::trim).unwrap_or(note);
+            let Some(normalized) =
+                crate::refund_destination::normalize_nonzero_transaction_hash(candidate)
+            else {
+                tx.rollback().await?;
+                anyhow::bail!(
+                    "USDT refund resolution requires a valid nonzero Arbitrum transaction hash \
+                     (0x followed by 64 hex characters)"
+                );
+            };
+            if let Some(only_alt) = unrefunded_txids.first() {
+                if existing_hash_used_for_other_alt(only_alt, &normalized) {
+                    tx.rollback().await?;
+                    anyhow::bail!(
+                        "this Arbitrum transaction hash is already recorded as the refund of \
+                         another alternate transfer on this review"
+                    );
+                }
+                covered.push((only_alt.clone(), normalized.clone()));
+            }
+            if !crate::refund_destination::claim_unique_usdt_refund_tx_for_obligation(
+                &mut tx,
+                crate::refund_destination::UsdtRefundObligation::AttemptResolution,
+                &normalized,
+            )
+            .await?
+            {
+                tx.rollback().await?;
+                anyhow::bail!(
+                    "this Arbitrum transaction hash is already recorded as the refund of another refund obligation"
+                );
+            }
+            fallback_single_hash = Some(normalized);
+        } else {
+            fallback_single_hash = None;
+            let mut batch_hashes: Vec<String> = Vec::new();
+            for item in alternate_refunds {
+                let Some(norm_alt) = crate::refund_destination::normalize_nonzero_transaction_hash(
+                    item.alternate_txid.trim(),
+                ) else {
+                    tx.rollback().await?;
+                    anyhow::bail!(
+                        "alternate_txid must be a valid nonzero Arbitrum transaction hash \
+                         (0x followed by 64 hex characters)"
+                    );
+                };
+                if covered
+                    .iter()
+                    .any(|(seen_alt, _)| seen_alt.eq_ignore_ascii_case(&norm_alt))
+                {
+                    tx.rollback().await?;
+                    anyhow::bail!("duplicate alternate_txid {norm_alt} in alternate_refunds");
+                }
+                if !unrefunded_txids
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(&norm_alt))
+                {
+                    tx.rollback().await?;
+                    anyhow::bail!(
+                        "alternate_txid {norm_alt} is not an unrefunded alternate transfer on \
+                         this review"
+                    );
+                }
+                let Some(norm_ref) = crate::refund_destination::normalize_nonzero_transaction_hash(
+                    item.refund_tx_hash.trim(),
+                ) else {
+                    tx.rollback().await?;
+                    anyhow::bail!(
+                        "USDT refund resolution requires a valid nonzero Arbitrum transaction hash \
+                         (0x followed by 64 hex characters)"
+                    );
+                };
+                if existing_hash_used_for_other_alt(&norm_alt, &norm_ref)
+                    || batch_hashes
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&norm_ref))
+                {
+                    tx.rollback().await?;
+                    anyhow::bail!(
+                        "this Arbitrum transaction hash is already recorded as the refund of \
+                         another alternate transfer on this review"
+                    );
+                }
+                batch_hashes.push(norm_ref.clone());
+                covered.push((norm_alt, norm_ref));
+            }
+            // Acquire leaf refund-tx advisory locks in deterministic sorted
+            // order so concurrent multi-hash batches never deadlock.
+            batch_hashes.sort();
+            for norm_ref in &batch_hashes {
+                if !crate::refund_destination::claim_unique_usdt_refund_tx_for_obligation(
+                    &mut tx,
+                    crate::refund_destination::UsdtRefundObligation::AttemptResolution,
+                    norm_ref,
+                )
+                .await?
+                {
+                    tx.rollback().await?;
+                    anyhow::bail!(
+                        "this Arbitrum transaction hash is already recorded as the refund of another refund obligation"
+                    );
+                }
+            }
+        }
+
+        let mut updated_refunded_alts = preserved_resolved_alts.clone();
+        let mut updated_alt_refunds = existing_alt_refunds;
+        for (alt_tx, ref_tx) in &covered {
+            if !updated_refunded_alts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(alt_tx))
+            {
+                updated_refunded_alts.push(alt_tx.clone());
+            }
+            updated_alt_refunds.insert(
+                alt_tx.clone(),
+                serde_json::json!({
+                    "refund_tx_hash": ref_tx,
+                    "note": note,
+                    "operator": operator,
+                    "recorded_at": now,
+                }),
+            );
+        }
+        let remaining_unrefunded: Vec<String> = unrefunded_txids
+            .iter()
+            .filter(|u| {
+                !covered
+                    .iter()
+                    .any(|(alt_tx, _)| alt_tx.eq_ignore_ascii_case(u))
+            })
+            .cloned()
+            .collect();
+
+        if !remaining_unrefunded.is_empty() {
+            // Partial refund: record immutable audit rows for every covered
+            // transfer, strip ONLY the newly refunded transfer(s) from the
+            // open `alternate_transfers`, and keep the row in `needs_review`
+            // until all remaining alternates are resolved.
+            for (alt_tx, ref_tx) in &covered {
+                let partial_note = truncate_audit_note(&format!("[alt:{alt_tx}] {note}"));
+                record_attempt_resolution_with_refund_tx(
+                    &mut tx,
+                    order_id,
+                    invoice_id,
+                    "refunded",
+                    Some(reason.as_str()),
+                    observation_status.as_deref(),
+                    &partial_note,
+                    Some(ref_tx.as_str()),
+                    operator,
+                    now,
+                )
+                .await?;
+            }
+            let mut next_obs = observation
+                .as_ref()
+                .and_then(|obs| {
+                    filter_unresolved_alternate_diff(
+                        obs,
+                        &updated_refunded_alts,
+                        &preserved_dismissed_alts,
+                    )
+                })
+                .unwrap_or_else(|| observation.clone().unwrap_or_else(|| serde_json::json!({})));
+            if let Some(map) = next_obs.as_object_mut() {
+                map.insert(
+                    "status".into(),
+                    serde_json::json!("usdt_different_transfer"),
+                );
+                map.insert(
+                    "refunded_alternate_txids".into(),
+                    serde_json::json!(updated_refunded_alts),
+                );
+                map.insert(
+                    "resolved_alternate_txids".into(),
+                    serde_json::json!(updated_refunded_alts),
+                );
+                map.insert(
+                    "alternate_refunds".into(),
+                    serde_json::Value::Object(updated_alt_refunds),
+                );
+                if !preserved_dismissed_alts.is_empty() {
+                    map.insert(
+                        "dismissed_unconfirmed_alternate_txids".into(),
+                        serde_json::json!(preserved_dismissed_alts),
+                    );
+                }
+            }
+            let updated = sqlx::query(
+                "UPDATE paykit_superseded_attempts \
+                 SET observation = $3, closed_at = $4 \
+                 WHERE order_id = $1 AND invoice_id = $2 \
+                   AND state = 'needs_review' AND review_reason = $5",
+            )
+            .bind(order_id)
+            .bind(invoice_id)
+            .bind(&next_obs)
+            .bind(now)
+            .bind(&reason)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            if updated.rows_affected() == 1 {
+                tracing::info!(
+                    order_id = %order_id,
+                    invoice_id = %invoice_id,
+                    covered_count = covered.len(),
+                    remaining_count = remaining_unrefunded.len(),
+                    "recorded partial alternate USDT transfer refund; review remains open"
+                );
+                return Ok(AlternateResolveOutcome::PartialRefund {
+                    remaining_alternate_txids: remaining_unrefunded,
+                });
+            }
+            return Ok(AlternateResolveOutcome::NotFound);
+        }
+
+        // All unrefunded alternate transfers are now covered: write audit
+        // row(s) BEFORE updating `paykit_superseded_attempts` so migration
+        // `0115`'s capture trigger deduplicates cleanly, and persist explicit
+        // `refunded_alternate_txids` + `alternate_refunds` on the resolved row.
+        if covered.len() <= 1 {
+            let single_ref = covered
+                .first()
+                .map(|(_, ref_tx)| ref_tx.as_str())
+                .or(fallback_single_hash.as_deref());
+            record_attempt_resolution_with_refund_tx(
+                &mut tx,
+                order_id,
+                invoice_id,
+                "refunded",
+                Some(reason.as_str()),
+                observation_status.as_deref(),
+                note,
+                single_ref,
+                operator,
+                now,
+            )
+            .await?;
+        } else {
+            for (alt_tx, ref_tx) in &covered {
+                let batch_note = truncate_audit_note(&format!("[alt:{alt_tx}] {note}"));
+                record_attempt_resolution_with_refund_tx(
+                    &mut tx,
+                    order_id,
+                    invoice_id,
+                    "refunded",
+                    Some(reason.as_str()),
+                    observation_status.as_deref(),
+                    &batch_note,
+                    Some(ref_tx.as_str()),
+                    operator,
+                    now,
+                )
+                .await?;
+            }
+            record_attempt_resolution_with_refund_tx(
+                &mut tx,
+                order_id,
+                invoice_id,
+                "refunded",
+                Some(reason.as_str()),
+                observation_status.as_deref(),
+                note,
+                None,
+                operator,
+                now,
+            )
+            .await?;
+        }
+        let mut final_obs = observation.unwrap_or_else(|| serde_json::json!({}));
+        if let Some(map) = final_obs.as_object_mut() {
+            if !updated_refunded_alts.is_empty() {
+                map.insert(
+                    "refunded_alternate_txids".into(),
+                    serde_json::json!(updated_refunded_alts),
+                );
+                map.insert(
+                    "resolved_alternate_txids".into(),
+                    serde_json::json!(updated_refunded_alts),
+                );
+            }
+            if !updated_alt_refunds.is_empty() {
+                map.insert(
+                    "alternate_refunds".into(),
+                    serde_json::Value::Object(updated_alt_refunds),
+                );
+            }
+        }
+        let resolved = sqlx::query(
+            "UPDATE paykit_superseded_attempts \
+             SET state = 'resolved', observation = $7, resolution_outcome = 'refunded', \
+                 resolution_note = $3, resolved_by = $4, resolved_at = $5 \
+             WHERE order_id = $1 AND invoice_id = $2 \
+               AND state = 'needs_review' AND review_reason = $6",
+        )
+        .bind(order_id)
+        .bind(invoice_id)
+        .bind(note)
+        .bind(operator)
+        .bind(now)
+        .bind(&reason)
+        .bind(&final_obs)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if resolved.rows_affected() == 1 {
+            tracing::info!(
+                order_id = %order_id,
+                invoice_id = %invoice_id,
+                outcome = "refunded",
+                "released paykit attempt review resolved"
+            );
+            return Ok(AlternateResolveOutcome::Resolved);
+        }
+        return Ok(AlternateResolveOutcome::NotFound);
+    }
+
+    let validated_refund_tx = if outcome == ReviewOutcome::Refunded {
+        if is_usdt_attempt_review(&reason, observation_status.as_deref(), observation.as_ref()) {
+            let candidate = refund_tx_hash.map(str::trim).unwrap_or(note);
+            let Some(normalized) =
+                crate::refund_destination::normalize_nonzero_transaction_hash(candidate)
+            else {
+                tx.rollback().await?;
+                anyhow::bail!(
+                    "USDT refund resolution requires a valid nonzero Arbitrum transaction hash \
+                     (0x followed by 64 hex characters)"
+                );
+            };
+            if !crate::refund_destination::claim_unique_usdt_refund_tx_for_obligation(
+                &mut tx,
+                crate::refund_destination::UsdtRefundObligation::AttemptResolution,
+                &normalized,
+            )
+            .await?
+            {
+                tx.rollback().await?;
+                anyhow::bail!(
+                    "this Arbitrum transaction hash is already recorded as the refund of another refund obligation"
+                );
+            }
+            Some(normalized)
+        } else {
+            if refund_tx_hash.is_some() {
+                tx.rollback().await?;
+                anyhow::bail!("refund_tx_hash is only valid when resolving a USDT refund review");
+            }
+            if note == crate::refund_destination::ZERO_BARE_TRANSACTION_HASH
+                || note.eq_ignore_ascii_case(crate::refund_destination::ZERO_TRANSACTION_HASH)
+            {
+                tx.rollback().await?;
+                anyhow::bail!("a refund transaction reference cannot be an all-zero hash");
+            }
+            None
+        }
+    } else {
+        None
+    };
+    // When resolving ANY non-`usdt_different_transfer` open review (including
+    // `payment_settled` second-rail reviews AND `detected_unconfirmed` /
+    // `usdt_finality_*` reviews) that carries unresolved nested
+    // `prior_usdt_different_transfer` or `usdt_different_transfer` alternates,
+    // archive ONLY the primary/second-rail resolution directly into
+    // `paykit_attempt_resolutions` and atomically hand off the
+    // `paykit_superseded_attempts` row IN PLACE to `state = 'needs_review'`,
+    // `review_reason = 'upstream_inconsistent'`,
+    // `observation.status = 'usdt_different_transfer'` so confirmed alternate
+    // USDT transfer obligations can never be discarded from the operator queue.
+    let nested_diff = if !is_top_level_diff {
+        observation.as_ref().and_then(|obs| {
+            obs.get("prior_usdt_different_transfer")
+                .or_else(|| obs.get("usdt_different_transfer"))
+                .and_then(|v| {
+                    filter_unresolved_alternate_diff(
+                        v,
+                        &preserved_resolved_alts,
+                        &preserved_dismissed_alts,
+                    )
+                })
+        })
+    } else {
+        None
+    };
+    let final_outcome = if let Some(mut diff_obj) = nested_diff {
+        let handed_off_remaining: Vec<String> = diff_obj
+            .get("alternate_transfers")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                let mut out = Vec::new();
+                for entry in arr {
+                    if let Some(tx_str) = entry.get("txid").and_then(serde_json::Value::as_str) {
+                        let norm = tx_str.to_ascii_lowercase();
+                        if !out.contains(&norm) {
+                            out.push(norm);
+                        }
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        if let Some(map) = diff_obj.as_object_mut() {
+            map.insert(
+                "status".into(),
+                serde_json::json!("usdt_different_transfer"),
+            );
+            let mut prior_res = serde_json::json!({
+                "outcome": outcome.as_str(),
+                "note": note,
+                "resolved_by": operator,
+                "resolved_at": now,
+                "review_reason": reason,
+                "status": observation_status,
+            });
+            if let Some(ref tx_hash) = validated_refund_tx {
+                prior_res["refund_tx_hash"] = serde_json::json!(tx_hash);
+            }
+            if let Some(prev_pr) = map.get("prior_resolution").cloned() {
+                prior_res["prior_resolution"] = prev_pr;
+            }
+            map.insert("prior_resolution".into(), prior_res);
+            let mut merged_alt_refunds =
+                collect_alternate_refunds(&serde_json::Value::Object(map.clone()));
+            if let Some(outer) = observation.as_ref() {
+                if let Some(stale) = outer.get("usdt_finality_stale") {
+                    map.entry("usdt_finality_stale".to_string())
+                        .or_insert_with(|| stale.clone());
+                }
+                for (k, v) in collect_alternate_refunds(outer) {
+                    merged_alt_refunds.entry(k).or_insert(v);
+                }
+            }
+            if !merged_alt_refunds.is_empty() {
+                map.insert(
+                    "alternate_refunds".into(),
+                    serde_json::Value::Object(merged_alt_refunds),
+                );
+            }
+            if !preserved_resolved_alts.is_empty() {
+                map.insert(
+                    "refunded_alternate_txids".into(),
+                    serde_json::json!(preserved_resolved_alts),
+                );
+                map.insert(
+                    "resolved_alternate_txids".into(),
+                    serde_json::json!(preserved_resolved_alts),
+                );
+            }
+            if !preserved_dismissed_alts.is_empty() {
+                map.insert(
+                    "dismissed_unconfirmed_alternate_txids".into(),
+                    serde_json::json!(preserved_dismissed_alts),
+                );
+            }
+        }
+        // Record the audit row FIRST (with exact `refund_tx_hash`) before
+        // updating `paykit_superseded_attempts`.
+        record_attempt_resolution_with_refund_tx(
+            &mut tx,
+            order_id,
+            invoice_id,
+            outcome.as_str(),
+            Some(reason.as_str()),
+            observation_status.as_deref(),
+            note,
+            validated_refund_tx.as_deref(),
+            operator,
+            now,
+        )
+        .await?;
+        let handed_off = sqlx::query(
+            "UPDATE paykit_superseded_attempts \
+             SET state = 'needs_review', \
+                 review_reason = 'upstream_inconsistent', \
+                 observation = $3, \
+                 closed_at = $4, \
+                 resolution_outcome = NULL, \
+                 resolution_note = NULL, \
+                 resolved_by = NULL, \
+                 resolved_at = NULL \
+             WHERE order_id = $1 AND invoice_id = $2 \
+               AND state = 'needs_review' AND review_reason = $5",
+        )
+        .bind(order_id)
+        .bind(invoice_id)
+        .bind(&diff_obj)
+        .bind(now)
+        .bind(&reason)
+        .execute(&mut *tx)
+        .await?;
+        if handed_off.rows_affected() == 1 {
+            AlternateResolveOutcome::HandedOff {
+                remaining_alternate_txids: handed_off_remaining,
+            }
+        } else {
+            AlternateResolveOutcome::NotFound
+        }
+    } else {
+        // Insert into `paykit_attempt_resolutions` BEFORE updating
+        // `paykit_superseded_attempts` so `refund_tx_hash` is persisted
+        // explicitly even when `note` is freeform alongside `--refund-tx`, and
+        // migration `0115`'s AFTER trigger deduplicates cleanly.
+        record_attempt_resolution_with_refund_tx(
+            &mut tx,
+            order_id,
+            invoice_id,
+            outcome.as_str(),
+            Some(reason.as_str()),
+            observation_status.as_deref(),
+            note,
+            validated_refund_tx.as_deref(),
+            operator,
+            now,
+        )
+        .await?;
+        let resolved = sqlx::query(
+            "UPDATE paykit_superseded_attempts SET state = 'resolved', resolution_outcome = $3, \
+             resolution_note = $4, resolved_by = $5, resolved_at = $6 \
+             WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' \
+             AND ($3 = 'refunded' OR review_reason IN ('detected_unconfirmed', 'upstream_inconsistent'))",
+        )
+        .bind(order_id)
+        .bind(invoice_id)
+        .bind(outcome.as_str())
+        .bind(note)
+        .bind(operator)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if resolved.rows_affected() == 1 {
+            AlternateResolveOutcome::Resolved
+        } else {
+            AlternateResolveOutcome::NotFound
+        }
+    };
     tx.commit().await?;
-    if resolved.rows_affected() == 1 {
+    if !matches!(final_outcome, AlternateResolveOutcome::NotFound) {
         tracing::info!(
             order_id = %order_id,
             invoice_id = %invoice_id,
@@ -986,15 +2426,285 @@ pub async fn resolve_needs_review(
             "released paykit attempt review resolved"
         );
     }
-    Ok(resolved.rows_affected() == 1)
+    Ok(final_outcome)
+}
+
+#[derive(sqlx::FromRow)]
+struct PromotionReviewRow {
+    state: String,
+    review_reason: Option<String>,
+    observation_status: Option<String>,
+    observation: Option<serde_json::Value>,
+    resolution_outcome: Option<String>,
+    resolution_note: Option<String>,
+    resolved_by: Option<String>,
+    resolved_at: Option<DateTime<Utc>>,
+}
+
+/// Closes an open `detected_unconfirmed` / `usdt_finality_*` review row when
+/// the order's USDT payment promotes to `final`.
+///
+/// Defense-in-depth across rolling deploys and all interleavings:
+/// - If an open `detected_unconfirmed` / `usdt_finality_*` row carries an
+///   unresolved nested `prior_usdt_different_transfer` or `usdt_different_transfer`,
+///   transitions it atomically to `state = 'needs_review'`,
+///   `review_reason = 'upstream_inconsistent'`,
+///   `observation.status = 'usdt_different_transfer'` instead of dismissing it.
+/// - If an already-resolved `payment_settled` row (e.g., from an earlier
+///   rolling-deploy replica) carries unresolved nested `usdt_different_transfer`
+///   alternates, reopens it atomically to `state = 'needs_review'`,
+///   `review_reason = 'upstream_inconsistent'`,
+///   `observation.status = 'usdt_different_transfer'` preserving all unresolved
+///   alternates and the archived second-rail resolution.
+pub(crate) async fn close_usdt_finality_review_on_promotion(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    invoice_id: Uuid,
+    note: &str,
+    operator: &str,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<PromotionReviewRow> = sqlx::query_as(
+        "SELECT state, review_reason, observation->>'status' AS observation_status, \
+                observation, resolution_outcome, resolution_note, resolved_by, resolved_at \
+         FROM paykit_superseded_attempts \
+         WHERE order_id = $1 AND invoice_id = $2 \
+           AND ((state = 'needs_review' \
+                 AND review_reason = 'detected_unconfirmed' \
+                 AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')) \
+                OR (state = 'resolved' AND review_reason = 'payment_settled')) \
+         FOR UPDATE",
+    )
+    .bind(order_id)
+    .bind(invoice_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = existing else {
+        return Ok(());
+    };
+    let preserved_resolved_alts = row
+        .observation
+        .as_ref()
+        .map(collect_resolved_alternate_txids)
+        .unwrap_or_default();
+    let preserved_dismissed_alts = row
+        .observation
+        .as_ref()
+        .map(collect_dismissed_unconfirmed_alternate_txids)
+        .unwrap_or_default();
+    let nested_diff = row.observation.as_ref().and_then(|obs| {
+        obs.get("prior_usdt_different_transfer")
+            .or_else(|| obs.get("usdt_different_transfer"))
+            .and_then(|v| {
+                filter_unresolved_alternate_diff(
+                    v,
+                    &preserved_resolved_alts,
+                    &preserved_dismissed_alts,
+                )
+            })
+    });
+    if row.state == "resolved" && row.review_reason.as_deref() == Some("payment_settled") {
+        let Some(mut diff_obj) = nested_diff else {
+            return Ok(());
+        };
+        if let (Some(outcome), Some(res_note), Some(res_by), Some(res_at)) = (
+            row.resolution_outcome.as_deref(),
+            row.resolution_note.as_deref(),
+            row.resolved_by.as_deref(),
+            row.resolved_at,
+        ) {
+            let already_archived: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM paykit_attempt_resolutions \
+                     WHERE order_id = $1 AND invoice_id = $2 \
+                       AND action = $3 AND note = $4 \
+                       AND operator = $5 AND recorded_at = $6 \
+                 )",
+            )
+            .bind(order_id)
+            .bind(invoice_id)
+            .bind(outcome)
+            .bind(res_note)
+            .bind(res_by)
+            .bind(res_at)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !already_archived {
+                record_attempt_resolution(
+                    tx,
+                    order_id,
+                    invoice_id,
+                    outcome,
+                    row.review_reason.as_deref(),
+                    row.observation_status.as_deref(),
+                    res_note,
+                    res_by,
+                    res_at,
+                )
+                .await?;
+            }
+            if let Some(map) = diff_obj.as_object_mut() {
+                map.insert(
+                    "prior_resolution".into(),
+                    serde_json::json!({
+                        "outcome": outcome,
+                        "note": res_note,
+                        "resolved_by": res_by,
+                        "resolved_at": res_at,
+                        "review_reason": row.review_reason,
+                        "status": row.observation_status,
+                    }),
+                );
+            }
+        }
+        if let Some(map) = diff_obj.as_object_mut() {
+            map.insert(
+                "status".into(),
+                serde_json::json!("usdt_different_transfer"),
+            );
+            map.insert("finality_confirmed_at".into(), serde_json::json!(now));
+            map.insert("finality_confirmed_note".into(), serde_json::json!(note));
+            let mut merged_alt_refunds =
+                collect_alternate_refunds(&serde_json::Value::Object(map.clone()));
+            if let Some(outer) = row.observation.as_ref() {
+                for (k, v) in collect_alternate_refunds(outer) {
+                    merged_alt_refunds.entry(k).or_insert(v);
+                }
+            }
+            if !merged_alt_refunds.is_empty() {
+                map.insert(
+                    "alternate_refunds".into(),
+                    serde_json::Value::Object(merged_alt_refunds),
+                );
+            }
+            if !preserved_resolved_alts.is_empty() {
+                map.insert(
+                    "refunded_alternate_txids".into(),
+                    serde_json::json!(preserved_resolved_alts),
+                );
+                map.insert(
+                    "resolved_alternate_txids".into(),
+                    serde_json::json!(preserved_resolved_alts),
+                );
+            }
+            if !preserved_dismissed_alts.is_empty() {
+                map.insert(
+                    "dismissed_unconfirmed_alternate_txids".into(),
+                    serde_json::json!(preserved_dismissed_alts),
+                );
+            }
+        }
+        sqlx::query(
+            "UPDATE paykit_superseded_attempts \
+             SET state = 'needs_review', \
+                 review_reason = 'upstream_inconsistent', \
+                 observation = $3, \
+                 closed_at = $4, \
+                 resolution_outcome = NULL, \
+                 resolution_note = NULL, \
+                 resolved_by = NULL, \
+                 resolved_at = NULL \
+             WHERE order_id = $1 AND invoice_id = $2 \
+               AND state = 'resolved' AND review_reason = 'payment_settled'",
+        )
+        .bind(order_id)
+        .bind(invoice_id)
+        .bind(&diff_obj)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(());
+    }
+    if let Some(mut diff_obj) = nested_diff {
+        if let Some(map) = diff_obj.as_object_mut() {
+            map.insert(
+                "status".into(),
+                serde_json::json!("usdt_different_transfer"),
+            );
+            map.insert("finality_confirmed_at".into(), serde_json::json!(now));
+            map.insert("finality_confirmed_note".into(), serde_json::json!(note));
+            let mut merged_alt_refunds =
+                collect_alternate_refunds(&serde_json::Value::Object(map.clone()));
+            if let Some(outer) = row.observation.as_ref() {
+                if let Some(pr) = outer.get("prior_resolution") {
+                    map.entry("prior_resolution".to_string())
+                        .or_insert_with(|| pr.clone());
+                }
+                for (k, v) in collect_alternate_refunds(outer) {
+                    merged_alt_refunds.entry(k).or_insert(v);
+                }
+            }
+            if !merged_alt_refunds.is_empty() {
+                map.insert(
+                    "alternate_refunds".into(),
+                    serde_json::Value::Object(merged_alt_refunds),
+                );
+            }
+            if !preserved_resolved_alts.is_empty() {
+                map.insert(
+                    "refunded_alternate_txids".into(),
+                    serde_json::json!(preserved_resolved_alts),
+                );
+                map.insert(
+                    "resolved_alternate_txids".into(),
+                    serde_json::json!(preserved_resolved_alts),
+                );
+            }
+            if !preserved_dismissed_alts.is_empty() {
+                map.insert(
+                    "dismissed_unconfirmed_alternate_txids".into(),
+                    serde_json::json!(preserved_dismissed_alts),
+                );
+            }
+        }
+        sqlx::query(
+            "UPDATE paykit_superseded_attempts \
+             SET state = 'needs_review', \
+                 review_reason = 'upstream_inconsistent', \
+                 observation = $3, \
+                 closed_at = $4, \
+                 resolution_outcome = NULL, \
+                 resolution_note = NULL, \
+                 resolved_by = NULL, \
+                 resolved_at = NULL \
+             WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' \
+               AND review_reason = 'detected_unconfirmed' \
+               AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')",
+        )
+        .bind(order_id)
+        .bind(invoice_id)
+        .bind(&diff_obj)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE paykit_superseded_attempts SET state = 'resolved', \
+         resolution_outcome = 'dismissed', resolution_note = $3, \
+         resolved_by = $4, resolved_at = $5 \
+         WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' \
+         AND review_reason = 'detected_unconfirmed' \
+         AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')",
+    )
+    .bind(order_id)
+    .bind(invoice_id)
+    .bind(note)
+    .bind(operator)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Operator recovery for a paid USDT order whose `payment_finality` remained
 /// `pending` or `reverted` past the automatic 7-day polling cutoff: marks the
 /// order's `payment_finality = 'final'`, appends an audited
-/// `payment.finality_confirmed` event, and resolves any matching
+/// `payment.finality_confirmed` event, durably stores the mandatory operator
+/// note in `paykit_attempt_resolutions`, and resolves any matching open
 /// `usdt_finality_*` `needs_review` row in the same transaction so manual
-/// fulfillment and connector order pushes can proceed.
+/// fulfillment and connector order pushes can proceed. Refuses if a USDT
+/// finality review for this order and invoice was already resolved as `refunded`.
 pub async fn confirm_usdt_finality(
     pool: &PgPool,
     order_id: Uuid,
@@ -1026,15 +2736,20 @@ pub async fn confirm_usdt_finality(
         return Ok(false);
     };
     let poll_days = crate::workers::USDT_FINALITY_POLL_DAYS;
+    let Some(previous_finality) = order
+        .payment_finality
+        .as_deref()
+        .filter(|f| matches!(*f, "pending" | "reverted"))
+        .map(str::to_owned)
+    else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
     if order.payment_method.as_deref() != Some("paykit")
         || order.payment_asset.as_deref() != Some("USDT")
         || order.paykit_api.as_deref() != Some("upstream")
         || order.paykit_request_state.as_deref() != Some("confirmed")
         || order.paykit_invoice_id != Some(invoice_id)
-        || !matches!(
-            order.payment_finality.as_deref(),
-            Some("pending" | "reverted")
-        )
         || order
             .payment_finality_at
             .is_none_or(|since| since + chrono::Duration::days(poll_days) > now)
@@ -1042,8 +2757,14 @@ pub async fn confirm_usdt_finality(
         tx.rollback().await?;
         return Ok(false);
     }
+    if has_refunded_usdt_finality_decision(&mut tx, order_id, invoice_id).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let updated: Option<(i64,)> = sqlx::query_as(
         "UPDATE orders SET payment_finality = 'final', payment_finality_at = $2, \
+         paykit_last_check_completed_at = GREATEST(COALESCE(paykit_last_check_completed_at, $2), $2), \
+         payment_finality_fence = payment_finality_fence + 1, \
          revision = revision + 1, updated_at = $2 \
          WHERE id = $1 \
            AND payment_method = 'paykit' \
@@ -1076,21 +2797,21 @@ pub async fn confirm_usdt_finality(
         now,
     )
     .await?;
-    sqlx::query(
-        "UPDATE paykit_superseded_attempts SET state = 'resolved', \
-         resolution_outcome = 'dismissed', resolution_note = $3, \
-         resolved_by = $4, resolved_at = $5 \
-         WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' \
-         AND review_reason = 'detected_unconfirmed' \
-         AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')",
+    let previous_status = format!("usdt_finality_{previous_finality}");
+    record_attempt_resolution(
+        &mut tx,
+        order_id,
+        invoice_id,
+        "finality_confirmed",
+        Some("detected_unconfirmed"),
+        Some(&previous_status),
+        note,
+        operator,
+        now,
     )
-    .bind(order_id)
-    .bind(invoice_id)
-    .bind(note)
-    .bind(operator)
-    .bind(now)
-    .execute(&mut *tx)
     .await?;
+    close_usdt_finality_review_on_promotion(&mut tx, order_id, invoice_id, note, operator, now)
+        .await?;
     tx.commit().await?;
     tracing::info!(
         order_id = %order_id,

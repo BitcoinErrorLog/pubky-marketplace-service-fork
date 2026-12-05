@@ -881,9 +881,12 @@ pub struct ResolveBitcoinPaymentBody {
 }
 
 /// The validated refund-reference shape (same rule as the fiat transaction
-/// reference): 1–64 printable ASCII characters.
+/// reference): 1-64 printable ASCII characters, rejecting bare all-zero txids.
 fn valid_refund_reference(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 64 && value.chars().all(|c| c.is_ascii_graphic())
+    !value.is_empty()
+        && value.len() <= 64
+        && value.chars().all(|c| c.is_ascii_graphic())
+        && value != refund_destination::ZERO_BARE_TRANSACTION_HASH
 }
 
 /// A reference that can be valid for some order: the Bitcoin shape, or a
@@ -1110,9 +1113,10 @@ async fn resolve_bitcoin_payment_inner(
             );
         }
     }
-    if body.outcome == "refunded" {
-        // Both rails were paid and paykit-server named no first one: a refund
-        // has no rail to follow.
+    if matches!(body.outcome.as_str(), "refunded" | "paid") {
+        // Both rails were paid and paykit-server named no first one: neither
+        // refund nor paid resolution can verify rail finality until a rail is
+        // established.
         if order.paykit_second_rail_at.is_some() && order.payment_asset.is_none() {
             return audited_resolve_refusal(
                 &state,
@@ -1121,10 +1125,13 @@ async fn resolve_bitcoin_payment_inner(
                 ErrorCode::InvalidState,
                 ReviewReason::RefundRailUnknown,
                 "Both the Bitcoin and the USDT payment were confirmed and the payment server \
-                 did not say which came first, so a refund cannot follow one rail. Resolve \
-                 this order as paid or abandoned and return each payment from your own wallet.",
+                 did not say which came first, so neither refund nor paid resolution can verify \
+                 rail finality. Resolve this order as abandoned and handle each payment from \
+                 your own wallet.",
             );
         }
+    }
+    if body.outcome == "refunded" {
         // A USDT refund is recorded in the units `received_refund_amount_minor`
         // gives; an order whose USDT terms don't convert to them, or whose
         // USD payment is less than one cent, cannot record one.
@@ -1266,6 +1273,25 @@ async fn resolve_bitcoin_payment_inner(
             ReviewReason::MissingPin,
             "This order has no pinned paykit stack to resolve against.",
         ),
+        Err(ResolutionFailure::RefundTransactionAlreadyRecorded) => audited_resolve_refusal(
+            &state,
+            &actor.0,
+            Some(resolution_id),
+            ErrorCode::InvalidCommand,
+            ReviewReason::InvalidRefundReference,
+            "This transaction is already recorded as the refund of another order.",
+        ),
+        Err(ResolutionFailure::RefundRailUnknown) => audited_resolve_refusal(
+            &state,
+            &actor.0,
+            Some(resolution_id),
+            ErrorCode::InvalidState,
+            ReviewReason::RefundRailUnknown,
+            "Both the Bitcoin and the USDT payment were confirmed and the payment server \
+             did not say which came first, so neither refund nor paid resolution can verify \
+             rail finality. Resolve this order as abandoned and handle each payment from \
+             your own wallet.",
+        ),
         Err(ResolutionFailure::Internal(context, error)) => internal(&context, &error),
     }
 }
@@ -1298,6 +1324,12 @@ pub(crate) enum ResolutionFailure {
     RefundRequired,
     /// The resolution cannot emit a `paykit.resolve` without bind-time pins.
     MissingPin,
+    /// Another order already recorded this Arbitrum transaction hash as its refund.
+    RefundTransactionAlreadyRecorded,
+    /// Unknown paid rail (dual-rail with no named first rail, or unknown
+    /// `paykit_asset` denomination): neither `paid` nor `refunded` can verify
+    /// rail finality under lock.
+    RefundRailUnknown,
     Internal(String, String),
 }
 
@@ -1351,6 +1383,17 @@ pub(crate) async fn apply_manual_review_resolution(
     if input.outcome == "paid" && payment.review_reason.as_deref() == Some("refund_required") {
         let _ = tx.rollback().await;
         return Err(ResolutionFailure::RefundRequired);
+    }
+    if matches!(input.outcome, "paid" | "refunded")
+        && ((order.paykit_second_rail_at.is_some() && order.payment_asset.is_none())
+            || (order.payment_method.as_deref() == Some("paykit")
+                && order.payment_asset.is_none()
+                && order.paykit_asset.as_deref().is_some_and(|asset| {
+                    crate::payment_attempt::PaymentAsset::from_column(asset).is_none()
+                })))
+    {
+        let _ = tx.rollback().await;
+        return Err(ResolutionFailure::RefundRailUnknown);
     }
     let exit_state = match input.outcome {
         "paid" | "refunded" => "confirmed",
@@ -2745,6 +2788,20 @@ async fn apply_refunded_effects(
                     "the buyer has not confirmed a refund address".into(),
                 )
             })?;
+        let Some(tx_hash) = input.refund_reference else {
+            return Err(ResolutionFailure::Internal(
+                "refund reference".into(),
+                "USDT manual-review refund is missing a transaction hash".into(),
+            ));
+        };
+        let unique = refund_destination::claim_unique_usdt_refund_tx(tx, order.id, tx_hash)
+            .await
+            .map_err(|e| {
+                ResolutionFailure::Internal("refund hash uniqueness".into(), e.to_string())
+            })?;
+        if !unique {
+            return Err(ResolutionFailure::RefundTransactionAlreadyRecorded);
+        }
         Some(destination)
     } else {
         None
