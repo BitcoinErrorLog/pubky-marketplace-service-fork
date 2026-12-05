@@ -2342,15 +2342,15 @@ impl PaykitClient {
             .usdt_arbitrum
             .as_ref()
             .map(|usdt| {
-                if usdt.tx_hash.is_empty() {
-                    return Err(());
-                }
+                let tx_hash =
+                    crate::refund_destination::normalize_nonzero_transaction_hash(&usdt.tx_hash)
+                        .ok_or(())?;
                 let observed_units = match &usdt.observed_units {
                     None | Some(serde_json::Value::Null) => None,
                     Some(value) => Some(wire_units(value).ok_or(())?),
                 };
-                Ok(PaykitUsdtObservation {
-                    tx_hash: usdt.tx_hash.clone(),
+                Ok::<_, ()>(PaykitUsdtObservation {
+                    tx_hash,
                     observed_units,
                     confirmations: usdt.confirmations,
                     amount_matched: usdt.amount_matched,

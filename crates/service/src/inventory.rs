@@ -743,6 +743,647 @@ pub async fn adjust_inventory(
     adjust_inventory_for(&state, &session, body, true).await
 }
 
+/// Atomic connector catalog-poll fence validated inside the inventory mutation
+/// transaction BEFORE locking `listings` (strict lock order:
+/// `connector_connections -> connector_variant_map -> listings ->
+/// listing_variant_inventory`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogStockFence {
+    pub connection_id: Uuid,
+    pub walk_generation: i64,
+    pub mapping_id: Uuid,
+    pub stock_epoch: i64,
+    /// Cumulative `listings.server_revision` bumps performed by webhooks on
+    /// this exact mapping at the moment the catalog fence snapshot was taken.
+    /// Rebase is permitted only when every intervening `server_revision`
+    /// increment matches an equal increment in `webhook_revision_bumps` so
+    /// unrelated seller/order/sibling-variant edits are never overwritten.
+    pub webhook_revision_bumps: i64,
+    pub listing_id: String,
+    pub variant_id: String,
+    /// Conservative lower-bound timestamp captured BEFORE the provider HTTP
+    /// catalog read (`list_catalog` / `fetch_product`) started, stamped onto
+    /// `connector_variant_map.last_catalog_observed_at` when the catalog stock
+    /// observation commits so delayed frozen webhooks from before this read
+    /// cannot overwrite newer catalog stock.
+    pub observed_at: DateTime<Utc>,
+    /// Strictly monotonic sequence value drawn BEFORE the provider HTTP catalog
+    /// read from the shared `connector_inbound_events_arrival_seq_seq` sequence
+    /// (`> 0` in production), totally ordering webhooks and catalog reads even
+    /// under equal timestamps or clock skew.
+    pub observed_seq: i64,
+}
+
+/// Atomic inbound-webhook fence validated inside the inventory mutation
+/// transaction BEFORE locking `listings`: share-locks `connector_connections`
+/// (`connected` or `needs_attention`), exclusive-locks the exact
+/// `connector_variant_map` row (`id` when provided, plus `connection_id,
+/// listing_id, variant_id, provider_product_id, provider_variant_id`), and
+/// atomically bumps `stock_epoch = stock_epoch + 1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookStockFence {
+    pub connection_id: Uuid,
+    pub mapping_id: Option<Uuid>,
+    pub listing_id: String,
+    pub variant_id: String,
+    pub provider_product_id: String,
+    pub provider_variant_id: String,
+    /// Monotonic `(received_at, arrival_seq)` watermark from
+    /// `connector_inbound_events` so a delayed retry of an older absolute-stock
+    /// or made-to-order webhook cannot overwrite a newer authoritative webhook
+    /// even when two webhooks share the exact same `received_at` timestamp.
+    pub event_order: Option<(chrono::DateTime<chrono::Utc>, i64)>,
+}
+
+/// Connector stock-write fence enforced atomically inside inventory mutation
+/// transactions before locking `listings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectorStockFence {
+    Catalog(CatalogStockFence),
+    Webhook(WebhookStockFence),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectorFenceOutcome {
+    Valid,
+    CatalogStale,
+    CatalogRebaseRequired,
+    RevisionConflict,
+    MappingStale,
+    WebhookSuperseded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingMappingStamp {
+    Webhook {
+        mapping_id: Uuid,
+        received_at: Option<chrono::DateTime<chrono::Utc>>,
+        arrival_seq: Option<i64>,
+    },
+    Catalog {
+        mapping_id: Uuid,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        observed_seq: i64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectorFenceCheck {
+    Valid(Option<PendingMappingStamp>),
+    CatalogStale,
+    CatalogRebaseRequired { live_webhook_revision_bumps: i64 },
+    MappingStale,
+    WebhookSuperseded,
+}
+
+/// Returns `true` when an already-stamped catalog observation on
+/// `connector_variant_map` is strictly newer than `(observed_at, observed_seq)`.
+///
+/// Whenever both sides carry positive shared sequence numbers (`> 0`), the
+/// shared PostgreSQL sequence is the sole authoritative order (wall-clock
+/// timestamps never override it under clock skew).
+pub(crate) fn catalog_superseded_by_catalog(
+    last_catalog_observed_at: Option<DateTime<Utc>>,
+    last_catalog_observed_seq: i64,
+    observed_at: DateTime<Utc>,
+    observed_seq: i64,
+) -> bool {
+    if last_catalog_observed_seq > 0 && observed_seq > 0 {
+        last_catalog_observed_seq > observed_seq
+    } else {
+        last_catalog_observed_at.is_some_and(|obs| obs > observed_at)
+    }
+}
+
+/// Returns `true` when an already-applied webhook on `connector_variant_map` is
+/// strictly newer than this catalog read's `(observed_at, observed_seq)`.
+///
+/// Whenever both sides carry positive shared sequence numbers (`> 0`), the
+/// shared PostgreSQL sequence is the sole authoritative order so clock skew
+/// on an older webhook can never veto a newer catalog read. Evaluated
+/// unconditionally BEFORE comparing `stock_epoch` so rebasing onto a newer
+/// webhook's `stock_epoch` can never bypass webhook freshness (closing rebase
+/// epoch ABA across listing stock, variant stock, made-to-order switches, and
+/// zero-delta catalog observations).
+pub(crate) fn catalog_superseded_by_webhook(
+    last_webhook_received_at: Option<DateTime<Utc>>,
+    last_webhook_arrival_seq: Option<i64>,
+    observed_at: DateTime<Utc>,
+    observed_seq: i64,
+) -> bool {
+    match last_webhook_arrival_seq {
+        Some(wh_seq) if wh_seq > 0 && observed_seq > 0 => wh_seq > observed_seq,
+        _ => last_webhook_received_at.is_some_and(|wh_at| wh_at > observed_at),
+    }
+}
+
+/// Returns `true` when the mapping's latest applied webhook is strictly older
+/// than this catalog read's `(observed_at, observed_seq)`.
+///
+/// Uses the shared positive sequence as sole authoritative order when both
+/// sides carry positive sequences, falling back to timestamps only when
+/// sequence information is unavailable.
+pub(crate) fn webhook_strictly_older_than_catalog(
+    last_webhook_received_at: Option<DateTime<Utc>>,
+    last_webhook_arrival_seq: Option<i64>,
+    observed_at: DateTime<Utc>,
+    observed_seq: i64,
+) -> bool {
+    match (last_webhook_received_at, last_webhook_arrival_seq) {
+        (_, Some(wh_seq)) if wh_seq > 0 && observed_seq > 0 => wh_seq < observed_seq,
+        (Some(wh_at), _) => wh_at < observed_at,
+        _ => false,
+    }
+}
+
+/// Returns `true` when a delayed webhook is superseded by a newer live catalog
+/// observation on `connector_variant_map`.
+///
+/// Whenever both sides carry positive shared sequence numbers (`> 0`), the
+/// shared PostgreSQL sequence is the sole authoritative order so a fast-clock
+/// older catalog read never rejects a slower-clock newer webhook.
+pub(crate) fn webhook_superseded_by_catalog(
+    last_catalog_observed_at: Option<DateTime<Utc>>,
+    last_catalog_observed_seq: i64,
+    event_at: DateTime<Utc>,
+    event_seq: i64,
+) -> bool {
+    if last_catalog_observed_seq > 0 && event_seq > 0 {
+        last_catalog_observed_seq > event_seq
+    } else {
+        last_catalog_observed_at.is_some_and(|cat_at| cat_at >= event_at)
+    }
+}
+
+/// Returns `true` when an incoming webhook `(event_at, event_seq)` is strictly
+/// older than the mapping's already-applied webhook watermark
+/// `(last_received_at, last_arrival_seq)`.
+///
+/// Uses the shared positive sequence first whenever both sides have positive
+/// sequences (wall clock only breaks an exact sequence tie or handles legacy
+/// zero-sequence rows).
+pub(crate) fn webhook_superseded_by_webhook(
+    last_received_at: DateTime<Utc>,
+    last_arrival_seq: i64,
+    event_at: DateTime<Utc>,
+    event_seq: i64,
+) -> bool {
+    if last_arrival_seq > 0 && event_seq > 0 {
+        last_arrival_seq > event_seq
+            || (last_arrival_seq == event_seq && last_received_at > event_at)
+    } else {
+        (last_received_at, last_arrival_seq) > (event_at, event_seq)
+    }
+}
+
+/// Returns `true` iff every `listings.server_revision` increment since the
+/// catalog snapshot `(expected_revision, snapshot_webhook_revision_bumps)` was
+/// caused exclusively by webhooks on this exact mapping.
+///
+/// Any seller adjustment, order reservation, cancellation, or sibling-variant
+/// write advances `listings.server_revision` without incrementing this
+/// mapping's `webhook_revision_bumps`, making `rev_delta != wh_delta` in BOTH
+/// orderings (non-webhook edit before OR after the older webhook) and failing
+/// closed so catalog rebase can never overwrite unrelated inventory writes.
+pub(crate) fn catalog_revisions_accounted_by_webhooks(
+    expected_revision: i64,
+    current_revision: i64,
+    snapshot_webhook_revision_bumps: i64,
+    current_webhook_revision_bumps: i64,
+) -> bool {
+    match (
+        current_revision.checked_sub(expected_revision),
+        current_webhook_revision_bumps.checked_sub(snapshot_webhook_revision_bumps),
+    ) {
+        (Some(rev_delta), Some(wh_delta)) if rev_delta >= 0 && wh_delta >= 0 => {
+            rev_delta == wh_delta
+        }
+        _ => false,
+    }
+}
+
+async fn apply_pending_mapping_stamp(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    stamp: PendingMappingStamp,
+    revision_delta: i64,
+) -> Result<(), sqlx::Error> {
+    match stamp {
+        PendingMappingStamp::Webhook {
+            mapping_id,
+            received_at,
+            arrival_seq,
+        } => {
+            // Advance `(last_webhook_received_at, last_webhook_arrival_seq)`
+            // atomically under the exact same sequence-first predicate so both
+            // columns always reflect a single observed webhook pair (PostgreSQL
+            // evaluates all `SET` right-hand expressions against the pre-update
+            // row), never synthesize an unobserved hybrid pair, and advance
+            // cleanly when a slow-clock higher-seq webhook follows a fast-clock
+            // lower-seq webhook. Also record the exact `revision_delta` bumped
+            // on `listings.server_revision` inside this transaction.
+            sqlx::query(
+                "UPDATE connector_variant_map \
+                 SET stock_epoch = stock_epoch + 1, \
+                     webhook_revision_bumps = webhook_revision_bumps + $4, \
+                     last_webhook_received_at = CASE \
+                         WHEN $2::timestamptz IS NULL THEN last_webhook_received_at \
+                         WHEN last_webhook_received_at IS NULL THEN $2 \
+                         WHEN COALESCE(last_webhook_arrival_seq, 0) > 0 AND COALESCE($3, 0) > 0 THEN \
+                             CASE WHEN $3 > last_webhook_arrival_seq \
+                                       OR ($3 = last_webhook_arrival_seq AND $2 >= last_webhook_received_at) \
+                                  THEN $2 \
+                                  ELSE last_webhook_received_at \
+                             END \
+                         WHEN ($2, COALESCE($3, 0)) >= (last_webhook_received_at, COALESCE(last_webhook_arrival_seq, 0)) \
+                             THEN $2 \
+                         ELSE last_webhook_received_at \
+                     END, \
+                     last_webhook_arrival_seq = CASE \
+                         WHEN $2::timestamptz IS NULL THEN last_webhook_arrival_seq \
+                         WHEN last_webhook_received_at IS NULL THEN COALESCE($3, 0) \
+                         WHEN COALESCE(last_webhook_arrival_seq, 0) > 0 AND COALESCE($3, 0) > 0 THEN \
+                             CASE WHEN $3 > last_webhook_arrival_seq \
+                                       OR ($3 = last_webhook_arrival_seq AND $2 >= last_webhook_received_at) \
+                                  THEN $3 \
+                                  ELSE last_webhook_arrival_seq \
+                             END \
+                         WHEN ($2, COALESCE($3, 0)) >= (last_webhook_received_at, COALESCE(last_webhook_arrival_seq, 0)) \
+                             THEN COALESCE($3, 0) \
+                         ELSE last_webhook_arrival_seq \
+                     END \
+                 WHERE id = $1",
+            )
+            .bind(mapping_id)
+            .bind(received_at)
+            .bind(arrival_seq)
+            .bind(revision_delta.max(0))
+            .execute(&mut **tx)
+            .await?;
+        }
+        PendingMappingStamp::Catalog {
+            mapping_id,
+            observed_at,
+            observed_seq,
+        } => {
+            // Advance `(last_catalog_observed_at, last_catalog_observed_seq)`
+            // atomically under the exact same sequence-first predicate so
+            // clock skew never hybridizes an older fast timestamp with a newer
+            // catalog sequence.
+            sqlx::query(
+                "UPDATE connector_variant_map \
+                 SET last_catalog_observed_at = CASE \
+                         WHEN last_catalog_observed_at IS NULL THEN $2 \
+                         WHEN last_catalog_observed_seq > 0 AND $3 > 0 THEN \
+                             CASE WHEN $3 > last_catalog_observed_seq \
+                                       OR ($3 = last_catalog_observed_seq AND $2 >= last_catalog_observed_at) \
+                                  THEN $2 \
+                                  ELSE last_catalog_observed_at \
+                             END \
+                         WHEN ($2, $3) >= (last_catalog_observed_at, last_catalog_observed_seq) THEN $2 \
+                         ELSE last_catalog_observed_at \
+                     END, \
+                     last_catalog_observed_seq = CASE \
+                         WHEN last_catalog_observed_at IS NULL THEN $3 \
+                         WHEN last_catalog_observed_seq > 0 AND $3 > 0 THEN \
+                             CASE WHEN $3 > last_catalog_observed_seq \
+                                       OR ($3 = last_catalog_observed_seq AND $2 >= last_catalog_observed_at) \
+                                  THEN $3 \
+                                  ELSE last_catalog_observed_seq \
+                             END \
+                         WHEN ($2, $3) >= (last_catalog_observed_at, last_catalog_observed_seq) THEN $3 \
+                         ELSE last_catalog_observed_seq \
+                     END \
+                 WHERE id = $1",
+            )
+            .bind(mapping_id)
+            .bind(observed_at)
+            .bind(observed_seq)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn verify_connector_stock_fence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    fence: &ConnectorStockFence,
+) -> Result<ConnectorFenceCheck, sqlx::Error> {
+    match fence {
+        ConnectorStockFence::Catalog(fence) => {
+            // Share-lock the connection row and exclusive-lock the exact
+            // `connector_variant_map` row (identical lock order to webhooks:
+            // `connector_connections FOR SHARE` -> `connector_variant_map FOR
+            // UPDATE` -> `listings FOR UPDATE` -> `listing_variant_inventory`)
+            // so catalog walks, webhooks, `replace_mappings`, `disconnect`, and
+            // `set_variant_mode` serialize cleanly with zero lock-order inversion.
+            let live_gen: Option<i64> = sqlx::query_scalar(
+                "SELECT catalog_walk_generation FROM connector_connections \
+                 WHERE id = $1 AND status IN ('connected', 'needs_attention') FOR SHARE",
+            )
+            .bind(fence.connection_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if live_gen != Some(fence.walk_generation) {
+                return Ok(ConnectorFenceCheck::CatalogStale);
+            }
+            #[derive(sqlx::FromRow)]
+            struct CatalogFenceRow {
+                stock_epoch: i64,
+                webhook_revision_bumps: i64,
+                last_webhook_received_at: Option<chrono::DateTime<chrono::Utc>>,
+                last_webhook_arrival_seq: Option<i64>,
+                last_catalog_observed_at: Option<chrono::DateTime<chrono::Utc>>,
+                last_catalog_observed_seq: i64,
+            }
+            let row: Option<CatalogFenceRow> = sqlx::query_as(
+                "SELECT stock_epoch, webhook_revision_bumps, \
+                        last_webhook_received_at, last_webhook_arrival_seq, \
+                        last_catalog_observed_at, last_catalog_observed_seq \
+                 FROM connector_variant_map \
+                 WHERE id = $1 AND connection_id = $2 \
+                   AND listing_id = $3 AND variant_id = $4 FOR UPDATE",
+            )
+            .bind(fence.mapping_id)
+            .bind(fence.connection_id)
+            .bind(&fence.listing_id)
+            .bind(&fence.variant_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(row) = row else {
+                return Ok(ConnectorFenceCheck::CatalogStale);
+            };
+            // Reject unconditionally if either a newer catalog observation OR a
+            // newer webhook already won on this mapping -- checked BEFORE
+            // comparing `stock_epoch` so rebasing onto a newer webhook's epoch
+            // can never bypass webhook freshness (epoch ABA).
+            if catalog_superseded_by_catalog(
+                row.last_catalog_observed_at,
+                row.last_catalog_observed_seq,
+                fence.observed_at,
+                fence.observed_seq,
+            ) || catalog_superseded_by_webhook(
+                row.last_webhook_received_at,
+                row.last_webhook_arrival_seq,
+                fence.observed_at,
+                fence.observed_seq,
+            ) {
+                return Ok(ConnectorFenceCheck::CatalogStale);
+            }
+            if row.stock_epoch != fence.stock_epoch {
+                // Only an older delayed webhook (strictly before this catalog
+                // read in the shared sequence total order) may trigger an
+                // in-place rebase.
+                if webhook_strictly_older_than_catalog(
+                    row.last_webhook_received_at,
+                    row.last_webhook_arrival_seq,
+                    fence.observed_at,
+                    fence.observed_seq,
+                ) {
+                    return Ok(ConnectorFenceCheck::CatalogRebaseRequired {
+                        live_webhook_revision_bumps: row.webhook_revision_bumps,
+                    });
+                }
+                return Ok(ConnectorFenceCheck::CatalogStale);
+            }
+            Ok(ConnectorFenceCheck::Valid(Some(
+                PendingMappingStamp::Catalog {
+                    mapping_id: fence.mapping_id,
+                    observed_at: fence.observed_at,
+                    observed_seq: fence.observed_seq,
+                },
+            )))
+        }
+        ConnectorStockFence::Webhook(fence) => {
+            let active: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM connector_connections \
+                 WHERE id = $1 AND status IN ('connected', 'needs_attention', 'error') FOR SHARE",
+            )
+            .bind(fence.connection_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if active.is_none() {
+                return Ok(ConnectorFenceCheck::MappingStale);
+            }
+            #[derive(sqlx::FromRow)]
+            struct WebhookFenceRow {
+                id: Uuid,
+                last_webhook_received_at: Option<chrono::DateTime<chrono::Utc>>,
+                last_webhook_arrival_seq: Option<i64>,
+                last_catalog_observed_at: Option<chrono::DateTime<chrono::Utc>>,
+                last_catalog_observed_seq: i64,
+            }
+            let row: Option<WebhookFenceRow> = sqlx::query_as(
+                "SELECT id, last_webhook_received_at, last_webhook_arrival_seq, \
+                        last_catalog_observed_at, last_catalog_observed_seq \
+                 FROM connector_variant_map \
+                 WHERE ($1::uuid IS NULL OR id = $1) \
+                   AND connection_id = $2 \
+                   AND listing_id = $3 AND variant_id = $4 \
+                   AND provider_product_id = $5 AND provider_variant_id = $6 \
+                 FOR UPDATE",
+            )
+            .bind(fence.mapping_id)
+            .bind(fence.connection_id)
+            .bind(&fence.listing_id)
+            .bind(&fence.variant_id)
+            .bind(&fence.provider_product_id)
+            .bind(&fence.provider_variant_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(WebhookFenceRow {
+                id: mapping_id,
+                last_webhook_received_at: last_received_at,
+                last_webhook_arrival_seq: last_arrival_seq,
+                last_catalog_observed_at,
+                last_catalog_observed_seq,
+            }) = row
+            else {
+                return Ok(ConnectorFenceCheck::MappingStale);
+            };
+            if let Some((event_at, event_seq)) = fence.event_order {
+                // Reject any delayed webhook superseded by a newer live catalog
+                // observation using the shared positive sequence as sole
+                // authoritative order under clock skew (falling back to
+                // timestamps only when either side lacks a positive sequence).
+                if webhook_superseded_by_catalog(
+                    last_catalog_observed_at,
+                    last_catalog_observed_seq,
+                    event_at,
+                    event_seq,
+                ) {
+                    return Ok(ConnectorFenceCheck::WebhookSuperseded);
+                }
+                if let (Some(last_at), Some(last_seq)) = (last_received_at, last_arrival_seq) {
+                    if webhook_superseded_by_webhook(last_at, last_seq, event_at, event_seq) {
+                        return Ok(ConnectorFenceCheck::WebhookSuperseded);
+                    }
+                } else {
+                    // Defense-in-depth before the first watermarked write lands
+                    // on this mapping (e.g., mixed-version rolling deploy where
+                    // an un-drained pre-0114 replica applied a newer webhook
+                    // without stamping `last_webhook_*`): plain MVCC lookup with
+                    // zero extra locks, using shared positive sequence first.
+                    let newer_applied_exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS ( \
+                             SELECT 1 FROM connector_inbound_events \
+                             WHERE connection_id = $1 \
+                               AND (state = 'applied' \
+                                    OR (state = 'ignored' AND outcome = 'unchanged')) \
+                               AND event->>'type' IN ('stock_level', 'made_to_order') \
+                               AND event->>'provider_product_id' = $2 \
+                               AND event->>'provider_variant_id' = $3 \
+                               AND ( \
+                                   (arrival_seq IS NOT NULL AND arrival_seq > 0 AND $5 > 0 AND ( \
+                                       arrival_seq > $5 \
+                                       OR (arrival_seq = $5 AND received_at > $4) \
+                                   )) \
+                                   OR ((arrival_seq IS NULL OR arrival_seq <= 0 OR $5 <= 0) AND ( \
+                                       received_at > $4 \
+                                       OR (received_at = $4 AND COALESCE(arrival_seq, 0) > $5) \
+                                   )) \
+                               ) \
+                         )",
+                    )
+                    .bind(fence.connection_id)
+                    .bind(&fence.provider_product_id)
+                    .bind(&fence.provider_variant_id)
+                    .bind(event_at)
+                    .bind(event_seq)
+                    .fetch_one(&mut **tx)
+                    .await?;
+                    if newer_applied_exists {
+                        return Ok(ConnectorFenceCheck::WebhookSuperseded);
+                    }
+                }
+            }
+            let (new_received_at, new_arrival_seq) = match fence.event_order {
+                Some((event_at, event_seq)) => (Some(event_at), Some(event_seq)),
+                None => (None, None),
+            };
+            // Defer the actual `UPDATE connector_variant_map` until the caller
+            // is ready to commit a real mutation (or deliberate `delta == 0`
+            // no-op) so rejection paths that commit rate-limit state never
+            // advance `stock_epoch` or the webhook watermark.
+            Ok(ConnectorFenceCheck::Valid(Some(
+                PendingMappingStamp::Webhook {
+                    mapping_id,
+                    received_at: new_received_at,
+                    arrival_seq: new_arrival_seq,
+                },
+            )))
+        }
+    }
+}
+
+/// Verifies a catalog-poll mapping fence AND listing `expected_revision` are
+/// still live under canonical lock order (`connector_connections FOR SHARE` ->
+/// `connector_variant_map FOR UPDATE` -> `listings FOR UPDATE`), and atomically
+/// advances `last_catalog_observed_at` and `last_catalog_observed_seq` (used on
+/// `delta == 0` no-op catalog stock confirmations so both delayed older webhooks
+/// and older overlapping same-generation catalog workers are fenced out).
+pub async fn record_catalog_observation_if_live(
+    pool: &sqlx::PgPool,
+    fence: &CatalogStockFence,
+    seller_pubky: &str,
+    expected_revision: i64,
+) -> Result<ConnectorFenceOutcome, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let check =
+        verify_connector_stock_fence(&mut tx, &ConnectorStockFence::Catalog(fence.clone())).await?;
+    let (stamp, rebase_webhook_bumps) = match check {
+        ConnectorFenceCheck::Valid(stamp) => (stamp, None),
+        ConnectorFenceCheck::CatalogRebaseRequired {
+            live_webhook_revision_bumps,
+        } => (None, Some(live_webhook_revision_bumps)),
+        ConnectorFenceCheck::CatalogStale => {
+            tx.rollback().await?;
+            return Ok(ConnectorFenceOutcome::CatalogStale);
+        }
+        ConnectorFenceCheck::MappingStale => {
+            tx.rollback().await?;
+            return Ok(ConnectorFenceOutcome::MappingStale);
+        }
+        ConnectorFenceCheck::WebhookSuperseded => {
+            tx.rollback().await?;
+            return Ok(ConnectorFenceOutcome::WebhookSuperseded);
+        }
+    };
+    let aggregate_id =
+        marketplace_domain::ids::listing_aggregate_id(seller_pubky, &fence.listing_id);
+    let live_revision: Option<i64> = sqlx::query_scalar(
+        "SELECT server_revision FROM listings \
+         WHERE aggregate_id = $1 AND seller_pubky = $2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(&aggregate_id)
+    .bind(seller_pubky)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(current_revision) = live_revision else {
+        tx.rollback().await?;
+        return Ok(ConnectorFenceOutcome::MappingStale);
+    };
+    if let Some(live_wh_bumps) = rebase_webhook_bumps {
+        tx.rollback().await?;
+        if catalog_revisions_accounted_by_webhooks(
+            expected_revision,
+            current_revision,
+            fence.webhook_revision_bumps,
+            live_wh_bumps,
+        ) {
+            return Ok(ConnectorFenceOutcome::CatalogRebaseRequired);
+        }
+        return Ok(ConnectorFenceOutcome::RevisionConflict);
+    }
+    if current_revision != expected_revision {
+        tx.rollback().await?;
+        return Ok(ConnectorFenceOutcome::RevisionConflict);
+    }
+    if let Some(stamp) = stamp {
+        apply_pending_mapping_stamp(&mut tx, stamp, 0).await?;
+    }
+    tx.commit().await?;
+    Ok(ConnectorFenceOutcome::Valid)
+}
+
+/// Verifies a webhook mapping is still live and atomically bumps its
+/// `stock_epoch` and monotonic webhook watermark (used on `delta == 0` no-op
+/// stock webhooks so stale catalog walks and older delayed retries remain
+/// fenced while deleted mappings return `MappingStale`).
+pub async fn bump_webhook_mapping_epoch_if_live(
+    pool: &sqlx::PgPool,
+    fence: &WebhookStockFence,
+) -> Result<ConnectorFenceOutcome, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    match verify_connector_stock_fence(&mut tx, &ConnectorStockFence::Webhook(fence.clone()))
+        .await?
+    {
+        ConnectorFenceCheck::Valid(stamp) => {
+            if let Some(stamp) = stamp {
+                apply_pending_mapping_stamp(&mut tx, stamp, 0).await?;
+            }
+            tx.commit().await?;
+            Ok(ConnectorFenceOutcome::Valid)
+        }
+        ConnectorFenceCheck::CatalogStale => {
+            tx.rollback().await?;
+            Ok(ConnectorFenceOutcome::CatalogStale)
+        }
+        ConnectorFenceCheck::CatalogRebaseRequired { .. } => {
+            tx.rollback().await?;
+            Ok(ConnectorFenceOutcome::CatalogRebaseRequired)
+        }
+        ConnectorFenceCheck::MappingStale => {
+            tx.rollback().await?;
+            Ok(ConnectorFenceOutcome::MappingStale)
+        }
+        ConnectorFenceCheck::WebhookSuperseded => {
+            tx.rollback().await?;
+            Ok(ConnectorFenceOutcome::WebhookSuperseded)
+        }
+    }
+}
+
 /// The adjustment, for an authenticated session or for an in-process caller
 /// acting as the seller (the connector worker). `enforce_rate_limit` is false
 /// only for that caller: the per-seller bucket budgets the seller's own
@@ -754,6 +1395,19 @@ pub async fn adjust_inventory_for(
     session: &AuthSession,
     body: Result<Bytes, BytesRejection>,
     enforce_rate_limit: bool,
+) -> Response {
+    adjust_inventory_for_fenced(state, session, body, enforce_rate_limit, None).await
+}
+
+/// Same as [`adjust_inventory_for`], additionally enforcing an optional
+/// [`ConnectorStockFence`] atomically inside the mutation transaction before
+/// locking `listings`.
+pub async fn adjust_inventory_for_fenced(
+    state: &AppState,
+    session: &AuthSession,
+    body: Result<Bytes, BytesRejection>,
+    enforce_rate_limit: bool,
+    connector_fence: Option<ConnectorStockFence>,
 ) -> Response {
     if !session.covers_inventory_service() {
         return capability_error();
@@ -877,6 +1531,80 @@ pub async fn adjust_inventory_for(
             };
         if !rate_allowed {
             return finish_without_mutation(tx, rate_limited("inventory.adjust")).await;
+        }
+    }
+
+    let mut pending_mapping_stamp: Option<PendingMappingStamp> = None;
+    if let Some(fence) = connector_fence.as_ref() {
+        match verify_connector_stock_fence(&mut tx, fence).await {
+            Ok(ConnectorFenceCheck::Valid(stamp)) => {
+                pending_mapping_stamp = stamp;
+            }
+            Ok(ConnectorFenceCheck::CatalogRebaseRequired {
+                live_webhook_revision_bumps,
+            }) => {
+                let accounted = if let ConnectorStockFence::Catalog(cf) = fence {
+                    match sqlx::query_scalar::<_, i64>(
+                        "SELECT server_revision FROM listings \
+                         WHERE aggregate_id = $1 AND deleted_at IS NULL FOR UPDATE",
+                    )
+                    .bind(&request.wire.aggregate_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    {
+                        Ok(Some(current_rev)) => catalog_revisions_accounted_by_webhooks(
+                            request.wire.expected_revision,
+                            current_rev,
+                            cf.webhook_revision_bumps,
+                            live_webhook_revision_bumps,
+                        ),
+                        Ok(None) => false,
+                        Err(_) => return internal_error(),
+                    }
+                } else {
+                    false
+                };
+                let (code, message) = if accounted {
+                    (
+                        "catalog_rebase_required",
+                        "An older delayed webhook advanced mapping epoch; rebase catalog stock write.",
+                    )
+                } else {
+                    (
+                        "revision_conflict",
+                        "The listing inventory changed before this adjustment.",
+                    )
+                };
+                return finish_without_mutation(
+                    tx,
+                    inventory_error(StatusCode::CONFLICT, code, message, None),
+                )
+                .await;
+            }
+            Ok(outcome) => {
+                let (code, message) = match outcome {
+                    ConnectorFenceCheck::CatalogStale => (
+                        "catalog_fence_stale",
+                        "The connector catalog stock fence was superseded.",
+                    ),
+                    ConnectorFenceCheck::CatalogRebaseRequired { .. } => unreachable!(),
+                    ConnectorFenceCheck::MappingStale => (
+                        "mapping_stale",
+                        "The connector variant mapping was removed or replaced.",
+                    ),
+                    ConnectorFenceCheck::WebhookSuperseded => (
+                        "webhook_superseded",
+                        "A newer stock webhook for this mapping was already applied.",
+                    ),
+                    ConnectorFenceCheck::Valid(_) => unreachable!(),
+                };
+                return finish_without_mutation(
+                    tx,
+                    inventory_error(StatusCode::CONFLICT, code, message, None),
+                )
+                .await;
+            }
+            Err(_) => return internal_error(),
         }
     }
 
@@ -1185,6 +1913,16 @@ pub async fn adjust_inventory_for(
         return internal_error();
     };
 
+    if let Some(stamp) = pending_mapping_stamp {
+        let rev_delta = (revision - listing.server_revision).max(0);
+        if apply_pending_mapping_stamp(&mut tx, stamp, rev_delta)
+            .await
+            .is_err()
+        {
+            return internal_error();
+        }
+    }
+
     let event_id = Uuid::new_v4();
     if sqlx::query(
         "INSERT INTO events \
@@ -1299,6 +2037,24 @@ pub enum TrackingOutcome {
     /// The row already tracks stock that way. A counted row keeps its count:
     /// a level change is an `inventory.adjust`, not a switch.
     Unchanged,
+    /// `expected_revision` did not match the locked listing's current
+    /// `server_revision`; nothing was changed.
+    StaleRevision,
+    /// A catalog poll's `walk_generation` or `stock_epoch` fence was superseded
+    /// by a newer webhook, newer catalog observation, or mapping change;
+    /// nothing was changed.
+    FenceSuperseded,
+    /// An older delayed webhook advanced `stock_epoch` while this authoritative
+    /// catalog read was in flight; caller should rebase `(stock_epoch,
+    /// server_revision)` while keeping the same `(observed_at, observed_seq)`
+    /// and retry.
+    RebaseRequired,
+    /// A webhook's connector mapping or connection was deleted/disconnected
+    /// before the inventory transaction acquired locks; nothing was changed.
+    MappingStale,
+    /// A delayed stock webhook retry was superseded by a newer webhook for the
+    /// same mapping that already applied; nothing was changed.
+    WebhookSuperseded,
     ListingNotFound,
     /// The listing tracks stock per variant and no variant was named.
     VariantRequired,
@@ -1316,6 +2072,10 @@ pub enum TrackingOutcome {
 /// names the row of a listing that tracks stock per variant; a listing that
 /// sells one variant switches its implicit row and ignores it.
 ///
+/// When `expected_revision` is `Some(rev)`, the listing row is verified under
+/// `FOR UPDATE` inside the same transaction and returns
+/// [`TrackingOutcome::StaleRevision`] if `server_revision != rev`.
+///
 /// Idempotent: a switch to the way the row already tracks stock changes
 /// nothing, so a replayed webhook or a repeated poll is a no-op.
 pub async fn set_stock_tracking(
@@ -1324,20 +2084,122 @@ pub async fn set_stock_tracking(
     listing_id: &str,
     variant_id: Option<&str>,
     tracking: StockTracking,
+    expected_revision: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<TrackingOutcome, sqlx::Error> {
+    set_stock_tracking_fenced(
+        pool,
+        actor,
+        listing_id,
+        variant_id,
+        tracking,
+        expected_revision,
+        None,
+        now,
+    )
+    .await
+}
+
+/// Same as [`set_stock_tracking`], additionally validating an optional
+/// [`ConnectorStockFence`] atomically inside the transaction before locking
+/// `listings`.
+#[allow(clippy::too_many_arguments)]
+pub async fn set_stock_tracking_fenced(
+    pool: &sqlx::PgPool,
+    actor: &str,
+    listing_id: &str,
+    variant_id: Option<&str>,
+    tracking: StockTracking,
+    expected_revision: Option<i64>,
+    connector_fence: Option<&ConnectorStockFence>,
     now: DateTime<Utc>,
 ) -> Result<TrackingOutcome, sqlx::Error> {
     let aggregate_id = marketplace_domain::ids::listing_aggregate_id(actor, listing_id);
     let mut tx = pool.begin().await?;
+    let mut pending_mapping_stamp: Option<PendingMappingStamp> = None;
+    match connector_fence {
+        Some(fence @ ConnectorStockFence::Catalog(cf)) => {
+            match verify_connector_stock_fence(&mut tx, fence).await? {
+                ConnectorFenceCheck::Valid(stamp) => {
+                    pending_mapping_stamp = stamp;
+                }
+                ConnectorFenceCheck::CatalogRebaseRequired {
+                    live_webhook_revision_bumps,
+                } => {
+                    if let Some(expected_rev) = expected_revision {
+                        let live_rev: Option<i64> = sqlx::query_scalar(
+                            "SELECT server_revision FROM listings \
+                             WHERE aggregate_id = $1 AND seller_pubky = $2 AND deleted_at IS NULL FOR UPDATE",
+                        )
+                        .bind(&aggregate_id)
+                        .bind(actor)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        let Some(current_rev) = live_rev else {
+                            return Ok(TrackingOutcome::ListingNotFound);
+                        };
+                        if !catalog_revisions_accounted_by_webhooks(
+                            expected_rev,
+                            current_rev,
+                            cf.webhook_revision_bumps,
+                            live_webhook_revision_bumps,
+                        ) {
+                            return Ok(TrackingOutcome::StaleRevision);
+                        }
+                    }
+                    return Ok(TrackingOutcome::RebaseRequired);
+                }
+                _ => {
+                    return Ok(TrackingOutcome::FenceSuperseded);
+                }
+            }
+            sqlx::query(
+                "SELECT set_config('marketplace.connector_tracking_authority', 'connector_catalog_fenced', true)",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        Some(fence @ ConnectorStockFence::Webhook(_)) => {
+            match verify_connector_stock_fence(&mut tx, fence).await? {
+                ConnectorFenceCheck::Valid(stamp) => {
+                    pending_mapping_stamp = stamp;
+                }
+                ConnectorFenceCheck::WebhookSuperseded => {
+                    return Ok(TrackingOutcome::WebhookSuperseded);
+                }
+                ConnectorFenceCheck::MappingStale
+                | ConnectorFenceCheck::CatalogStale
+                | ConnectorFenceCheck::CatalogRebaseRequired { .. } => {
+                    return Ok(TrackingOutcome::MappingStale);
+                }
+            }
+            sqlx::query(
+                "SELECT set_config('marketplace.connector_tracking_authority', 'connector_webhook', true)",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                "SELECT set_config('marketplace.connector_tracking_authority', 'direct_non_connector', true)",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
     let live: Option<i64> = sqlx::query_scalar(
         "SELECT server_revision FROM listings \
-         WHERE aggregate_id = $1 AND seller_pubky = $2 AND deleted_at IS NULL",
+         WHERE aggregate_id = $1 AND seller_pubky = $2 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(&aggregate_id)
     .bind(actor)
     .fetch_optional(&mut *tx)
     .await?;
-    if live.is_none() {
+    let Some(current_revision) = live else {
         return Ok(TrackingOutcome::ListingNotFound);
+    };
+    if expected_revision.is_some_and(|expected| expected != current_revision) {
+        return Ok(TrackingOutcome::StaleRevision);
     }
     let rows = variant_stock::lock_rows(&mut tx, &aggregate_id).await?;
     let row = if variant_stock::tracks_variants(&rows) {
@@ -1362,6 +2224,10 @@ pub async fn set_stock_tracking(
         ),
     };
     if row.made_to_order == made_to_order {
+        if let Some(stamp) = pending_mapping_stamp {
+            apply_pending_mapping_stamp(&mut tx, stamp, 0).await?;
+            tx.commit().await?;
+        }
         return Ok(TrackingOutcome::Unchanged);
     }
     sqlx::query(
@@ -1387,6 +2253,10 @@ pub async fn set_stock_tracking(
     .bind(now)
     .fetch_one(&mut *tx)
     .await?;
+    if let Some(stamp) = pending_mapping_stamp {
+        let rev_delta = (revision - current_revision).max(0);
+        apply_pending_mapping_stamp(&mut tx, stamp, rev_delta).await?;
+    }
     let command_id = crate::connectors::deterministic_uuid(&format!(
         "stock-tracking|{aggregate_id}|{}|{revision}",
         row.variant_id

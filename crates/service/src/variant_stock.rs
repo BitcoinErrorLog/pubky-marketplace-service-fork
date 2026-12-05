@@ -385,6 +385,13 @@ pub async fn end_unlinked_made_to_order(
     .fetch_all(&mut **tx)
     .await?;
     let mut changed = Vec::new();
+    if !candidates.is_empty() {
+        sqlx::query(
+            "SELECT set_config('marketplace.connector_tracking_authority', 'unlink_cleanup', true)",
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
     for aggregate_id in candidates {
         lock_rows(tx, &aggregate_id).await?;
         let rows = sqlx::query(&format!(

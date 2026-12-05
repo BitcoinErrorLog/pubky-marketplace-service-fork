@@ -1764,4 +1764,16 @@ async fn woocommerce_fetch_product_returns_live_product_and_none_on_404_or_draft
         .await
         .expect("fetch 404");
     assert!(missing.is_none(), "404 product confirmed removed");
+
+    let rejected = provider
+        .fetch_product(&connection, "-1")
+        .await
+        .expect_err("negative WooCommerce product id is item-rejected");
+    assert!(
+        matches!(
+            rejected,
+            ProviderError::Rejected { ref code, .. } if code == "invalid_product_id"
+        ),
+        "expected item-specific Rejected(invalid_product_id), got {rejected:?}"
+    );
 }

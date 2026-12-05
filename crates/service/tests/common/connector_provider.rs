@@ -82,6 +82,9 @@ pub enum PushScript {
 pub enum CatalogFault {
     Unknown,
     Rejected(&'static str),
+    Unauthorized,
+    RateLimited(Option<Duration>),
+    Hang,
 }
 
 #[derive(Debug, Clone)]
@@ -116,11 +119,17 @@ pub struct TestStore {
     pub refund_gate: Mutex<Option<Arc<Gate>>>,
     /// Holds `resolve_inventory` open for one call.
     pub inventory_gate: Mutex<Option<Arc<Gate>>>,
+    /// Holds `list_catalog` open for one call when `page_index` matches (or any page if `None`).
+    pub catalog_gate: Mutex<Option<(Option<usize>, Arc<Gate>)>>,
+    /// Holds `fetch_product` open for one call.
+    pub fetch_product_gate: Mutex<Option<Arc<Gate>>>,
     pub inventory_results: Mutex<VecDeque<Result<Option<ResolvedStock>, ProviderError>>>,
     pub push_delay: Mutex<Duration>,
     pub catalog: Mutex<Vec<CatalogProduct>>,
     pub catalog_fault_at_page: Mutex<Option<(usize, CatalogFault)>>,
     pub fetch_product_fault: Mutex<Option<FetchProductFault>>,
+    pub fetch_product_rejected_ids: Mutex<Vec<String>>,
+    pub refunded_total_gate: Mutex<Option<Arc<Gate>>>,
     pub reject_credentials: AtomicBool,
     pub cancel_unknown_once: AtomicBool,
     /// The next cancel is rate limited with this `retry_after`.
@@ -169,6 +178,30 @@ impl TestStore {
     pub fn open_inventory_gate(&self) -> Arc<Gate> {
         let gate = Arc::new(Gate::default());
         *self.inventory_gate.lock().expect("inventory gate lock") = Some(gate.clone());
+        gate
+    }
+
+    pub fn open_catalog_gate(&self, at_page: Option<usize>) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.catalog_gate.lock().expect("catalog gate lock") = Some((at_page, gate.clone()));
+        gate
+    }
+
+    pub fn open_fetch_product_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self
+            .fetch_product_gate
+            .lock()
+            .expect("fetch_product gate lock") = Some(gate.clone());
+        gate
+    }
+
+    pub fn open_refunded_total_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self
+            .refunded_total_gate
+            .lock()
+            .expect("refunded_total gate lock") = Some(gate.clone());
         gate
     }
 
@@ -435,20 +468,40 @@ impl ConnectorProvider for TestProvider {
             return Err(ProviderError::Unauthorized);
         }
         let index: usize = page.and_then(|page| page.parse().ok()).unwrap_or(0);
-        if let Some((fault_page, fault)) = self
+        let gate = {
+            let mut slot = self.store.catalog_gate.lock().expect("catalog gate lock");
+            match slot.as_ref() {
+                Some((None, _)) => slot.take().map(|(_, gate)| gate),
+                Some((Some(target), _)) if *target == index => slot.take().map(|(_, gate)| gate),
+                _ => None,
+            }
+        };
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        let catalog_fault = self
             .store
             .catalog_fault_at_page
             .lock()
             .expect("catalog fault lock")
-            .clone()
-        {
+            .clone();
+        if let Some((fault_page, fault)) = catalog_fault {
             if index == fault_page {
+                if matches!(fault, CatalogFault::Hang) {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
                 return Err(match fault {
                     CatalogFault::Unknown => ProviderError::Unknown("store 503".into()),
                     CatalogFault::Rejected(code) => ProviderError::Rejected {
                         code: code.into(),
                         message: "rejected cursor".into(),
                     },
+                    CatalogFault::Unauthorized => ProviderError::Unauthorized,
+                    CatalogFault::RateLimited(retry_after) => {
+                        ProviderError::RateLimited { retry_after }
+                    }
+                    CatalogFault::Hang => ProviderError::Unknown("timed out".into()),
                 });
             }
         }
@@ -469,6 +522,16 @@ impl ConnectorProvider for TestProvider {
             .fetch_product_calls
             .fetch_add(1, Ordering::SeqCst);
         blob(connection)?;
+        let gate = self
+            .store
+            .fetch_product_gate
+            .lock()
+            .expect("fetch_product gate lock")
+            .take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         if self.store.reject_credentials.load(Ordering::SeqCst) {
             return Err(ProviderError::Unauthorized);
         }
@@ -487,6 +550,19 @@ impl ConnectorProvider for TestProvider {
                 FetchProductFault::Invalid => {
                     ProviderError::Invalid("provider lacks single-product read".into())
                 }
+            });
+        }
+        if self
+            .store
+            .fetch_product_rejected_ids
+            .lock()
+            .expect("rejected ids lock")
+            .iter()
+            .any(|id| id == provider_product_id)
+        {
+            return Err(ProviderError::Rejected {
+                code: "invalid_product_id".into(),
+                message: format!("invalid product id {provider_product_id}"),
             });
         }
         let products = self.store.catalog.lock().expect("catalog lock");
@@ -652,6 +728,16 @@ impl ConnectorProvider for TestProvider {
         order: &ExternalOrder,
     ) -> Result<StoreRefundTotals, ProviderError> {
         blob(connection)?;
+        let gate = self
+            .store
+            .refunded_total_gate
+            .lock()
+            .expect("refunded_total gate lock")
+            .take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         let orders = self.store.orders.lock().expect("orders lock");
         let remote = orders
             .iter()

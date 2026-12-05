@@ -93,15 +93,32 @@ pub fn is_valid_address(input: &str) -> bool {
     !(has_lower && has_upper) || body == eip55_checksum(body)
 }
 
-/// Whether `input` is an Arbitrum transaction hash: `0x` and 64 lower-case
-/// hex digits.
+/// The all-zero Arbitrum transaction hash sentinel, rejected everywhere.
+pub const ZERO_TRANSACTION_HASH: &str =
+    "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The all-zero bare 64-hex transaction id sentinel, rejected on refund paths.
+pub const ZERO_BARE_TRANSACTION_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Whether `input` is a non-zero Arbitrum transaction hash: `0x` and 64
+/// lower-case hex digits, rejecting the all-zero sentinel.
 pub fn is_transaction_hash(input: &str) -> bool {
-    input.strip_prefix("0x").is_some_and(|body| {
-        body.len() == 64
-            && body
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
+    input != ZERO_TRANSACTION_HASH
+        && input.strip_prefix("0x").is_some_and(|body| {
+            body.len() == 64
+                && body
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+/// Validates and normalizes an Arbitrum transaction hash: strict `0x` prefix
+/// plus 64 hexadecimal digits (lower-cased), rejecting the all-zero sentinel.
+pub fn normalize_nonzero_transaction_hash(input: &str) -> Option<String> {
+    let body = input.trim().strip_prefix("0x")?;
+    let normalized = format!("0x{}", body.to_ascii_lowercase());
+    is_transaction_hash(&normalized).then_some(normalized)
 }
 
 /// The buyer-confirmed destination of one order.
@@ -133,6 +150,92 @@ impl RefundDestinationRow {
             "confirmed_at": format_timestamp(self.confirmed_at),
         })
     }
+}
+
+/// Distinguishes the two disjoint USDT refund obligation domains so one
+/// Arbitrum refund transaction hash can never be reused across distinct
+/// obligations -- neither across different orders nor within the same order
+/// (`orders.external_refund` vs `paykit_attempt_resolutions`, distinct
+/// released attempts, or distinct alternate transfers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsdtRefundObligation {
+    /// Primary order refund stored on `orders.external_refund` for `order_id`.
+    OrderExternalRefund { order_id: Uuid },
+    /// Operator Paykit attempt, second-rail, or alternate-transfer refund
+    /// recorded as a new `paykit_attempt_resolutions` row.
+    AttemptResolution,
+}
+
+/// Serializes concurrent USDT external-refund recordings and operator USDT
+/// attempt refund resolutions sharing the same Arbitrum transaction hash and
+/// verifies no other refund obligation (across any order OR within the same
+/// order) already recorded it in either `orders.external_refund` (partial index
+/// `0109`) or `paykit_attempt_resolutions.refund_tx_hash` (partial index
+/// `0115`).
+///
+/// Caller MUST already hold the `orders` row lock (canonical lock order in
+/// `docs/lock-order.md`: order row before refund-tx advisory lock).
+/// Returns `Ok(true)` if the hash is unused on any other obligation, or
+/// `Ok(false)` when another obligation already recorded it.
+pub async fn claim_unique_usdt_refund_tx_for_obligation(
+    tx: &mut Transaction<'_, Postgres>,
+    obligation: UsdtRefundObligation,
+    tx_hash: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('refund-tx|' || lower($1), 0))")
+        .bind(tx_hash)
+        .execute(&mut **tx)
+        .await?;
+    let recorded_on_orders: bool = match obligation {
+        UsdtRefundObligation::OrderExternalRefund { order_id } => {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM orders WHERE id <> $1 \
+                 AND external_refund IS NOT NULL AND external_refund ? 'transaction_id' \
+                 AND lower(external_refund->>'transaction_id') = lower($2))",
+            )
+            .bind(order_id)
+            .bind(tx_hash)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+        UsdtRefundObligation::AttemptResolution => {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM orders \
+                 WHERE external_refund IS NOT NULL AND external_refund ? 'transaction_id' \
+                   AND lower(external_refund->>'transaction_id') = lower($1))",
+            )
+            .bind(tx_hash)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+    };
+    if recorded_on_orders {
+        return Ok(false);
+    }
+    let recorded_on_attempt_resolution: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM paykit_attempt_resolutions \
+         WHERE refund_tx_hash IS NOT NULL \
+           AND lower(refund_tx_hash) = lower($1))",
+    )
+    .bind(tx_hash)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(!recorded_on_attempt_resolution)
+}
+
+/// Convenience wrapper for primary-order `orders.external_refund` writers
+/// (`handlers/returns.rs` and `bitcoin_review.rs`).
+pub async fn claim_unique_usdt_refund_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    tx_hash: &str,
+) -> Result<bool, sqlx::Error> {
+    claim_unique_usdt_refund_tx_for_obligation(
+        tx,
+        UsdtRefundObligation::OrderExternalRefund { order_id },
+        tx_hash,
+    )
+    .await
 }
 
 /// The order's destination, if the buyer confirmed one.
@@ -645,6 +748,7 @@ mod tests {
         for hash in [
             String::new(),
             "0x".to_string(),
+            ZERO_TRANSACTION_HASH.to_string(),
             "ab12".repeat(16),
             format!("0x{}", "ab12".repeat(15)),
             format!("0x{}", "ab12".repeat(17)),

@@ -507,15 +507,27 @@ pub async fn prefetch_refund_chain_check(
     let Some(destination_address) = destination else {
         return Ok(None);
     };
-    let recorded_elsewhere: bool = sqlx::query_scalar(
+    let recorded_on_other_order: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM orders WHERE id <> $1 \
+         AND external_refund IS NOT NULL AND external_refund ? 'transaction_id' \
          AND lower(external_refund->>'transaction_id') = lower($2))",
     )
     .bind(order.id)
     .bind(&payload.transaction_id)
     .fetch_one(pool)
     .await?;
-    if recorded_elsewhere {
+    if recorded_on_other_order {
+        return Ok(None);
+    }
+    let recorded_on_attempt_resolution: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM paykit_attempt_resolutions \
+         WHERE refund_tx_hash IS NOT NULL \
+           AND lower(refund_tx_hash) = lower($1))",
+    )
+    .bind(&payload.transaction_id)
+    .fetch_one(pool)
+    .await?;
+    if recorded_on_attempt_resolution {
         return Ok(None);
     }
     // No Postgres transaction or connection is held across this RPC call.
@@ -618,33 +630,31 @@ pub async fn record_external_refund(
         }
         Some(destination)
     } else {
+        let trimmed = payload.transaction_id.trim();
+        if trimmed == refund_destination::ZERO_BARE_TRANSACTION_HASH
+            || trimmed.eq_ignore_ascii_case(refund_destination::ZERO_TRANSACTION_HASH)
+        {
+            return Ok(Err(CommandFailure::refused_with_reason(
+                crate::refusal_audit::RefusalKind::InvalidCommand,
+                ErrorCode::InvalidCommand,
+                "A refund transaction reference cannot be an all-zero hash.",
+                REASON_INVALID_REFUND_REFERENCE,
+            )));
+        }
         None
     };
     // One Arbitrum transaction is evidence for one order's refund: a hash
     // already recorded on another order would read as checked there too.
-    if usdt_destination.is_some() {
-        // Two records of one hash on two orders lock different order rows, so
-        // they serialize here, or both would pass the check below.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('refund-tx|' || lower($1), 0))")
-            .bind(&payload.transaction_id)
-            .execute(&mut **tx)
-            .await?;
-        let recorded_elsewhere: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM orders WHERE id <> $1 \
-             AND lower(external_refund->>'transaction_id') = lower($2))",
-        )
-        .bind(order.id)
-        .bind(&payload.transaction_id)
-        .fetch_one(&mut **tx)
-        .await?;
-        if recorded_elsewhere {
-            return Ok(Err(CommandFailure::refused_with_reason(
-                crate::refusal_audit::RefusalKind::InvalidCommand,
-                ErrorCode::InvalidCommand,
-                "This transaction is already recorded as the refund of another order.",
-                REASON_REFUND_TRANSACTION_ALREADY_RECORDED,
-            )));
-        }
+    if usdt_destination.is_some()
+        && !refund_destination::claim_unique_usdt_refund_tx(tx, order.id, &payload.transaction_id)
+            .await?
+    {
+        return Ok(Err(CommandFailure::refused_with_reason(
+            crate::refusal_audit::RefusalKind::InvalidCommand,
+            ErrorCode::InvalidCommand,
+            "This transaction is already recorded as the refund of another order.",
+            REASON_REFUND_TRANSACTION_ALREADY_RECORDED,
+        )));
     }
     // With an Arbitrum RPC configured, the transaction must have sent USDT to
     // that address; the record keeps what the buyer actually received. The

@@ -29,13 +29,29 @@ settled Bitcoin payments at once.
 
 ## A refund hash after its order
 
-`refund.record_external` on a USDT order locks the order row, then takes
-`pg_advisory_xact_lock(hashtextextended('refund-tx|' || lower(hash), 0))`
-before it checks that no other order recorded the same Arbitrum transaction
-hash. Two records of one hash on two orders hold different order rows and
-serialize at the hash lock; the second sees the first's record and is refused
-with `refund_transaction_already_recorded`. Nothing waits for an order row
-while holding the hash lock.
+`refund.record_external`, `bitcoin_review::resolve_bitcoin_payment`
+(`apply_refunded_effects`), and `paykit_attempts::resolve_needs_review`
+(`resolve_needs_review_for_alternates_outcome` /
+`resolve_needs_review_with_refund_tx`) on a USDT refund all lock the order
+row first (and release any order hold or lock `paykit_superseded_attempts`
+as needed), then call `refund_destination::claim_unique_usdt_refund_tx` (or
+`claim_unique_usdt_refund_tx_for_obligation`),
+which takes `pg_advisory_xact_lock(hashtextextended('refund-tx|' || lower(hash), 0))`
+before checking that no other refund obligation (across any order OR within
+the same order) already recorded the same Arbitrum transaction hash in either
+`orders.external_refund` (partial index `0109`) or
+`paykit_attempt_resolutions.refund_tx_hash` (partial index `0115`). Migration
+`0115` also installs PostgreSQL `BEFORE INSERT OR UPDATE` triggers on both
+`orders` (`orders_usdt_refund_tx_uniqueness`) and `paykit_attempt_resolutions`
+(`paykit_attempt_resolutions_usdt_refund_tx_uniqueness`) taking the exact same
+leaf advisory lock and running plain non-locking `SELECT`s so mixed-version
+rolling-deploy binaries (which do not call `claim_unique_usdt_refund_tx`) are
+fenced with `23505` with zero deadlock cycles. Two records of one hash on two
+obligations serialize at the hash lock; the second sees the first's record and
+is refused (`refund_transaction_already_recorded` on `refund.record_external`,
+`invalid_refund_reference` on `bitcoin/resolve`, or an error on
+`resolve_needs_review`). Nothing waits for an order row, payment row, or
+`paykit_superseded_attempts` row while holding the hash lock.
 
 ## Drops before listings
 
@@ -107,6 +123,111 @@ nothing:
   nothing written, and resubmitting it runs it again.
 - A cycle needs a sweep that releases two orders whose listings another
   transaction locks in the opposite order at the same moment.
+
+## Connectors and catalog stock
+
+Transactions that touch store connector state and Pubky listings lock
+`connector_connections`, then `connector_variant_map`, then `listings`
+(in `aggregate_id` order), then `listing_variant_inventory`:
+
+- `connectors::store::replace_mappings`, `disconnect`, and
+  `set_variant_mode` lock `connector_connections` `FOR UPDATE`, update
+  `connector_variant_map`, and then lock `listings` and
+  `listing_variant_inventory` via `variant_stock::end_unlinked_made_to_order`.
+- Catalog-originated stock writes (`inventory::adjust_inventory_for_fenced`,
+  `inventory::set_stock_tracking_fenced`, and
+  `inventory::record_catalog_observation_if_live` with
+  `ConnectorStockFence::Catalog`) lock `connector_connections` `FOR SHARE` and
+  the exact `connector_variant_map` row `FOR UPDATE` (matching webhook lock
+  order identically) before locking `listings` `FOR UPDATE` and
+  `listing_variant_inventory` `FOR UPDATE`, verifying `catalog_walk_generation`,
+  mapping identity, shared-sequence-first `(last_catalog_observed_seq,
+  last_catalog_observed_at)` and `(last_webhook_arrival_seq,
+  last_webhook_received_at)` freshness unconditionally before comparing
+  `stock_epoch`, and exact `listings.server_revision` / `webhook_revision_bumps`
+  accounting atomically in one transaction (rebasing in place ONLY when every
+  intervening `server_revision` increment matches `webhook_revision_bumps`
+  from strictly older webhooks on that exact mapping) and atomically stamping
+  `connector_variant_map.last_catalog_observed_at` and
+  `last_catalog_observed_seq` with the pre-HTTP catalog read timestamp and
+  shared sequence once all rejection paths pass (including `delta == 0` /
+  `Unchanged` confirmations).
+- Webhook-originated stock writes (`connectors::stock::apply_stock_level` and
+  `apply_made_to_order` with `ConnectorStockFence::Webhook`) lock
+  `connector_connections` `FOR SHARE` and the exact live `connector_variant_map`
+  row `FOR UPDATE` before locking `listings` `FOR UPDATE` and
+  `listing_variant_inventory` `FOR UPDATE`, rejecting stale webhooks older than
+  either `(last_webhook_arrival_seq, last_webhook_received_at)` or
+  `(last_catalog_observed_seq, last_catalog_observed_at)` (using the shared
+  `connector_inbound_events_arrival_seq_seq` sequence as the sole authoritative
+  order whenever both sides carry positive sequences, even under clock skew or
+  equal timestamps) and deferring the `stock_epoch = stock_epoch + 1`,
+  `webhook_revision_bumps = webhook_revision_bumps + rev_delta`, and atomic
+  observed-pair watermark update until after all `finish_without_mutation`
+  rejection paths pass, serializing atomically against `replace_mappings` /
+  `disconnect` and concurrent catalog polls. Migration `0114`'s tracking
+  authority trigger additionally verifies a live `connector_variant_map` row
+  exists before admitting `connector_webhook` or `connector_catalog_fenced`
+  switches (scoped per variant with zero row locks, preserving pre-0114
+  `marketplace-service` partial-variant unlinking) and requires draining
+  pre-0114 `connector-worker` replicas before starting
+  `0114+` connector workers (single-writer rollout).
+
+## Paykit attempts and operator resolutions
+
+Transactions touching payment settlement and Paykit attempt review rows follow
+`payments` (`FOR UPDATE`), then `orders` (`FOR UPDATE` or `FOR KEY SHARE`,
+never upgraded), then `paykit_superseded_attempts` (`FOR UPDATE`), then
+`paykit_attempt_resolutions`. `paykit_attempts::resolve_needs_review` acquires
+`SELECT 1 FROM orders WHERE id = $1 FOR KEY SHARE` before locking
+`paykit_superseded_attempts`, and `paykit_attempt_resolutions` intentionally
+omits a database-level foreign key onto `orders(id)` so pre-0115 resolvers
+firing migration `0115`'s AFTER trigger never acquire an `orders` RI lock
+after locking `paykit_superseded_attempts`.
+
+Migration `0116`'s rolling-deploy guards on `orders`
+(`orders_usdt_payment_finality_fence_guard` and
+`orders_paykit_request_state_method_guard`) operate solely on the already-locked
+`orders` row with zero additional locks, and its deferred constraint trigger on
+`payments` (`payments_fiat_confirmation_provenance_guard`) runs a plain
+non-locking `SELECT` against `orders` at commit, acquiring zero extra row locks.
+
+## Multi-table DDL lock order in migrations
+
+DDL migrations avoid multi-table `40P01` deadlocks and single-table
+lock-upgrade deadlocks against live rolling-deploy traffic by either isolating
+each user table in its own transaction (`-- no-transaction` with explicit
+per-table `BEGIN; SET LOCAL lock_timeout = '10s'; ... COMMIT;`) or acquiring
+locks strictly in the live application DAG without weaker-to-stronger upgrades:
+
+- Migration `0114` (`-- no-transaction`, safe under `sqlx::migrate!()` and bare
+  `psql -f`): runs each table in its own single-table transaction
+  (`connector_connections`, `connector_variant_map`,
+  `connector_catalog_poll_state`, `listing_variant_inventory` via
+  `CREATE OR REPLACE TRIGGER` taking `ShareRowExclusiveLock` only, and
+  `connector_inbound_events`), acquiring zero locks on
+  `inventory_adjustment_results`, `inventory_actor_rate_limits`, or
+  `inventory_external_refs` when legacy scratch triggers are absent.
+- Migration `0115` (transactional, MUST run in one transaction via
+  `sqlx::migrate!()` or `psql -1 -f` so backfill visibility holds across
+  commit): acquires `EXCLUSIVE` in strict DAG order (`orders` ->
+  `paykit_superseded_attempts` -> `paykit_attempt_resolutions`) and installs
+  triggers on `orders` and `paykit_superseded_attempts` via
+  `CREATE OR REPLACE TRIGGER` (`ShareRowExclusiveLock` only, subsumed by
+  `EXCLUSIVE`), eliminating any `EXCLUSIVE` -> `ACCESS EXCLUSIVE` rerun
+  lock-upgrade deadlock while leaving plain `SELECT` readers unblocked.
+- Migration `0116` (`-- no-transaction`, safe under `sqlx::migrate!()` and bare
+  `psql -f`): runs each table in its own single-table transaction (`payments`
+  via idempotent `CREATE CONSTRAINT TRIGGER` taking `ShareRowExclusiveLock` on
+  fresh install and zero table locks on rerun, then `orders`, then
+  `connector_order_push`, then `connector_order_actions`, then
+  `connector_inbound_events`, using `CREATE OR REPLACE TRIGGER` throughout so
+  no weaker-to-stronger lock upgrade occurs). Locking at most one user table
+  per transaction makes multi-table `40P01` cycles against bidirectional live
+  traffic (`payments -> orders` confirmations, `orders -> payments` checkouts
+  and PayPal refunds, `orders -> connector_order_push` outbox, and
+  `connector_order_push -> orders` push completion and refund mirroring)
+  mathematically impossible.
 
 ## Worker leases
 

@@ -574,11 +574,15 @@ impl ConnectorProvider for WooCommerceProvider {
     ) -> Result<Option<CatalogProduct>, ProviderError> {
         let id: i64 = provider_product_id
             .parse()
-            .map_err(|_| ProviderError::Invalid("invalid WooCommerce product id".into()))?;
+            .map_err(|_| ProviderError::Rejected {
+                code: "invalid_product_id".into(),
+                message: "invalid WooCommerce product id".into(),
+            })?;
         if id <= 0 {
-            return Err(ProviderError::Invalid(
-                "invalid WooCommerce product id".into(),
-            ));
+            return Err(ProviderError::Rejected {
+                code: "invalid_product_id".into(),
+                message: "invalid WooCommerce product id".into(),
+            });
         }
         let session = Session::open(self, connection)?;
         let currency = self.store_currency(&session).await?;

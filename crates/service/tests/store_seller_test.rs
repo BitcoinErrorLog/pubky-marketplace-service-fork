@@ -1655,6 +1655,7 @@ async fn schema_exhaustiveness_partitions_every_public_base_table(pool: PgPool) 
         ("listing_pickup_details", "listings"),
         ("listing_pickup_version_counters", "listings"),
         ("listing_revival_checks", "listings"),
+        ("paykit_attempt_resolutions", "orders"),
         ("payment_locks_binding_outcomes", "orders"),
         ("payment_locks_checkout_snapshots", "orders"),
         ("webhook_dead_letters", "webhook_endpoints"),

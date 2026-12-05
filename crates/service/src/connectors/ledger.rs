@@ -64,6 +64,8 @@ pub struct PushRow {
     pub external_id: Option<String>,
     pub quarantine_reason: Option<String>,
     pub attempts: i32,
+    pub attempt_floor: i32,
+    pub claim_generation: i64,
     pub next_attempt_at: DateTime<Utc>,
     pub lease_until: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
@@ -72,9 +74,19 @@ pub struct PushRow {
     pub updated_at: DateTime<Utc>,
 }
 
+impl PushRow {
+    /// Attempts consumed inside the current retry cycle (monotonic `attempts`
+    /// minus the post-retry `attempt_floor`). Used for retry-budget limits,
+    /// exponential backoff, and seller-facing views while raw `attempts` stays
+    /// strictly monotonic across seller retries to prevent pre-0116 CAS ABA.
+    pub fn effective_attempts(&self) -> i32 {
+        (self.attempts - self.attempt_floor).max(0)
+    }
+}
+
 pub const PUSH_COLUMNS: &str = "id, connection_id, seller_pubky, pubky_order_id, provider, \
-     state, external_id, quarantine_reason, attempts, next_attempt_at, lease_until, \
-     last_error, source_event_id, created_at, updated_at";
+     state, external_id, quarantine_reason, attempts, attempt_floor, claim_generation, next_attempt_at, \
+     lease_until, last_error, source_event_id, created_at, updated_at";
 
 fn prefixed(columns: &str, alias: &str) -> String {
     columns
@@ -210,12 +222,37 @@ pub async fn claim_due_pushes(
                AND (o.payment_finality IS NULL \
                     OR o.payment_finality NOT IN ('pending', 'reverted')) \
                AND ((o.payment_method IS DISTINCT FROM 'usdt' \
-                     AND o.payment_asset IS DISTINCT FROM 'USDT') \
+                     AND o.payment_asset IS DISTINCT FROM 'USDT' \
+                     AND COALESCE(o.paykit_observation->>'asset', '') <> 'USDT' \
+                     AND NOT (o.paykit_second_rail_at IS NOT NULL AND o.payment_asset IS NULL) \
+                     AND NOT (o.payment_method = 'paykit' AND o.payment_asset IS NULL \
+                              AND o.paykit_asset IS NOT NULL \
+                              AND o.paykit_asset NOT IN ('USD', 'BTC'))) \
                     OR o.payment_finality = 'final') \
              ORDER BY COALESCE(p.lease_until, p.next_attempt_at), p.id \
              FOR UPDATE OF p SKIP LOCKED LIMIT $4 \
          ) \
-         UPDATE connector_order_push p SET state = 'sending', attempts = p.attempts + 1, \
+         UPDATE connector_order_push p \
+         SET state = 'sending', \
+             claim_generation = p.claim_generation + 1, \
+             attempts = CASE \
+                 WHEN p.state = 'sending' \
+                      AND p.lease_until IS NOT NULL \
+                      AND p.lease_until <= $1 \
+                      AND p.claim_generation > 0 \
+                      AND p.unstarted_claim_attempts = p.attempts \
+                 THEN p.attempts \
+                 ELSE p.attempts + 1 \
+             END, \
+             unstarted_claim_attempts = CASE \
+                 WHEN p.state = 'sending' \
+                      AND p.lease_until IS NOT NULL \
+                      AND p.lease_until <= $1 \
+                      AND p.claim_generation > 0 \
+                      AND p.unstarted_claim_attempts = p.attempts \
+                 THEN p.attempts \
+                 ELSE p.attempts + 1 \
+             END, \
              lease_until = $2, updated_at = $1 \
          FROM due WHERE p.id = due.id \
          RETURNING {}, due.prior_state",
@@ -243,8 +280,41 @@ pub async fn claim_due_pushes(
         .collect())
 }
 
-/// Returns a claimed push back to `pending` without charging an attempt when
-/// its order's USDT payment finality reverted between claim and build.
+/// Marks a claimed push as having started real remote processing right after
+/// its pre-provider lease guard passes (clearing `unstarted_claim_attempts`
+/// without incrementing `attempts` a second time), fenced by
+/// `(claim_generation, attempts)`. Returns `false` if another worker already
+/// reclaimed the push.
+pub async fn mark_push_attempt_started(
+    pool: &PgPool,
+    claim: &mut PushRow,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let changed = sqlx::query(
+        "UPDATE connector_order_push \
+         SET unstarted_claim_attempts = NULL, updated_at = $4 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
+    )
+    .bind(claim.id)
+    .bind(claim.claim_generation)
+    .bind(claim.attempts)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if changed == 1 {
+        claim.updated_at = now;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Returns a claimed push back to `pending` while refunding its unstarted
+/// claim attempt when its order's USDT payment finality reverted between claim
+/// and build or when a fresh claim yields before calling `push_order`. Fenced
+/// strictly by `(claim_generation, attempts, unstarted_claim_attempts = attempts)`.
 pub async fn defer_push_without_attempt(
     pool: &PgPool,
     claim: &PushRow,
@@ -253,11 +323,48 @@ pub async fn defer_push_without_attempt(
 ) -> Result<bool, sqlx::Error> {
     let changed = sqlx::query(
         "UPDATE connector_order_push \
-         SET state = 'pending', attempts = GREATEST(attempts - 1, 0), lease_until = NULL, \
-             next_attempt_at = $3, updated_at = $4 \
-         WHERE id = $1 AND state = 'sending' AND attempts = $2",
+         SET state = 'pending', \
+             attempts = GREATEST(attempts - 1, attempt_floor), \
+             unstarted_claim_attempts = NULL, \
+             lease_until = NULL, \
+             next_attempt_at = $4, updated_at = $5 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3 \
+           AND unstarted_claim_attempts = $3",
     )
     .bind(claim.id)
+    .bind(claim.claim_generation)
+    .bind(claim.attempts)
+    .bind(retry_at)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(changed == 1)
+}
+
+/// Releases an unstarted `lookup_first` push claim while refunding its
+/// pre-charged attempt and keeping `state = 'sending'` (with
+/// `lease_until = retry_at` and `updated_at = now`) so the next claim
+/// preserves lookup-first recovery for any earlier ambiguous send. Fenced
+/// strictly by `(claim_generation, attempts, unstarted_claim_attempts = attempts)`.
+pub async fn release_unstarted_sending_push(
+    pool: &PgPool,
+    claim: &PushRow,
+    retry_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let changed = sqlx::query(
+        "UPDATE connector_order_push \
+         SET attempts = GREATEST(attempts - 1, attempt_floor), \
+             unstarted_claim_attempts = NULL, \
+             lease_until = $4, updated_at = $5 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3 \
+           AND unstarted_claim_attempts = $3",
+    )
+    .bind(claim.id)
+    .bind(claim.claim_generation)
     .bind(claim.attempts)
     .bind(retry_at)
     .bind(now)
@@ -279,11 +386,13 @@ pub async fn mark_created(
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let changed = sqlx::query(
-        "UPDATE connector_order_push SET state = 'created', external_id = $3, lease_until = NULL, \
-         last_error = NULL, updated_at = $4 \
-         WHERE id = $1 AND state = 'sending' AND attempts = $2",
+        "UPDATE connector_order_push SET state = 'created', external_id = $4, lease_until = NULL, \
+         unstarted_claim_attempts = NULL, last_error = NULL, updated_at = $5 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
     )
     .bind(claim.id)
+    .bind(claim.claim_generation)
     .bind(claim.attempts)
     .bind(external_id)
     .bind(now)
@@ -348,11 +457,13 @@ pub async fn quarantine_push(
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let changed = sqlx::query(
-        "UPDATE connector_order_push SET state = 'quarantined', quarantine_reason = $3, \
-         lease_until = NULL, last_error = $4, updated_at = $5 \
-         WHERE id = $1 AND state = 'sending' AND attempts = $2",
+        "UPDATE connector_order_push SET state = 'quarantined', quarantine_reason = $4, \
+         lease_until = NULL, unstarted_claim_attempts = NULL, last_error = $5, updated_at = $6 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
     )
     .bind(claim.id)
+    .bind(claim.claim_generation)
     .bind(claim.attempts)
     .bind(reason)
     .bind(truncate(detail, 500))
@@ -455,10 +566,12 @@ pub async fn release_to_pending(
 ) -> Result<bool, sqlx::Error> {
     let changed = sqlx::query(
         "UPDATE connector_order_push SET state = 'pending', lease_until = NULL, \
-         next_attempt_at = $3, last_error = $4, updated_at = $5 \
-         WHERE id = $1 AND state = 'sending' AND attempts = $2",
+         unstarted_claim_attempts = NULL, next_attempt_at = $4, last_error = $5, updated_at = $6 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
     )
     .bind(claim.id)
+    .bind(claim.claim_generation)
     .bind(claim.attempts)
     .bind(retry_at)
     .bind(truncate(error, 500))
@@ -479,10 +592,13 @@ pub async fn release_unknown(
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     let changed = sqlx::query(
-        "UPDATE connector_order_push SET lease_until = $3, last_error = $4, updated_at = $5 \
-         WHERE id = $1 AND state = 'sending' AND attempts = $2",
+        "UPDATE connector_order_push SET lease_until = $4, unstarted_claim_attempts = NULL, \
+         last_error = $5, updated_at = $6 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
     )
     .bind(claim.id)
+    .bind(claim.claim_generation)
     .bind(claim.attempts)
     .bind(retry_at)
     .bind(truncate(error, 500))
@@ -514,7 +630,9 @@ pub async fn retry_push(
     let mut tx = pool.begin().await?;
     let queued: Option<PushRow> = sqlx::query_as(&format!(
         "UPDATE connector_order_push SET state = 'sending', quarantine_reason = NULL, \
-         attempts = 0, lease_until = $3, next_attempt_at = $3, last_error = NULL, updated_at = $3 \
+         attempt_floor = attempts + 1, attempts = attempts + 1, \
+         unstarted_claim_attempts = NULL, claim_generation = claim_generation + 1, \
+         lease_until = $3, next_attempt_at = $3, last_error = NULL, updated_at = $3 \
          WHERE connection_id = $1 AND pubky_order_id = $2 AND state = 'quarantined' \
          RETURNING {PUSH_COLUMNS}"
     ))
@@ -530,7 +648,10 @@ pub async fn retry_push(
                  WHERE a.push_id = $1 AND a.state = 'quarantined' \
                    AND a.quarantine_reason = $2 {LOCK_ACTIONS}) \
              UPDATE connector_order_actions a SET state = 'pending', quarantine_reason = NULL, \
-                 attempts = 0, next_attempt_at = $3, last_error = NULL, updated_at = $3 \
+                 attempt_floor = a.attempts + 1, attempts = a.attempts + 1, \
+                 unstarted_claim_attempts = NULL, \
+                 claim_generation = a.claim_generation + 1, \
+                 next_attempt_at = $3, last_error = NULL, updated_at = $3 \
              FROM locked WHERE a.id = locked.id AND a.state = 'quarantined'"
         ))
         .bind(row.id)
@@ -747,6 +868,8 @@ pub struct ActionRow {
     pub state: String,
     pub payload: Value,
     pub attempts: i32,
+    pub attempt_floor: i32,
+    pub claim_generation: i64,
     pub next_attempt_at: DateTime<Utc>,
     pub lease_until: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
@@ -755,8 +878,17 @@ pub struct ActionRow {
     pub updated_at: DateTime<Utc>,
 }
 
+impl ActionRow {
+    /// Attempts consumed inside the current retry cycle (monotonic `attempts`
+    /// minus the post-retry `attempt_floor`).
+    pub fn effective_attempts(&self) -> i32 {
+        (self.attempts - self.attempt_floor).max(0)
+    }
+}
+
 const ACTION_COLUMNS: &str = "id, push_id, kind, action_key, state, payload, attempts, \
-     next_attempt_at, lease_until, last_error, quarantine_reason, created_at, updated_at";
+     attempt_floor, claim_generation, next_attempt_at, lease_until, last_error, \
+     quarantine_reason, created_at, updated_at";
 
 /// The next due action whose push has created the store order, and only when
 /// no other action of that push is in flight.
@@ -843,7 +975,27 @@ pub async fn claim_due_actions(
             continue;
         }
         let action: Option<ActionRow> = sqlx::query_as(&format!(
-            "UPDATE connector_order_actions a SET state = 'sending', attempts = a.attempts + 1, \
+            "UPDATE connector_order_actions a \
+             SET state = 'sending', \
+                 claim_generation = a.claim_generation + 1, \
+                 attempts = CASE \
+                     WHEN a.state = 'sending' \
+                          AND a.lease_until IS NOT NULL \
+                          AND a.lease_until <= $3 \
+                          AND a.claim_generation > 0 \
+                          AND a.unstarted_claim_attempts = a.attempts \
+                     THEN a.attempts \
+                     ELSE a.attempts + 1 \
+                 END, \
+                 unstarted_claim_attempts = CASE \
+                     WHEN a.state = 'sending' \
+                          AND a.lease_until IS NOT NULL \
+                          AND a.lease_until <= $3 \
+                          AND a.claim_generation > 0 \
+                          AND a.unstarted_claim_attempts = a.attempts \
+                     THEN a.attempts \
+                     ELSE a.attempts + 1 \
+                 END, \
                  lease_until = $2, updated_at = $3 \
              WHERE a.id = $1 \
                AND ((a.state = 'pending' AND a.next_attempt_at <= $3) \
@@ -864,7 +1016,6 @@ pub async fn claim_due_actions(
     Ok(claimed)
 }
 
-/// claim, not for the provider call.
 pub async fn claim_next_action(
     pool: &PgPool,
     now: DateTime<Utc>,
@@ -877,16 +1028,82 @@ pub async fn claim_next_action(
         .next())
 }
 
+/// Marks a claimed mirror action as having started real remote processing right
+/// after its pre-provider lease guard passes (clearing `unstarted_claim_attempts`
+/// without incrementing `attempts` a second time), fenced by
+/// `(claim_generation, attempts)`. Returns `false` if another worker already
+/// reclaimed the action.
+pub async fn mark_action_attempt_started(
+    pool: &PgPool,
+    action: &mut ActionRow,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let changed = sqlx::query(
+        "UPDATE connector_order_actions \
+         SET unstarted_claim_attempts = NULL, updated_at = $4 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
+    )
+    .bind(action.id)
+    .bind(action.claim_generation)
+    .bind(action.attempts)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if changed == 1 {
+        action.updated_at = now;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Returns an unstarted mirror action claim back to `pending` while refunding
+/// its pre-charged attempt when yielding on an insufficient remaining lease
+/// margin before executing the remote write. Fenced strictly by
+/// `(claim_generation, attempts, unstarted_claim_attempts = attempts)`.
+pub async fn defer_action_without_attempt(
+    pool: &PgPool,
+    action: &ActionRow,
+    retry_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let changed = sqlx::query(
+        "UPDATE connector_order_actions \
+         SET state = 'pending', \
+             attempts = GREATEST(attempts - 1, attempt_floor), \
+             unstarted_claim_attempts = NULL, \
+             lease_until = NULL, \
+             next_attempt_at = $4, updated_at = $5 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3 \
+           AND unstarted_claim_attempts = $3",
+    )
+    .bind(action.id)
+    .bind(action.claim_generation)
+    .bind(action.attempts)
+    .bind(retry_at)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(changed == 1)
+}
+
 pub async fn mark_action_done(
     pool: &PgPool,
     action: &ActionRow,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     let changed = sqlx::query(
-        "UPDATE connector_order_actions SET state = 'done', lease_until = NULL, last_error = NULL, \
-         updated_at = $3 WHERE id = $1 AND state = 'sending' AND attempts = $2",
+        "UPDATE connector_order_actions SET state = 'done', lease_until = NULL, \
+         unstarted_claim_attempts = NULL, last_error = NULL, updated_at = $4 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
     )
     .bind(action.id)
+    .bind(action.claim_generation)
     .bind(action.attempts)
     .bind(now)
     .execute(pool)
@@ -906,11 +1123,13 @@ pub async fn quarantine_action(
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let changed = sqlx::query(
-        "UPDATE connector_order_actions SET state = 'quarantined', quarantine_reason = $3, \
-         lease_until = NULL, last_error = $4, updated_at = $5 \
-         WHERE id = $1 AND state = 'sending' AND attempts = $2",
+        "UPDATE connector_order_actions SET state = 'quarantined', quarantine_reason = $4, \
+         lease_until = NULL, unstarted_claim_attempts = NULL, last_error = $5, updated_at = $6 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
     )
     .bind(action.id)
+    .bind(action.claim_generation)
     .bind(action.attempts)
     .bind(reason)
     .bind(truncate(detail, 500))
@@ -943,10 +1162,12 @@ pub async fn release_action(
 ) -> Result<bool, sqlx::Error> {
     let changed = sqlx::query(
         "UPDATE connector_order_actions SET state = 'pending', lease_until = NULL, \
-         next_attempt_at = $3, last_error = $4, updated_at = $5 \
-         WHERE id = $1 AND state = 'sending' AND attempts = $2",
+         unstarted_claim_attempts = NULL, next_attempt_at = $4, last_error = $5, updated_at = $6 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
     )
     .bind(action.id)
+    .bind(action.claim_generation)
     .bind(action.attempts)
     .bind(retry_at)
     .bind(truncate(error, 500))
@@ -1002,6 +1223,7 @@ impl PushView {
             "sending" => row.lease_until,
             _ => None,
         };
+        let attempts = row.effective_attempts();
         Self {
             id: row.id,
             pubky_order_id: row.pubky_order_id,
@@ -1009,7 +1231,7 @@ impl PushView {
             state: row.state,
             external_id: row.external_id,
             quarantine_reason: row.quarantine_reason,
-            attempts: row.attempts,
+            attempts,
             next_attempt_at,
             last_error: row.last_error,
             created_at: row.created_at,
@@ -1033,13 +1255,14 @@ async fn actions_for(
     Ok(rows
         .into_iter()
         .map(|row| {
+            let attempts = row.effective_attempts();
             (
                 row.push_id,
                 ActionView {
                     kind: row.kind,
                     action_key: row.action_key,
                     state: row.state,
-                    attempts: row.attempts,
+                    attempts,
                     quarantine_reason: row.quarantine_reason,
                     last_error: row.last_error,
                     updated_at: row.updated_at,

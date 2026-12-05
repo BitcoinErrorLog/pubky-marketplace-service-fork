@@ -741,8 +741,10 @@ pub struct OrderRow {
     /// Whether the payment request reached the buyer's wallet (`pending`,
     /// `delivered`, `failed`), from paykit's status poll; NULL before it.
     pub paykit_delivery_state: Option<String>,
-    /// Poll stamp for the paykit verification worker; never serialized.
+    /// Poll claim stamp for the paykit verification worker; never serialized.
     pub paykit_last_checked_at: Option<DateTime<Utc>>,
+    /// Timestamp of the last completed definitive Paykit status check; never serialized.
+    pub paykit_last_check_completed_at: Option<DateTime<Utc>>,
     /// Two-phase paykit protocol (§B.11): the invoice phase 1 prepared.
     /// Internal correlation, never serialized.
     pub paykit_invoice_id: Option<Uuid>,
@@ -844,6 +846,9 @@ pub struct OrderRow {
     /// it last changed; NULL for every order not paid in USDT.
     pub payment_finality: Option<String>,
     pub payment_finality_at: Option<DateTime<Utc>>,
+    /// Monotonic fence incremented on every `0116+` USDT finality transition
+    /// (enforced at the database layer against pre-0116 rolling-deploy writes).
+    pub payment_finality_fence: i64,
     /// When money was first seen on the rail that did not pay the order.
     /// Never serialized.
     pub paykit_second_rail_at: Option<DateTime<Utc>>,
@@ -909,6 +914,10 @@ impl std::fmt::Debug for OrderRow {
             .field("paykit_request_state", &self.paykit_request_state)
             .field("paykit_delivery_state", &self.paykit_delivery_state)
             .field("paykit_last_checked_at", &self.paykit_last_checked_at)
+            .field(
+                "paykit_last_check_completed_at",
+                &self.paykit_last_check_completed_at,
+            )
             .field("paykit_invoice_id", &self.paykit_invoice_id)
             .field("paykit_api", &self.paykit_api)
             .field("paykit_payment_reference", &self.paykit_payment_reference)
@@ -1035,6 +1044,7 @@ impl OrderRow {
             paykit_request_state: None,
             paykit_delivery_state: None,
             paykit_last_checked_at: None,
+            paykit_last_check_completed_at: None,
             paykit_invoice_id: None,
             paykit_api: None,
             paykit_payment_reference: None,
@@ -1084,6 +1094,7 @@ impl OrderRow {
             usd_conversion_cents: None,
             payment_finality: None,
             payment_finality_at: None,
+            payment_finality_fence: 0,
             paykit_second_rail_at: None,
             payment_confirmation: None,
             gateway_payment_seen_at: None,
@@ -1581,6 +1592,7 @@ pub(crate) fn seller_observation(observation: Option<&Value>) -> Value {
     for (key, kind) in [
         ("asset", ScalarKind::Text),
         ("observed_units", ScalarKind::Number),
+        ("replaced_txid", ScalarKind::Text),
         ("other_rail_asset", ScalarKind::Text),
         ("other_rail_amount", ScalarKind::Number),
         ("other_rail_reference", ScalarKind::Text),
@@ -1901,6 +1913,31 @@ mod tests {
                 "disappeared": false,
             })
         );
+    }
+
+    #[test]
+    fn seller_observation_exposes_replaced_txid_when_present_and_text() {
+        let orig = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        let repl = "0x2222222222222222222222222222222222222222222222222222222222222222";
+        let view = seller_observation(Some(&json!({
+            "txid": repl,
+            "replaced_txid": orig,
+            "asset": "USDT",
+            "observed_units": 137_000_000,
+            "confirmations": 200,
+            "amount_matched": true,
+            "observed_at": "2026-09-12T11:00:00Z",
+            "disappeared": false,
+        })));
+        assert_eq!(view["txid"], json!(repl));
+        assert_eq!(view["replaced_txid"], json!(orig));
+
+        let non_string = seller_observation(Some(&json!({
+            "txid": repl,
+            "replaced_txid": {"nested": orig},
+            "asset": "USDT",
+        })));
+        assert!(non_string.get("replaced_txid").is_none());
     }
 
     #[test]

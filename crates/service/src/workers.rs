@@ -769,7 +769,7 @@ pub async fn deliver_claimed(
 }
 
 /// Why an outbox row can never deliver (the `outbox_quarantine_check`
-/// vocabulary from migrations 0049 and 0112).
+/// vocabulary from migrations 0049 and 0113).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxQuarantine {
     UnroutableKind,
@@ -2437,13 +2437,13 @@ async fn apply_locks_lookup_outcome(
     }
 }
 
+const WORKER_HTTP_CONCURRENCY: usize = 8;
+
 /// One Locks verification pass: claims due pending correlations, performs
 /// the independent lifecycle lookup for each, and applies the outcome.
 /// Returns the number of payments advanced (confirmed or manual review).
 /// A per-item failure (an undecryptable bundle id, an unopenable sealed
 /// pickup row, a database error mid-effect) is logged with the correlation
-const WORKER_HTTP_CONCURRENCY: usize = 8;
-
 /// identity and the pass CONTINUES with the rest of the claimed batch:
 /// one bad row is never head-of-line for the others.
 pub async fn verify_due_locks_lifecycles(
@@ -2492,6 +2492,67 @@ struct ClaimedPaykitOrder {
     /// Who marks the order paid, frozen at the payment start
     /// (`orders.payment_confirmation`); NULL reads as `automatic`.
     payment_confirmation: Option<String>,
+    /// Pre-HTTP claim/check/finality snapshot used to fence stale Paykit HTTP
+    /// responses from overwriting newer finality transitions (for example a
+    /// stale `final` response arriving after a newer check wrote `reverted`).
+    paykit_last_checked_at: Option<DateTime<Utc>>,
+    paykit_last_check_completed_at: Option<DateTime<Utc>>,
+    payment_finality: Option<String>,
+    payment_finality_at: Option<DateTime<Utc>>,
+    payment_finality_fence: i64,
+}
+
+/// Returns `true` when another Paykit claim, completed check, invoice swap, or
+/// finality transition overtook this poll while its HTTP request was in flight,
+/// so applying its response to `orders.payment_finality` would risk promoting
+/// a newly `reverted` transfer to terminal `final` or clobbering newer state.
+fn is_stale_paykit_finality_poll(row: &ClaimedPaykitOrder, order: &crate::model::OrderRow) -> bool {
+    let claim_changed = match (row.paykit_last_checked_at, order.paykit_last_checked_at) {
+        (Some(claimed), Some(current)) => current != claimed,
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    let newer_completed = match (
+        row.paykit_last_checked_at,
+        order.paykit_last_check_completed_at,
+    ) {
+        (Some(claimed), Some(completed)) => completed > claimed,
+        _ => false,
+    };
+    let check_completed_moved =
+        order.paykit_last_check_completed_at != row.paykit_last_check_completed_at;
+    let finality_moved = order.payment_finality != row.payment_finality
+        || order.payment_finality_at != row.payment_finality_at
+        || order.payment_finality_fence != row.payment_finality_fence;
+    let invoice_changed = order.paykit_invoice_id != Some(row.paykit_invoice_id);
+    let method_rebound = !matches!(order.payment_method.as_deref(), Some("paykit" | "bitcoin"))
+        || order.paykit_api.as_deref() != Some(row.paykit_api.as_str())
+        || order.paykit_request_reference.as_deref() != Some(row.paykit_request_reference.as_str());
+    claim_changed
+        || newer_completed
+        || check_completed_moved
+        || finality_moved
+        || invoice_changed
+        || method_rebound
+}
+
+fn log_stale_paykit_poll(
+    path: &'static str,
+    row: &ClaimedPaykitOrder,
+    order: &crate::model::OrderRow,
+) {
+    tracing::warn!(
+        order_id = %row.id,
+        path,
+        pre_finality = ?row.payment_finality,
+        current_finality = ?order.payment_finality,
+        claimed_at = ?row.paykit_last_checked_at,
+        current_checked_at = ?order.paykit_last_checked_at,
+        pre_completed_at = ?row.paykit_last_check_completed_at,
+        current_completed_at = ?order.paykit_last_check_completed_at,
+        code = "usdt_finality_stale_poll_fenced",
+        "fencing stale Paykit status response from mutating order payment/finality state"
+    );
 }
 
 impl ClaimedPaykitOrder {
@@ -2539,7 +2600,9 @@ async fn claim_due_paykit_orders(
              AND ((p.state = 'awaiting_entitlement' \
                    AND o.paykit_request_state IN ('pending', 'detected', 'awaiting_seller_confirmation')) \
                   OR (p.state = 'expired' AND o.paykit_request_state = 'detected' \
-                      AND COALESCE(o.paykit_expires_at, o.created_at) + INTERVAL '14 days' > $1) \
+                      AND (COALESCE(o.paykit_expires_at, o.created_at) + INTERVAL '14 days' > $1 \
+                           OR o.paykit_last_check_completed_at IS NULL \
+                           OR o.paykit_last_check_completed_at < COALESCE(o.paykit_expires_at, o.created_at) + INTERVAL '14 days')) \
                   OR (p.state = 'expired' AND o.paykit_request_state = 'pending' \
                       AND o.paykit_expires_at IS NOT NULL \
                       AND o.paykit_expires_at + INTERVAL '24 hours' > $1) \
@@ -2547,7 +2610,7 @@ async fn claim_due_paykit_orders(
                       AND o.payment_method = 'paykit' AND o.paykit_api = 'upstream' \
                       AND ((o.payment_finality IN ('pending', 'reverted') \
                             AND o.payment_finality_at + INTERVAL '7 days' > $1) \
-                           OR (o.paykit_second_rail_at IS NULL \
+                           OR ((o.paykit_second_rail_at IS NULL OR o.payment_asset = 'USDT') \
                                AND o.paykit_expires_at IS NOT NULL \
                                AND o.paykit_expires_at + INTERVAL '24 hours' > $1)))) \
              AND o.paykit_request_reference IS NOT NULL \
@@ -2556,7 +2619,9 @@ async fn claim_due_paykit_orders(
              FOR UPDATE OF o SKIP LOCKED\
          ) RETURNING id, payment_id, buyer_pubky, seller_pubky, paykit_invoice_id, paykit_api, \
          paykit_request_reference, paykit_request_state, paykit_expires_at, paykit_allocation_mode, \
-         paykit_stack_id, paykit_stack_endpoint, seller_confirms_bitcoin, payment_confirmation",
+         paykit_stack_id, paykit_stack_endpoint, seller_confirms_bitcoin, payment_confirmation, \
+         paykit_last_checked_at, paykit_last_check_completed_at, payment_finality, \
+         payment_finality_at, payment_finality_fence",
     )
     .bind(now)
     .bind(now - chrono::Duration::seconds(poll_seconds))
@@ -2621,31 +2686,41 @@ impl<'a> Settlement<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RailRecordOutcome {
+    Recorded,
+    NotApplicable,
+    RefusedUnknownDenomination,
+}
+
 /// Records the rail that paid an order bound through `paykit`: the S1 asset
 /// terms (`payment_asset`, network, amount, exponent, basis), the payment
 /// row retyped to that asset, and, for USDT, the finality of the transfer.
 /// Written once, under the caller's payment and order locks, by the first
 /// settlement or review entry that sees money, so a later poll never moves
-/// it. An order bound through the legacy `bitcoin` bind keeps its legacy
-/// shape and records nothing.
+/// it. An order bound through the legacy `bitcoin` bind or the retired fork
+/// API keeps its legacy shape and returns `NotApplicable`. An upstream
+/// `paykit` order whose denomination cannot be mapped into rail/finality
+/// accounting returns `RefusedUnknownDenomination` so the caller fails closed
+/// instead of confirming an unfinalized payment without finality enforcement.
 async fn record_settlement_rail(
     tx: &mut Transaction<'_, Postgres>,
     order_id: Uuid,
     observation: &crate::payments::PaykitObservation,
     usdt: Option<&PaykitUsdtObservation>,
     now: DateTime<Utc>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RailRecordOutcome> {
     let Some(order) = fetch_order_for_update(tx, order_id).await? else {
         anyhow::bail!("paykit order {order_id} is missing while recording its rail");
     };
     if order.payment_method.as_deref() != Some("paykit") {
-        return Ok(());
+        return Ok(RailRecordOutcome::NotApplicable);
     }
     let asset = observation.asset.unwrap_or(AcceptedAsset::Btc);
     // A `paykit` order bound through the fork carries no denomination and no
     // request terms by design: its rail is Bitcoin and nothing is recorded.
-    if order.paykit_asset.is_none() && order.paykit_amount_minor.is_none() {
-        return Ok(());
+    if order.paykit_asset.is_none() && order.paykit_amount_minor.is_none() && usdt.is_none() {
+        return Ok(RailRecordOutcome::NotApplicable);
     }
     let Some(denomination) = order
         .paykit_asset
@@ -2656,9 +2731,9 @@ async fn record_settlement_rail(
             order_id = %order.id,
             paykit_asset = ?order.paykit_asset,
             "ALERT paykit order carries a denomination this build does not know; \
-             the paid rail is not recorded"
+             refusing automatic settlement so rail and finality accounting cannot fail open"
         );
-        return Ok(());
+        return Ok(RailRecordOutcome::RefusedUnknownDenomination);
     };
     let offered = order
         .paykit_payment_amounts
@@ -2681,10 +2756,22 @@ async fn record_settlement_rail(
         .or_else(|| offered.and_then(|offered| offered.amount(asset)))
         .and_then(|amount| i64::try_from(amount).ok())
     else {
-        return Ok(());
+        tracing::error!(
+            order_id = %order.id,
+            paykit_asset = ?order.paykit_asset,
+            "ALERT paykit order settlement amount is missing or unrepresentable; \
+             refusing automatic settlement"
+        );
+        return Ok(RailRecordOutcome::RefusedUnknownDenomination);
     };
     let Some(terms) = PaymentTerms::settled(denomination, asset, amount) else {
-        return Ok(());
+        tracing::error!(
+            order_id = %order.id,
+            paykit_asset = ?order.paykit_asset,
+            amount,
+            "ALERT paykit order settlement terms are invalid; refusing automatic settlement"
+        );
+        return Ok(RailRecordOutcome::RefusedUnknownDenomination);
     };
     if terms.store(tx, order_id).await? && asset == AcceptedAsset::Usdt {
         sqlx::query(
@@ -2698,18 +2785,90 @@ async fn record_settlement_rail(
         .await?;
     }
     if let Some(usdt) = usdt {
-        set_payment_finality(tx, order_id, finality_of(usdt), now).await?;
+        let finality = if usdt.finalized {
+            let mut order_for_verify = order.clone();
+            if order_for_verify.payment_amount_minor.is_none() {
+                order_for_verify.payment_amount_minor = Some(amount);
+            }
+            match verify_finalized_usdt_transfer(&order_for_verify, usdt) {
+                UsdtFinalityMatch::Original | UsdtFinalityMatch::Replacement { .. } => "final",
+                UsdtFinalityMatch::LateReplacement {
+                    replaced_txid,
+                    replacement_txid,
+                } => {
+                    tracing::error!(
+                        order_id = %order_id,
+                        original_txid = ?replaced_txid,
+                        replacement_txid = %replacement_txid,
+                        code = "usdt_late_replacement_review",
+                        "ALERT late USDT replacement transfer (paid_on_time = false) observed \
+                         during settlement rail recording; keeping finality pending and routing \
+                         for operator review"
+                    );
+                    flag_different_usdt_transfer(
+                        tx,
+                        &order_for_verify,
+                        replaced_txid.as_deref(),
+                        usdt,
+                        now,
+                    )
+                    .await?;
+                    "pending"
+                }
+                UsdtFinalityMatch::DifferentTransfer {
+                    original_txid,
+                    alternate_txid,
+                } => {
+                    tracing::error!(
+                        order_id = %order_id,
+                        original_txid = %original_txid,
+                        alternate_txid = %alternate_txid,
+                        code = "usdt_different_transfer_while_pending",
+                        "ALERT initial finalized USDT observation carries a different tx hash \
+                         than the previously recorded observation; keeping finality pending and \
+                         routing for operator review"
+                    );
+                    flag_different_usdt_transfer(
+                        tx,
+                        &order_for_verify,
+                        Some(&original_txid),
+                        usdt,
+                        now,
+                    )
+                    .await?;
+                    "pending"
+                }
+                UsdtFinalityMatch::Rejected(reason) => {
+                    tracing::error!(
+                        order_id = %order_id,
+                        tx_hash = %usdt.tx_hash,
+                        reason,
+                        code = "usdt_finality_initial_verification_rejected",
+                        "ALERT initial finalized USDT observation failed transfer verification; \
+                         recording pending finality so fulfillment stays blocked"
+                    );
+                    "pending"
+                }
+            }
+        } else {
+            "pending"
+        };
+        set_payment_finality(tx, order_id, finality, now).await?;
     }
-    Ok(())
-}
-
-/// The finality an included USDT transfer reports.
-fn finality_of(usdt: &PaykitUsdtObservation) -> &'static str {
-    if usdt.finalized {
-        "final"
-    } else {
-        "pending"
-    }
+    // Monotonically advance `paykit_last_check_completed_at` inside the same
+    // settlement transaction for BOTH USDT and non-USDT rails so an older
+    // stalled poll cannot overtake a freshly settled initial payment before
+    // the post-tx completion stamp runs.
+    sqlx::query(
+        "UPDATE orders \
+         SET paykit_last_check_completed_at = GREATEST(COALESCE(paykit_last_check_completed_at, $2), $2) \
+         WHERE id = $1",
+    )
+    .bind(order_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(RailRecordOutcome::Recorded)
 }
 
 /// Moves a USDT payment's finality. `final` is terminal: a finalized transfer
@@ -2741,6 +2900,8 @@ async fn set_payment_finality_returning_revision(
 ) -> anyhow::Result<Option<i64>> {
     let updated: Option<(i64,)> = sqlx::query_as(
         "UPDATE orders SET payment_finality = $2, payment_finality_at = $3, \
+         paykit_last_check_completed_at = GREATEST(COALESCE(paykit_last_check_completed_at, $3), $3), \
+         payment_finality_fence = payment_finality_fence + 1, \
          revision = revision + 1, updated_at = $3 \
          WHERE id = $1 AND payment_asset = 'USDT' \
          AND payment_finality IS DISTINCT FROM 'final' \
@@ -2839,18 +3000,27 @@ async fn apply_confirmed_paykit_payment(
     let Some(payment) = payment else {
         anyhow::bail!("paykit order {} references a missing payment", row.id);
     };
-    // The seller gate, rechecked under the order lock: the caller routed on
-    // the claim-time state, and a waiting order leaves only through its
-    // seller or the seller-window reaper.
-    let request_state: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT paykit_request_state FROM orders WHERE id = $1 FOR UPDATE")
-            .bind(row.id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if matches!(
-        request_state,
-        Some((Some(ref state),)) if state == "awaiting_seller_confirmation"
-    ) {
+    if payment.adapter != "paykit" {
+        tx.rollback().await?;
+        tracing::warn!(
+            order_id = %row.id,
+            adapter = %payment.adapter,
+            "refused stale paykit settlement after payment adapter changed"
+        );
+        return Ok(false);
+    }
+    // Canonical lock order: payment, then order. Recheck both the stale-poll
+    // fence and the seller gate under the order lock BEFORE any rail,
+    // observation, amount, finality, hold, or payment mutation.
+    let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+        anyhow::bail!("paykit order {} is missing", row.id);
+    };
+    if is_stale_paykit_finality_poll(row, &order) {
+        log_stale_paykit_poll("apply_confirmed_paykit_payment", row, &order);
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    if order.paykit_request_state.as_deref() == Some("awaiting_seller_confirmation") {
         tx.rollback().await?;
         tracing::warn!(
             order_id = %row.id,
@@ -2863,7 +3033,19 @@ async fn apply_confirmed_paykit_payment(
     // order locks, so every exit below (settled, late, mismatched, or
     // routed to review) carries the paid asset and amount, and a refund
     // follows the rail that was paid.
-    record_settlement_rail(&mut tx, row.id, observation, usdt, now).await?;
+    if record_settlement_rail(&mut tx, row.id, observation, usdt, now).await?
+        == RailRecordOutcome::RefusedUnknownDenomination
+    {
+        tx.rollback().await?;
+        return apply_upstream_manual_review(
+            pool,
+            row,
+            "unknown_paykit_denomination",
+            Some(observation),
+            now,
+        )
+        .await;
+    }
     // Materialize any overdue auction hold (already swept, expired-but-unswept,
     // or crossing `expires_at` under `reservations FOR UPDATE`) BEFORE checking
     // `amount_matched` so swept and unswept expired reservations behave
@@ -3002,10 +3184,17 @@ async fn apply_confirmed_paykit_payment(
             "UPDATE orders SET paykit_request_state = 'confirmed', \
              paykit_seller_confirmation_entered_at = NULL, \
              paykit_seller_confirmation_deadline = NULL, \
-             updated_at = $2 WHERE id = $1",
+             paykit_observation = $3, updated_at = $2 WHERE id = $1",
         )
         .bind(row.id)
         .bind(now)
+        .bind(crate::bitcoin_review::observation_json(
+            "confirmed",
+            amount_matched,
+            observation,
+            now,
+            false,
+        ))
         .execute(&mut *tx)
         .await?;
         freeze_paykit_observation(&mut tx, row.id, observation.observed_sats).await?;
@@ -3283,16 +3472,37 @@ async fn apply_confirmed_paykit_payment(
                 tx.rollback().await?;
                 return Ok(false);
             };
+            if payment.adapter != "paykit" {
+                tx.rollback().await?;
+                return Ok(false);
+            }
             let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
                 tx.rollback().await?;
                 return Ok(false);
             };
+            if is_stale_paykit_finality_poll(row, &order) {
+                log_stale_paykit_poll("apply_confirmed_paykit_payment_fallback", row, &order);
+                tx.rollback().await?;
+                return Ok(false);
+            }
             if order.paykit_request_state.as_deref() == Some("awaiting_seller_confirmation") {
                 tx.rollback().await?;
                 return Ok(false);
             }
             let fallback_now = keys.clock.map_or(now, |clock| now.max(clock.now()));
-            record_settlement_rail(&mut tx, row.id, observation, usdt, fallback_now).await?;
+            if record_settlement_rail(&mut tx, row.id, observation, usdt, fallback_now).await?
+                == RailRecordOutcome::RefusedUnknownDenomination
+            {
+                tx.rollback().await?;
+                return apply_upstream_manual_review(
+                    pool,
+                    row,
+                    "unknown_paykit_denomination",
+                    Some(observation),
+                    fallback_now,
+                )
+                .await;
+            }
             let lapsed_auction_hold = if payment.state == "awaiting_entitlement" {
                 Box::pin(crate::bitcoin_review::materialize_lapsed_auction_hold(
                     &mut tx,
@@ -3454,6 +3664,9 @@ async fn mark_paykit_detected(
         sqlx::query(MARK_PAYKIT_DETECTED)
             .bind(row.id)
             .bind(now)
+            .bind(row.paykit_invoice_id)
+            .bind(row.paykit_last_checked_at)
+            .bind(row.paykit_last_check_completed_at)
             .execute(pool)
             .await?;
     }
@@ -3500,14 +3713,18 @@ async fn apply_shared_manual_observation(
     }
     let mut tx = pool.begin().await?;
     // Canonical lock order: payment, then order.
-    let payment_state: Option<(String,)> =
-        sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
+    let payment_info: Option<(String, String)> =
+        sqlx::query_as("SELECT state, adapter FROM payments WHERE id = $1 FOR UPDATE")
             .bind(row.payment_id)
             .fetch_optional(&mut *tx)
             .await?;
-    let Some((payment_state,)) = payment_state else {
+    let Some((payment_state, payment_adapter)) = payment_info else {
         anyhow::bail!("paykit order {} references a missing payment", row.id);
     };
+    if payment_adapter != "paykit" {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     if payment_state != "awaiting_entitlement" {
         // Late settlement (or an already-advanced payment): the
         // `late_settlement` edge fires and the
@@ -3525,18 +3742,16 @@ async fn apply_shared_manual_observation(
             ))
             .await;
         }
-        if row.paykit_request_state != "detected" {
-            sqlx::query(MARK_PAYKIT_DETECTED)
-                .bind(row.id)
-                .bind(now)
-                .execute(pool)
-                .await?;
-        }
-        return Ok(false);
+        return mark_paykit_detected(pool, row, now).await;
     }
     let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
     };
+    if is_stale_paykit_finality_poll(row, &order) {
+        log_stale_paykit_poll("apply_shared_manual_observation", row, &order);
+        tx.rollback().await?;
+        return Ok(false);
+    }
     // A USDT amount that differs from what paykit-server offered is never
     // shown to the seller as waiting: it takes the amount-mismatch review.
     if usdt.is_some() && observed_differs_from_offer(&order, observation) {
@@ -3653,7 +3868,19 @@ async fn apply_shared_manual_observation(
         // The rail the money arrived on is recorded at entry, so the seller's
         // confirmation, a review and a refund all follow it, and a USDT
         // transfer's finality keeps being tracked while the seller decides.
-        record_settlement_rail(&mut tx, row.id, observation, usdt, now).await?;
+        if record_settlement_rail(&mut tx, row.id, observation, usdt, now).await?
+            == RailRecordOutcome::RefusedUnknownDenomination
+        {
+            tx.rollback().await?;
+            return apply_upstream_manual_review(
+                pool,
+                row,
+                "unknown_paykit_denomination",
+                Some(observation),
+                now,
+            )
+            .await;
+        }
         // The seller is the only exit to `paid`: tell them the payment was
         // seen and that it waits for their confirmation.
         let event_id = crate::executor::insert_event(
@@ -3787,8 +4014,11 @@ fn apply_report_inside_seller_window<'a>(
             }
             PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
                 return match refresh_usdt_inside_seller_window(pool, row, usdt, now).await? {
-                    Some(changed) => Ok((changed, true)),
-                    None => apply_report_inside_seller_window(pool, row, bitcoin, now).await,
+                    SellerWindowUsdtOutcome::Applied(changed) => Ok((changed, true)),
+                    SellerWindowUsdtOutcome::StaleFenced => Ok((false, false)),
+                    SellerWindowUsdtOutcome::NotUsdt => {
+                        apply_report_inside_seller_window(pool, row, bitcoin, now).await
+                    }
                 };
             }
             PaykitStatusOutcome::ManualReview { .. } => return Ok((false, false)),
@@ -3810,7 +4040,7 @@ fn apply_report_inside_seller_window<'a>(
             );
             return Ok((false, false));
         }
-        refresh_inside_seller_window(
+        let usable = refresh_inside_seller_window(
             pool,
             row,
             observed_state,
@@ -3819,13 +4049,20 @@ fn apply_report_inside_seller_window<'a>(
             now,
         )
         .await?;
-        Ok((false, true))
+        Ok((false, usable))
     })
+}
+
+enum SellerWindowUsdtOutcome {
+    NotUsdt,
+    StaleFenced,
+    Applied(bool),
 }
 
 /// Refreshes an order waiting for its seller from one report, under the
 /// canonical payment-then-order lock. Returns false, having changed
-/// nothing, when the payment or the order is no longer waiting.
+/// nothing, when the payment or the order is no longer waiting or the poll
+/// snapshot is stale.
 async fn refresh_inside_seller_window(
     pool: &PgPool,
     row: &ClaimedPaykitOrder,
@@ -3835,12 +4072,24 @@ async fn refresh_inside_seller_window(
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
-    let payment_state: Option<(String,)> =
-        sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
+    let payment_info: Option<(String, String)> =
+        sqlx::query_as("SELECT state, adapter FROM payments WHERE id = $1 FOR UPDATE")
             .bind(row.payment_id)
             .fetch_optional(&mut *tx)
             .await?;
-    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("awaiting_entitlement") {
+    if !matches!(
+        payment_info.as_ref().map(|(s, a)| (s.as_str(), a.as_str())),
+        Some(("awaiting_entitlement", "paykit"))
+    ) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    if is_stale_paykit_finality_poll(row, &order) {
+        log_stale_paykit_poll("refresh_inside_seller_window", row, &order);
         tx.rollback().await?;
         return Ok(false);
     }
@@ -3868,7 +4117,7 @@ async fn refresh_inside_seller_window(
 /// on its USDT transfer refreshes the transfer's facts and finality, under the
 /// canonical payment-then-order lock; a transfer the report no longer shows
 /// in a block is marked `disappeared` and its finality `reverted`. Nothing
-/// advances the order. An order that entered on Bitcoin gets `None`: its
+/// advances the order. An order that entered on Bitcoin gets `NotUsdt`: its
 /// caller applies the report's Bitcoin leg instead, and once paid the settled
 /// poll holds second-rail money for review.
 async fn refresh_usdt_inside_seller_window(
@@ -3876,45 +4125,209 @@ async fn refresh_usdt_inside_seller_window(
     row: &ClaimedPaykitOrder,
     usdt: &PaykitUsdtObservation,
     now: DateTime<Utc>,
-) -> anyhow::Result<Option<bool>> {
+) -> anyhow::Result<SellerWindowUsdtOutcome> {
     let mut tx = pool.begin().await?;
-    let payment_state: Option<(String,)> =
-        sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
+    let payment_info: Option<(String, String)> =
+        sqlx::query_as("SELECT state, adapter FROM payments WHERE id = $1 FOR UPDATE")
             .bind(row.payment_id)
             .fetch_optional(&mut *tx)
             .await?;
-    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("awaiting_entitlement") {
+    if !matches!(
+        payment_info.as_ref().map(|(s, a)| (s.as_str(), a.as_str())),
+        Some(("awaiting_entitlement", "paykit"))
+    ) {
         tx.rollback().await?;
-        return Ok(Some(false));
+        return Ok(SellerWindowUsdtOutcome::Applied(false));
     }
     let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
         anyhow::bail!("paykit order {} is missing", row.id);
     };
     if order.payment_asset.as_deref() != Some("USDT") {
         tx.rollback().await?;
-        return Ok(None);
+        return Ok(SellerWindowUsdtOutcome::NotUsdt);
     }
+    if is_stale_paykit_finality_poll(row, &order) {
+        log_stale_paykit_poll("refresh_usdt_inside_seller_window", row, &order);
+        tx.rollback().await?;
+        return Ok(SellerWindowUsdtOutcome::StaleFenced);
+    }
+    if !usdt.included() {
+        let original_tx = order
+            .paykit_observation
+            .as_ref()
+            .and_then(|v| v.get("txid"))
+            .and_then(Value::as_str)
+            .and_then(normalized_valid_usdt_tx_hash);
+        let reported_tx = normalized_valid_usdt_tx_hash(&usdt.tx_hash);
+        if let (Some(orig), Some(alt)) = (original_tx.as_deref(), reported_tx.as_deref()) {
+            if orig != alt {
+                if order.payment_finality.as_deref() != Some("reverted") {
+                    tracing::error!(
+                        order_id = %row.id,
+                        original_txid = %orig,
+                        alternate_txid = %alt,
+                        code = "usdt_different_transfer_while_pending",
+                        "ALERT seller-window USDT update carries a different non-included tx hash \
+                         while original transfer is not reverted; preserving original observation \
+                         and finality and routing for operator review"
+                    );
+                    let flagged =
+                        flag_different_usdt_transfer(&mut tx, &order, Some(orig), usdt, now)
+                            .await?;
+                    if flagged {
+                        tx.commit().await?;
+                        return Ok(SellerWindowUsdtOutcome::Applied(true));
+                    }
+                    tx.rollback().await?;
+                    return Ok(SellerWindowUsdtOutcome::Applied(false));
+                }
+                // Even when already reverted, never overwrite `orders.paykit_observation`
+                // with a non-included alternate hash (doing so would make it match as
+                // `Original` once included, bypassing replacement verification and `replaced_txid`).
+                tx.rollback().await?;
+                return Ok(SellerWindowUsdtOutcome::Applied(false));
+            }
+        }
+        if order.payment_finality.as_deref() == Some("final") {
+            tx.rollback().await?;
+            return Ok(SellerWindowUsdtOutcome::Applied(false));
+        }
+        let observation = usdt.as_observation();
+        let observation_doc = crate::bitcoin_review::observation_json(
+            "confirmed",
+            usdt.amount_matched,
+            &observation,
+            now,
+            true,
+        );
+        if !refresh_seller_confirmation_facts(&mut tx, row, &observation_doc, &observation, now)
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(SellerWindowUsdtOutcome::Applied(false));
+        }
+        set_payment_finality(&mut tx, row.id, "reverted", now).await?;
+        tx.commit().await?;
+        return Ok(SellerWindowUsdtOutcome::Applied(true));
+    }
+    let verification = if usdt.finalized {
+        verify_finalized_usdt_transfer(&order, usdt)
+    } else {
+        verify_included_usdt_transfer(&order, usdt)
+    };
+    let replaced_txid = match verification {
+        UsdtFinalityMatch::Original => None,
+        UsdtFinalityMatch::Replacement { replaced_txid } => Some(replaced_txid),
+        UsdtFinalityMatch::LateReplacement {
+            replaced_txid,
+            replacement_txid,
+        } => {
+            tracing::error!(
+                order_id = %row.id,
+                original_txid = ?replaced_txid,
+                replacement_txid = %replacement_txid,
+                code = "usdt_late_replacement_review",
+                "ALERT seller-window late USDT replacement transfer (paid_on_time = false) \
+                 observed after revert; withholding observation and finality advancement and \
+                 routing for operator review"
+            );
+            let flagged =
+                flag_different_usdt_transfer(&mut tx, &order, replaced_txid.as_deref(), usdt, now)
+                    .await?;
+            if flagged {
+                tx.commit().await?;
+                return Ok(SellerWindowUsdtOutcome::Applied(true));
+            }
+            tx.rollback().await?;
+            return Ok(SellerWindowUsdtOutcome::Applied(false));
+        }
+        UsdtFinalityMatch::DifferentTransfer {
+            original_txid,
+            alternate_txid,
+        } => {
+            tracing::error!(
+                order_id = %row.id,
+                original_txid = %original_txid,
+                alternate_txid = %alternate_txid,
+                code = "usdt_different_transfer_while_pending",
+                "ALERT seller-window USDT update carries a different tx hash while original \
+                 transfer is not reverted; preserving original observation and routing for \
+                 operator review"
+            );
+            let flagged =
+                flag_different_usdt_transfer(&mut tx, &order, Some(&original_txid), usdt, now)
+                    .await?;
+            if flagged {
+                tx.commit().await?;
+                return Ok(SellerWindowUsdtOutcome::Applied(true));
+            }
+            tx.rollback().await?;
+            return Ok(SellerWindowUsdtOutcome::Applied(false));
+        }
+        UsdtFinalityMatch::Rejected(reason) => {
+            tracing::error!(
+                order_id = %row.id,
+                tx_hash = %usdt.tx_hash,
+                reason,
+                code = "usdt_finality_seller_window_rejected",
+                "ALERT seller-window USDT update failed transfer verification; \
+                 withholding observation and finality advancement"
+            );
+            tx.rollback().await?;
+            return Ok(SellerWindowUsdtOutcome::Applied(false));
+        }
+    };
     let observation = usdt.as_observation();
-    let observation_doc = crate::bitcoin_review::observation_json(
+    let mut observation_doc = crate::bitcoin_review::observation_json(
         "confirmed",
         usdt.amount_matched,
         &observation,
         now,
-        !usdt.included(),
+        false,
     );
+    if let Some(normalized) =
+        crate::refund_destination::normalize_nonzero_transaction_hash(&usdt.tx_hash)
+    {
+        observation_doc["txid"] = serde_json::json!(normalized);
+    }
+    if let Some(Some(prior)) = &replaced_txid {
+        observation_doc["replaced_txid"] = serde_json::json!(prior);
+    }
     if !refresh_seller_confirmation_facts(&mut tx, row, &observation_doc, &observation, now).await?
     {
         tx.rollback().await?;
-        return Ok(Some(false));
+        return Ok(SellerWindowUsdtOutcome::Applied(false));
     }
-    let finality = if usdt.included() {
-        finality_of(usdt)
-    } else {
-        "reverted"
-    };
+    if replaced_txid.is_some() {
+        if let Some(amount) = usdt
+            .observed_units
+            .and_then(|units| i64::try_from(units).ok())
+            .filter(|&units| units > 0)
+        {
+            sqlx::query(
+                "UPDATE orders SET payment_amount_minor = $2, updated_at = $3 WHERE id = $1",
+            )
+            .bind(row.id)
+            .bind(amount)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE payments \
+                 SET amount_minor = $2, currency = 'USDT', exponent = 6, updated_at = $3 \
+                 WHERE order_id = $1",
+            )
+            .bind(row.id)
+            .bind(amount)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    let finality = if usdt.finalized { "final" } else { "pending" };
     set_payment_finality(&mut tx, row.id, finality, now).await?;
     tx.commit().await?;
-    Ok(Some(true))
+    Ok(SellerWindowUsdtOutcome::Applied(true))
 }
 
 /// A disappearance/reorg fact for an order awaiting seller confirmation:
@@ -3927,6 +4340,24 @@ async fn mark_shared_manual_disappeared(
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    if is_stale_paykit_finality_poll(row, &order) {
+        tracing::warn!(
+            order_id = %row.id,
+            pre_finality = ?row.payment_finality,
+            current_finality = ?order.payment_finality,
+            claimed_at = ?row.paykit_last_checked_at,
+            current_checked_at = ?order.paykit_last_checked_at,
+            current_completed_at = ?order.paykit_last_check_completed_at,
+            code = "usdt_finality_stale_poll_fenced",
+            "fencing stale Paykit disappearance response from reverting USDT finality"
+        );
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let marked = sqlx::query(
         "UPDATE orders SET paykit_observation = jsonb_set(paykit_observation, '{disappeared}', 'true'), \
          updated_at = $2 \
@@ -3954,6 +4385,28 @@ async fn apply_upstream_manual_review(
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    // Canonical lock order: payment, then order.
+    let payment_info: Option<(String, String)> =
+        sqlx::query_as("SELECT state, adapter FROM payments WHERE id = $1 FOR UPDATE")
+            .bind(row.payment_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if !matches!(
+        payment_info.as_ref().map(|(s, a)| (s.as_str(), a.as_str())),
+        Some(("awaiting_entitlement" | "expired", "paykit"))
+    ) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    if is_stale_paykit_finality_poll(row, &order) {
+        log_stale_paykit_poll("apply_upstream_manual_review", row, &order);
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let updated: Option<(i64,)> = sqlx::query_as(
         "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
          review_reason = 'upstream_inconsistent', manual_review_entered_at = $2, updated_at = $2 \
@@ -3993,7 +4446,9 @@ async fn apply_upstream_manual_review(
         "UPDATE orders SET paykit_request_state = 'confirmed', \
          paykit_seller_confirmation_entered_at = NULL, \
          paykit_seller_confirmation_deadline = NULL, \
-         paykit_observation = COALESCE($3, paykit_observation), updated_at = $2 WHERE id = $1",
+         paykit_observation = COALESCE($3, paykit_observation), \
+         paykit_last_check_completed_at = GREATEST(COALESCE(paykit_last_check_completed_at, $2), $2), \
+         updated_at = $2 WHERE id = $1",
     )
     .bind(row.id)
     .bind(now)
@@ -4139,10 +4594,10 @@ async fn apply_paykit_status_outcome(
     if let Some(delivery) = delivery {
         record_paykit_delivery(&state.pool, row, delivery).await?;
     }
-    if row.paykit_request_state == "confirmed" {
-        return apply_settled_status(state, row, &outcome, now).await;
-    }
-    if row.paykit_request_state == "awaiting_seller_confirmation" {
+    let definitive = !matches!(outcome, PaykitStatusOutcome::Unavailable);
+    let applied = if row.paykit_request_state == "confirmed" {
+        apply_settled_status(state, row, &outcome, now).await?
+    } else if row.paykit_request_state == "awaiting_seller_confirmation" {
         // Only a usable report lets the Receipt pay: paykit-server reporting
         // the request as broken, gone or unreadable is no payment authority.
         let (changed, usable) =
@@ -4151,11 +4606,40 @@ async fn apply_paykit_status_outcome(
             && row.seller_confirms_payment()
             && Box::pin(confirm_with_seller_wallet_receipt(state, source, row, now)).await?
         {
-            return Ok(true);
+            true
+        } else {
+            changed
         }
-        return Ok(changed);
+    } else {
+        Box::pin(apply_status_outcome(state, row, outcome, now)).await?
+    };
+    if definitive {
+        mark_paykit_check_completed(&state.pool, row.id, row.paykit_invoice_id, now).await?;
     }
-    Box::pin(apply_status_outcome(state, row, outcome, now)).await
+    Ok(applied)
+}
+
+async fn mark_paykit_check_completed(
+    pool: &PgPool,
+    order_id: Uuid,
+    invoice_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE orders SET paykit_last_check_completed_at = $3, updated_at = updated_at \
+         WHERE id = $1 AND paykit_invoice_id = $2 \
+           AND payment_method IN ('paykit', 'bitcoin') \
+           AND paykit_last_checked_at IS NOT NULL \
+           AND paykit_last_checked_at <= $3 \
+           AND (paykit_last_check_completed_at IS NULL \
+                OR paykit_last_check_completed_at < $3)",
+    )
+    .bind(order_id)
+    .bind(invoice_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Under `PAYMENT_CONFIRMATION=seller`, the Receipt the seller's wallet
@@ -4576,12 +5060,29 @@ async fn apply_dual_rail_review(
     let Some(payment) = payment else {
         anyhow::bail!("paykit order {} references a missing payment", row.id);
     };
-    if !matches!(payment.state.as_str(), "awaiting_entitlement" | "expired") {
+    if payment.adapter != "paykit"
+        || !matches!(payment.state.as_str(), "awaiting_entitlement" | "expired")
+    {
         tx.rollback().await?;
         return Ok(false);
     }
-    if rail_known {
-        record_settlement_rail(&mut tx, row.id, first, first_is_usdt.then_some(usdt), now).await?;
+    // Canonical lock order: payment, then order. Fence stale Paykit HTTP
+    // responses BEFORE any rail, finality, payment, or order mutation.
+    let Some(order) = fetch_order_for_update(&mut tx, row.id).await? else {
+        anyhow::bail!("paykit order {} is missing", row.id);
+    };
+    if is_stale_paykit_finality_poll(row, &order) {
+        log_stale_paykit_poll("apply_dual_rail_review", row, &order);
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let mut rail_recorded = rail_known;
+    if rail_known
+        && record_settlement_rail(&mut tx, row.id, first, first_is_usdt.then_some(usdt), now)
+            .await?
+            == RailRecordOutcome::RefusedUnknownDenomination
+    {
+        rail_recorded = false;
     }
     let (revision,): (i64,) = sqlx::query_as(
         "UPDATE payments SET state = 'manual_review', revision = revision + 1, \
@@ -4612,21 +5113,23 @@ async fn apply_dual_rail_review(
     )
     .await?;
     let mut document = dual_rail_observation(first, first_matched, other, now);
-    if !rail_known {
+    if !rail_recorded {
         document["paid_rail_unknown"] = serde_json::json!(true);
     }
     sqlx::query(
         "UPDATE orders SET paykit_request_state = 'confirmed', \
          paykit_seller_confirmation_entered_at = NULL, \
          paykit_seller_confirmation_deadline = NULL, paykit_observation = $3, \
-         paykit_second_rail_at = $2, updated_at = $2 WHERE id = $1",
+         paykit_second_rail_at = $2, \
+         paykit_last_check_completed_at = GREATEST(COALESCE(paykit_last_check_completed_at, $2), $2), \
+         updated_at = $2 WHERE id = $1",
     )
     .bind(row.id)
     .bind(now)
     .bind(document)
     .execute(&mut *tx)
     .await?;
-    if rail_known {
+    if rail_recorded {
         freeze_paykit_observation(&mut tx, row.id, first.observed_sats).await?;
     }
     tx.commit().await?;
@@ -4643,6 +5146,148 @@ async fn apply_dual_rail_review(
 /// `reverted`, from the moment it took that value. Past it the order is no
 /// longer polled.
 pub(crate) const USDT_FINALITY_POLL_DAYS: i64 = 7;
+
+/// How long an expired Paykit order whose payment was already `detected`
+/// keeps polling before one final post-cutoff check and operator handoff.
+pub(crate) const EXPIRED_DETECTED_POLL_DAYS: i64 = 14;
+
+/// Hands off expired Paykit orders whose payment remained `detected` past
+/// [`EXPIRED_DETECTED_POLL_DAYS`] after at least one poll check at or past the
+/// cutoff by persisting a durable `needs_review` (`detected_unconfirmed`,
+/// `status = expired_detected_unconfirmed`) row in `paykit_superseded_attempts`
+/// so detected payments are never silently dropped when background polling
+/// retires them, and unchecked post-cutoff orders always complete their final
+/// Paykit poll before escalation.
+pub async fn escalate_stale_detected_expired_orders(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+) -> anyhow::Result<u64> {
+    const BATCH_SIZE: i64 = 50;
+    const MAX_BATCHES: u32 = 20;
+    let mut escalated = 0u64;
+    let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
+    for _ in 0..MAX_BATCHES {
+        let stale: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT o.id, COALESCE(o.paykit_expires_at, o.created_at) AS detected_ref \
+             FROM orders o JOIN payments p ON p.order_id = o.id \
+             WHERE p.adapter = 'paykit' \
+               AND p.state = 'expired' \
+               AND o.paykit_request_state = 'detected' \
+               AND COALESCE(o.paykit_expires_at, o.created_at) + make_interval(days => $2) <= $1 \
+               AND o.paykit_last_check_completed_at IS NOT NULL \
+               AND o.paykit_last_check_completed_at >= COALESCE(o.paykit_expires_at, o.created_at) + make_interval(days => $2) \
+               AND o.paykit_invoice_id IS NOT NULL \
+               AND NOT EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
+                               WHERE h.order_id = o.id AND h.invoice_id = o.paykit_invoice_id \
+                                 AND h.state <> 'watching') \
+               AND ($3::timestamptz IS NULL \
+                    OR (COALESCE(o.paykit_expires_at, o.created_at), o.id) > ($3, $4)) \
+             ORDER BY COALESCE(o.paykit_expires_at, o.created_at), o.id LIMIT $5",
+        )
+        .bind(now)
+        .bind(i32::try_from(EXPIRED_DETECTED_POLL_DAYS)?)
+        .bind(cursor.map(|(at, _)| at))
+        .bind(cursor.map(|(_, id)| id))
+        .bind(BATCH_SIZE)
+        .fetch_all(pool)
+        .await?;
+        let fetched = stale.len() as i64;
+        if let Some((last_id, last_at)) = stale.last().copied() {
+            cursor = Some((last_at, last_id));
+        }
+        for (order_id, _) in stale {
+            let mut tx = pool.begin().await?;
+            // Skip orders currently being escalated or settled by a parallel worker.
+            let payment_state: Option<(String,)> = sqlx::query_as(
+                "SELECT state FROM payments WHERE order_id = $1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(order_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if payment_state.as_ref().map(|(s,)| s.as_str()) != Some("expired") {
+                tx.rollback().await?;
+                continue;
+            }
+            let Some(order) = fetch_order_for_update(&mut tx, order_id).await? else {
+                tx.rollback().await?;
+                continue;
+            };
+            let Some(invoice_id) = order.paykit_invoice_id else {
+                tx.rollback().await?;
+                continue;
+            };
+            if order.paykit_request_state.as_deref() != Some("detected") {
+                tx.rollback().await?;
+                continue;
+            }
+            let detected_ref = order.paykit_expires_at.unwrap_or(order.created_at);
+            let cutoff = detected_ref + chrono::Duration::days(EXPIRED_DETECTED_POLL_DAYS);
+            if cutoff > now
+                || order
+                    .paykit_last_check_completed_at
+                    .is_none_or(|completed| completed < cutoff)
+            {
+                tx.rollback().await?;
+                continue;
+            }
+            let already_handled: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM paykit_superseded_attempts \
+                     WHERE order_id = $1 AND invoice_id = $2 AND state <> 'watching' \
+                 )",
+            )
+            .bind(order_id)
+            .bind(invoice_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if already_handled {
+                tx.rollback().await?;
+                continue;
+            }
+            crate::paykit_attempts::record_released_attempt(&mut tx, order_id, now).await?;
+            let held = sqlx::query(
+                "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
+                 review_reason = 'detected_unconfirmed', observation = $3, closed_at = $4 \
+                 WHERE order_id = $1 AND invoice_id = $2 AND state = 'watching'",
+            )
+            .bind(order_id)
+            .bind(invoice_id)
+            .bind(serde_json::json!({
+                "status": "expired_detected_unconfirmed",
+                "paykit_expires_at": order.paykit_expires_at,
+                "detected_since": detected_ref,
+                "observed_at": now,
+                "order_observation": order.paykit_observation,
+            }))
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            if held.rows_affected() == 1 {
+                escalated += 1;
+                tracing::error!(
+                    order_id = %order_id,
+                    invoice_id = %invoice_id,
+                    code = "expired_detected_paykit_handoff",
+                    "ALERT an expired Paykit order with a detected payment reached the 14-day \
+                     polling cutoff without confirming; handed off for operator review"
+                );
+            } else {
+                tracing::error!(
+                    order_id = %order_id,
+                    invoice_id = %invoice_id,
+                    code = "expired_detected_paykit_escalation_not_recorded",
+                    "ALERT an expired Paykit order with a detected payment reached the 14-day \
+                     polling cutoff and could not be held for review; inspect order directly"
+                );
+            }
+        }
+        if fetched < BATCH_SIZE {
+            break;
+        }
+    }
+    Ok(escalated)
+}
 
 /// Escalates USDT payments whose finality stayed `pending` (included, never
 /// finalized) or `reverted` (reorganised away, never returned) for
@@ -4671,8 +5316,30 @@ pub async fn escalate_stale_usdt_finality(
              AND o.payment_finality_at IS NOT NULL \
              AND o.payment_finality_at + make_interval(days => $2) <= $1 \
              AND p.state = 'confirmed' AND o.paykit_invoice_id IS NOT NULL \
-             AND NOT EXISTS (SELECT 1 FROM paykit_superseded_attempts h \
-                             WHERE h.order_id = o.id AND h.invoice_id = o.paykit_invoice_id) \
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM paykit_superseded_attempts h \
+                 WHERE h.order_id = o.id AND h.invoice_id = o.paykit_invoice_id \
+                   AND ( \
+                       (h.review_reason = 'detected_unconfirmed' \
+                        AND h.observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted') \
+                        AND (h.state = 'needs_review' \
+                             OR (h.state = 'resolved' \
+                                 AND (h.resolution_outcome = 'refunded' \
+                                      OR COALESCE(h.resolved_at, h.closed_at) >= o.payment_finality_at)))) \
+                       OR (h.state = 'needs_review' \
+                           AND (h.review_reason = 'payment_settled' \
+                                OR (h.review_reason = 'upstream_inconsistent' \
+                                    AND h.observation->>'status' = 'usdt_different_transfer')) \
+                           AND COALESCE(h.observation ? 'usdt_finality_stale', false)) \
+                   ) \
+             ) \
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM paykit_attempt_resolutions r \
+                 WHERE r.order_id = o.id AND r.invoice_id = o.paykit_invoice_id \
+                   AND r.review_reason = 'detected_unconfirmed' \
+                   AND r.observation_status IN ('usdt_finality_pending', 'usdt_finality_reverted') \
+                   AND (r.action = 'refunded' OR r.recorded_at >= o.payment_finality_at) \
+             ) \
              AND ($3::timestamptz IS NULL OR (o.payment_finality_at, o.id) > ($3, $4)) \
              ORDER BY o.payment_finality_at, o.id LIMIT $5",
         )
@@ -4689,7 +5356,16 @@ pub async fn escalate_stale_usdt_finality(
         }
         for (order_id, _) in stale {
             let mut tx = pool.begin().await?;
-            lock_order_payment(&mut tx, order_id).await?;
+            let payment_state: Option<(String,)> = sqlx::query_as(
+                "SELECT state FROM payments WHERE order_id = $1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(order_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if payment_state.as_ref().map(|(s,)| s.as_str()) != Some("confirmed") {
+                tx.rollback().await?;
+                continue;
+            }
             let Some(order) = fetch_order_for_update(&mut tx, order_id).await? else {
                 tx.rollback().await?;
                 continue;
@@ -4712,26 +5388,282 @@ pub async fn escalate_stale_usdt_finality(
                 tx.rollback().await?;
                 continue;
             }
-            crate::paykit_attempts::record_released_attempt(&mut tx, order_id, now).await?;
-            let held = sqlx::query(
-                "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
-                 review_reason = 'detected_unconfirmed', observation = $3, closed_at = $4 \
-                 WHERE order_id = $1 AND invoice_id = $2 AND state = 'watching'",
+            let prior_finality_resolved: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM paykit_attempt_resolutions \
+                     WHERE order_id = $1 AND invoice_id = $2 \
+                       AND review_reason = 'detected_unconfirmed' \
+                       AND observation_status IN ('usdt_finality_pending', 'usdt_finality_reverted') \
+                       AND (action = 'refunded' OR recorded_at >= $3) \
+                 )",
             )
             .bind(order_id)
             .bind(invoice_id)
-            .bind(serde_json::json!({
+            .bind(since)
+            .fetch_one(&mut *tx)
+            .await?;
+            if prior_finality_resolved {
+                tx.rollback().await?;
+                continue;
+            }
+            crate::paykit_attempts::record_released_attempt(&mut tx, order_id, now).await?;
+            let existing: Option<PriorAttemptResolutionRow> = sqlx::query_as(
+                "SELECT state, review_reason, observation->>'status' AS observation_status, \
+                        observation, closed_at, resolution_outcome, resolution_note, \
+                        resolved_by, resolved_at \
+                 FROM paykit_superseded_attempts \
+                 WHERE order_id = $1 AND invoice_id = $2 FOR UPDATE",
+            )
+            .bind(order_id)
+            .bind(invoice_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let mut details = serde_json::json!({
                 "status": format!("usdt_finality_{finality}"),
                 "finality": finality,
                 "paid_asset": order.payment_asset,
                 "finality_since": since,
                 "observed_at": now,
-            }))
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+            });
+            let recorded = match existing {
+                Some(prior)
+                    if prior.review_reason.as_deref() == Some("detected_unconfirmed")
+                        && matches!(
+                            prior.observation_status.as_deref(),
+                            Some("usdt_finality_pending" | "usdt_finality_reverted")
+                        )
+                        && (prior.state == "needs_review"
+                            || (prior.state == "resolved"
+                                && (prior.resolution_outcome.as_deref() == Some("refunded")
+                                    || prior
+                                        .resolved_at
+                                        .or(prior.closed_at)
+                                        .is_none_or(|ts| ts >= since)))) =>
+                {
+                    tx.rollback().await?;
+                    continue;
+                }
+                Some(prior)
+                    if prior.state == "needs_review"
+                        && (prior.review_reason.as_deref() == Some("payment_settled")
+                            || (prior.review_reason.as_deref()
+                                == Some("upstream_inconsistent")
+                                && prior.observation_status.as_deref()
+                                    == Some("usdt_different_transfer"))) =>
+                {
+                    // Preserve unresolved second-rail or different-transfer reviews
+                    // without clobbering their obligations; annotate once so
+                    // operators see both concerns, and once resolved the next
+                    // sweep reopens this row as a dedicated `usdt_finality_*` review.
+                    let annotated = sqlx::query(
+                        "UPDATE paykit_superseded_attempts \
+                         SET observation = jsonb_set( \
+                             COALESCE(observation, '{}'::jsonb), \
+                             '{usdt_finality_stale}', \
+                             $3, \
+                             true \
+                         ) \
+                         WHERE order_id = $1 AND invoice_id = $2 \
+                           AND state = 'needs_review' \
+                           AND (review_reason = 'payment_settled' \
+                                OR (review_reason = 'upstream_inconsistent' \
+                                    AND observation->>'status' = 'usdt_different_transfer')) \
+                           AND NOT COALESCE(observation ? 'usdt_finality_stale', false)",
+                    )
+                    .bind(order_id)
+                    .bind(invoice_id)
+                    .bind(&details)
+                    .execute(&mut *tx)
+                    .await?;
+                    if annotated.rows_affected() == 0 {
+                        tx.rollback().await?;
+                        continue;
+                    }
+                    true
+                }
+                Some(prior)
+                    if matches!(
+                        prior.state.as_str(),
+                        "watching" | "late_money" | "closed_unpaid"
+                    ) || (prior.state == "resolved"
+                        && (prior.review_reason.as_deref() == Some("payment_settled")
+                            || (prior.review_reason.as_deref()
+                                == Some("upstream_inconsistent")
+                                && prior.observation_status.as_deref()
+                                    == Some("usdt_different_transfer"))
+                            || (prior.review_reason.as_deref()
+                                == Some("detected_unconfirmed")
+                                && matches!(
+                                    prior.observation_status.as_deref(),
+                                    Some("usdt_finality_pending" | "usdt_finality_reverted")
+                                )
+                                && prior.resolution_outcome.as_deref() != Some("refunded")
+                                && prior
+                                    .resolved_at
+                                    .or(prior.closed_at)
+                                    .is_some_and(|ts| ts < since)))) =>
+                {
+                    let prior_json =
+                        archive_prior_resolution(&mut tx, order_id, invoice_id, &prior).await?;
+                    let carried_resolved_alts = collect_resolved_alternate_txids_for_prior(&prior);
+                    let carried_dismissed_alts =
+                        collect_dismissed_unconfirmed_alternate_txids_for_prior(&prior);
+                    let prior_terminal_attempt =
+                        matches!(prior.state.as_str(), "late_money" | "closed_unpaid").then(|| {
+                            serde_json::json!({
+                                "state": prior.state,
+                                "closed_at": prior.closed_at,
+                                "observation": prior.observation,
+                            })
+                        });
+                    let is_top_level_diff = prior.review_reason.as_deref()
+                        == Some("upstream_inconsistent")
+                        && prior.observation_status.as_deref() == Some("usdt_different_transfer");
+                    let unresolved_nested_diff = prior.observation.as_ref().and_then(|obs| {
+                        obs.get("usdt_different_transfer")
+                            .or_else(|| obs.get("prior_usdt_different_transfer"))
+                            .and_then(|v| {
+                                crate::paykit_attempts::filter_unresolved_alternate_diff(
+                                    v,
+                                    &carried_resolved_alts,
+                                    &carried_dismissed_alts,
+                                )
+                            })
+                            .or_else(|| {
+                                is_top_level_diff.then_some(obs).and_then(|v| {
+                                    crate::paykit_attempts::filter_unresolved_alternate_diff(
+                                        v,
+                                        &carried_resolved_alts,
+                                        &carried_dismissed_alts,
+                                    )
+                                })
+                            })
+                    });
+                    // If this row is already resolved with no remaining unresolved
+                    // nested alternates, check immutable `paykit_attempt_resolutions`
+                    // so a finality episode already dismissed or refunded before an
+                    // in-place nested-alternate handoff is never spuriously reopened.
+                    if prior.state == "resolved" && unresolved_nested_diff.is_none() {
+                        let finality_already_resolved: bool = sqlx::query_scalar(
+                            "SELECT EXISTS ( \
+                                 SELECT 1 FROM paykit_attempt_resolutions \
+                                 WHERE order_id = $1 AND invoice_id = $2 \
+                                   AND review_reason = 'detected_unconfirmed' \
+                                   AND observation_status IN ('usdt_finality_pending', 'usdt_finality_reverted') \
+                                   AND (action = 'refunded' OR recorded_at >= $3) \
+                             )",
+                        )
+                        .bind(order_id)
+                        .bind(invoice_id)
+                        .bind(since)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        if finality_already_resolved {
+                            tx.rollback().await?;
+                            continue;
+                        }
+                    }
+                    let carried_alt_refunds = prior
+                        .observation
+                        .as_ref()
+                        .map(crate::paykit_attempts::collect_alternate_refunds)
+                        .unwrap_or_default();
+                    let (target_reason, target_obs) =
+                        if let Some(mut diff_obs) = unresolved_nested_diff {
+                            // Reopening a resolved row that still carries an unresolved
+                            // nested `usdt_different_transfer` obligation MUST open
+                            // directly as `upstream_inconsistent` / `usdt_different_transfer`
+                            // with stale finality context attached, so later finality
+                            // promotion never auto-dismisses the unresolved alternate(s).
+                            if let Some(map) = diff_obs.as_object_mut() {
+                                map.insert(
+                                    "status".into(),
+                                    serde_json::json!("usdt_different_transfer"),
+                                );
+                                map.insert("usdt_finality_stale".into(), details.clone());
+                                if let Some(pr) = prior_json {
+                                    map.insert("prior_resolution".into(), pr);
+                                }
+                                if let Some(pt) = prior_terminal_attempt {
+                                    map.insert("prior_attempt".into(), pt);
+                                }
+                                if !carried_alt_refunds.is_empty() {
+                                    map.insert(
+                                        "alternate_refunds".into(),
+                                        serde_json::Value::Object(carried_alt_refunds),
+                                    );
+                                }
+                                if !carried_resolved_alts.is_empty() {
+                                    map.insert(
+                                        "refunded_alternate_txids".into(),
+                                        serde_json::json!(carried_resolved_alts),
+                                    );
+                                    map.insert(
+                                        "resolved_alternate_txids".into(),
+                                        serde_json::json!(carried_resolved_alts),
+                                    );
+                                }
+                                if !carried_dismissed_alts.is_empty() {
+                                    map.insert(
+                                        "dismissed_unconfirmed_alternate_txids".into(),
+                                        serde_json::json!(carried_dismissed_alts),
+                                    );
+                                }
+                            }
+                            ("upstream_inconsistent", diff_obs)
+                        } else {
+                            if let Some(pr) = prior_json {
+                                details["prior_resolution"] = pr;
+                            }
+                            if let Some(pt) = prior_terminal_attempt {
+                                details["prior_attempt"] = pt;
+                            }
+                            if !carried_alt_refunds.is_empty() {
+                                details["alternate_refunds"] =
+                                    serde_json::Value::Object(carried_alt_refunds);
+                            }
+                            if !carried_resolved_alts.is_empty() {
+                                details["refunded_alternate_txids"] =
+                                    serde_json::json!(carried_resolved_alts);
+                                details["resolved_alternate_txids"] =
+                                    serde_json::json!(carried_resolved_alts);
+                            }
+                            if !carried_dismissed_alts.is_empty() {
+                                details["dismissed_unconfirmed_alternate_txids"] =
+                                    serde_json::json!(carried_dismissed_alts);
+                            }
+                            ("detected_unconfirmed", details)
+                        };
+                    let held = sqlx::query(
+                        "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
+                         review_reason = $5, observation = $3, closed_at = $4, \
+                         resolution_outcome = NULL, resolution_note = NULL, \
+                         resolved_by = NULL, resolved_at = NULL \
+                         WHERE order_id = $1 AND invoice_id = $2 \
+                           AND (state IN ('watching', 'late_money', 'closed_unpaid') \
+                                OR (state = 'resolved' \
+                                    AND (review_reason = 'payment_settled' \
+                                         OR (review_reason = 'upstream_inconsistent' \
+                                             AND observation->>'status' = 'usdt_different_transfer') \
+                                         OR (review_reason = 'detected_unconfirmed' \
+                                             AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted') \
+                                             AND resolution_outcome IS DISTINCT FROM 'refunded' \
+                                             AND COALESCE(resolved_at, closed_at) < $6))))",
+                    )
+                    .bind(order_id)
+                    .bind(invoice_id)
+                    .bind(&target_obs)
+                    .bind(now)
+                    .bind(target_reason)
+                    .bind(since)
+                    .execute(&mut *tx)
+                    .await?;
+                    held.rows_affected() == 1
+                }
+                _ => false,
+            };
             tx.commit().await?;
-            if held.rows_affected() == 1 {
+            if recorded {
                 escalated += 1;
                 tracing::error!(
                     order_id = %order_id,
@@ -4763,13 +5695,205 @@ pub async fn escalate_stale_usdt_finality(
     Ok(escalated)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UsdtFinalityMatch {
+    /// Original settled USDT transfer confirmed included/finalized.
+    Original,
+    /// Authoritative on-time replacement USDT transfer AFTER the prior transfer
+    /// was proven disappeared (`orders.payment_finality == "reverted"`), or an
+    /// initial settlement with no prior transfer recorded yet, satisfying all
+    /// order settlement terms (full required units, included, amount_matched,
+    /// paid_on_time).
+    Replacement { replaced_txid: Option<String> },
+    /// Exact-amount replacement USDT transfer observed after a prior transfer
+    /// was proven disappeared (`orders.payment_finality == "reverted"`), but
+    /// marked late (`paid_on_time == false`). Must NEVER auto-promote finality
+    /// or overwrite the primary observation; route for explicit operator review
+    /// consistent with initial `late_settlement` handling.
+    LateReplacement {
+        replaced_txid: Option<String>,
+        replacement_txid: String,
+    },
+    /// Paykit reported a differently hashed valid USDT transfer while the
+    /// original transfer has NOT been proven disappeared (`payment_finality != "reverted"`).
+    /// Must NOT overwrite `orders.paykit_observation` / payment amounts, reduce
+    /// refund caps, promote finality, or dismiss open finality reviews; route
+    /// to operator review preserving both transfers.
+    DifferentTransfer {
+        original_txid: String,
+        alternate_txid: String,
+    },
+    /// Transfer does not satisfy order settlement terms and must not advance
+    /// or restart finality tracking.
+    Rejected(&'static str),
+}
+
+fn normalized_valid_usdt_tx_hash(input: &str) -> Option<String> {
+    crate::refund_destination::normalize_nonzero_transaction_hash(input)
+}
+
+/// Returns `Some((original_txid, alternate_txid))` when `order` already carries
+/// a valid nonzero `paykit_observation.txid` while NOT `reverted`, and `usdt`
+/// reports a DIFFERENT valid nonzero `tx_hash` (including zero-confirmation /
+/// non-included reports).
+fn different_usdt_transfer_while_unreverted(
+    order: &crate::model::OrderRow,
+    usdt: &PaykitUsdtObservation,
+) -> Option<(String, String)> {
+    if order.payment_finality.as_deref() == Some("reverted") {
+        return None;
+    }
+    let original_tx = order
+        .paykit_observation
+        .as_ref()
+        .and_then(|v| v.get("txid"))
+        .and_then(Value::as_str)
+        .and_then(normalized_valid_usdt_tx_hash)?;
+    let alternate_tx = normalized_valid_usdt_tx_hash(&usdt.tx_hash)?;
+    (original_tx != alternate_tx).then_some((original_tx, alternate_tx))
+}
+
+fn verify_included_usdt_transfer(
+    order: &crate::model::OrderRow,
+    usdt: &PaykitUsdtObservation,
+) -> UsdtFinalityMatch {
+    if !usdt.included() {
+        return UsdtFinalityMatch::Rejected("not_included");
+    }
+    let Some(normalized_tx) = normalized_valid_usdt_tx_hash(&usdt.tx_hash) else {
+        return UsdtFinalityMatch::Rejected("invalid_tx_hash");
+    };
+    let original_tx = order
+        .paykit_observation
+        .as_ref()
+        .and_then(|v| v.get("txid"))
+        .and_then(Value::as_str)
+        .and_then(normalized_valid_usdt_tx_hash);
+    if original_tx.as_deref() == Some(normalized_tx.as_str()) {
+        return UsdtFinalityMatch::Original;
+    }
+    // A differently hashed transfer while the prior transfer has NOT been
+    // proven disappeared (`payment_finality != "reverted"`) may be a second
+    // payment rather than a reorg replacement: never infer replacement from a
+    // hash change alone.
+    if let Some(orig) = original_tx.clone() {
+        if order.payment_finality.as_deref() != Some("reverted") {
+            return UsdtFinalityMatch::DifferentTransfer {
+                original_txid: orig,
+                alternate_txid: normalized_tx,
+            };
+        }
+    } else if order.payment_finality.as_deref() == Some("pending") {
+        return UsdtFinalityMatch::Rejected("missing_original_txid_while_pending");
+    }
+    if !usdt.amount_matched {
+        return UsdtFinalityMatch::Rejected("replacement_amount_not_matched");
+    }
+    let required_units = order
+        .paykit_payment_amounts
+        .as_ref()
+        .and_then(OfferedAssets::from_json)
+        .and_then(|offered| offered.usdt_units)
+        .or_else(|| {
+            order
+                .payment_amount_minor
+                .and_then(|amount| u64::try_from(amount).ok())
+                .filter(|&amount| amount > 0)
+        });
+    let Some(required) = required_units else {
+        return UsdtFinalityMatch::Rejected("missing_required_usdt_units");
+    };
+    let obs = usdt.as_observation();
+    if observed_differs_from_offer(order, &obs) {
+        return UsdtFinalityMatch::Rejected("replacement_differs_from_offer");
+    }
+    if usdt.observed_units != Some(required) {
+        return UsdtFinalityMatch::Rejected("replacement_amount_short_or_missing");
+    }
+    // A replacement transfer arriving AFTER a prior transfer reverted must
+    // satisfy `paid_on_time` just like an initial USDT settlement; a late
+    // replacement (`paid_on_time == false`) must never auto-promote finality
+    // without manual review.
+    if !usdt.paid_on_time && (original_tx.is_some() || order.payment_finality.is_some()) {
+        return UsdtFinalityMatch::LateReplacement {
+            replaced_txid: original_tx,
+            replacement_txid: normalized_tx,
+        };
+    }
+    UsdtFinalityMatch::Replacement {
+        replaced_txid: original_tx,
+    }
+}
+
+fn verify_finalized_usdt_transfer(
+    order: &crate::model::OrderRow,
+    usdt: &PaykitUsdtObservation,
+) -> UsdtFinalityMatch {
+    if !usdt.finalized {
+        return UsdtFinalityMatch::Rejected("not_finalized");
+    }
+    verify_included_usdt_transfer(order, usdt)
+}
+
+async fn persist_replacement_usdt_observation(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    usdt: &PaykitUsdtObservation,
+    replaced_txid: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let mut document = crate::bitcoin_review::observation_json(
+        "confirmed",
+        usdt.amount_matched,
+        &usdt.as_observation(),
+        now,
+        false,
+    );
+    if let Some(normalized) = normalized_valid_usdt_tx_hash(&usdt.tx_hash) {
+        document["txid"] = serde_json::json!(normalized);
+    }
+    if let Some(prior) = replaced_txid {
+        document["replaced_txid"] = serde_json::json!(prior);
+    }
+    let replacement_amount: Option<i64> = usdt
+        .observed_units
+        .and_then(|units| i64::try_from(units).ok())
+        .filter(|&units| units > 0);
+    sqlx::query(
+        "UPDATE orders \
+         SET paykit_observation = $2, \
+             payment_amount_minor = COALESCE($3, payment_amount_minor), \
+             updated_at = $4 \
+         WHERE id = $1",
+    )
+    .bind(order_id)
+    .bind(document)
+    .bind(replacement_amount)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    if let Some(amount) = replacement_amount {
+        sqlx::query(
+            "UPDATE payments \
+             SET amount_minor = $2, currency = 'USDT', exponent = 6, updated_at = $3 \
+             WHERE order_id = $1",
+        )
+        .bind(order_id)
+        .bind(amount)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Applies one status to an order bound through `paykit` whose payment is
 /// already settled. It keeps two facts current and never un-pays the order:
 ///
 /// - the finality of a USDT payment: `pending` until paykit-server reports
-///   the transfer finalized, `reverted` if an included transfer disappears
-///   first, and back to `pending` or `final` when it reappears. `final` is
-///   terminal;
+///   a transfer satisfying the order's settlement rules finalized, `reverted`
+///   if an included transfer disappears first, and back to `pending` or `final`
+///   when a valid transfer reappears. `final` is terminal;
 /// - money on the rail that did not pay the order, which can no longer be
 ///   taken, is held for review exactly like money on a released attempt of a
 ///   settled order.
@@ -4794,12 +5918,15 @@ async fn apply_settled_status(
             | PaykitStatusOutcome::ManualReview { .. } => return Ok(false),
         };
     let mut tx = state.pool.begin().await?;
-    let payment_state: Option<(String,)> =
-        sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
+    let payment_info: Option<(String, String)> =
+        sqlx::query_as("SELECT state, adapter FROM payments WHERE id = $1 FOR UPDATE")
             .bind(row.payment_id)
             .fetch_optional(&mut *tx)
             .await?;
-    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("confirmed") {
+    if !matches!(
+        payment_info.as_ref().map(|(s, a)| (s.as_str(), a.as_str())),
+        Some(("confirmed", "paykit"))
+    ) {
         tx.rollback().await?;
         return Ok(false);
     }
@@ -4810,20 +5937,292 @@ async fn apply_settled_status(
         tx.rollback().await?;
         return Ok(false);
     }
+    if is_stale_paykit_finality_poll(row, &order) {
+        log_stale_paykit_poll("apply_settled_status", row, &order);
+        tx.rollback().await?;
+        return Ok(false);
+    }
     let paid_on = order.payment_asset.as_deref();
     let mut changed = false;
-    if paid_on == Some("USDT") {
+    if paid_on == Some("USDT") && order.payment_finality.as_deref() != Some("final") {
         match usdt {
-            Some(usdt) if usdt.finalized => {
-                changed |= set_payment_finality(&mut tx, row.id, "final", now).await?;
-            }
-            Some(usdt) if usdt.included() => {
-                changed |= set_payment_finality(&mut tx, row.id, "pending", now).await?;
+            Some(usdt) if usdt.finalized => match verify_finalized_usdt_transfer(&order, usdt) {
+                UsdtFinalityMatch::LateReplacement {
+                    replaced_txid,
+                    replacement_txid,
+                } => {
+                    tracing::error!(
+                        order_id = %row.id,
+                        original_txid = ?replaced_txid,
+                        replacement_txid = %replacement_txid,
+                        finalized = usdt.finalized,
+                        confirmations = usdt.confirmations,
+                        code = "usdt_late_replacement_review",
+                        "ALERT finalized late USDT replacement transfer (paid_on_time = false) \
+                         observed after revert; withholding finality promotion and routing for \
+                         operator review"
+                    );
+                    changed |= flag_different_usdt_transfer(
+                        &mut tx,
+                        &order,
+                        replaced_txid.as_deref(),
+                        usdt,
+                        now,
+                    )
+                    .await?;
+                }
+                UsdtFinalityMatch::DifferentTransfer {
+                    original_txid,
+                    alternate_txid,
+                } => {
+                    tracing::error!(
+                        order_id = %row.id,
+                        original_txid = %original_txid,
+                        alternate_txid = %alternate_txid,
+                        code = "usdt_different_transfer_while_pending",
+                        "ALERT finalized USDT transfer carries a different tx hash while original \
+                         transfer is not reverted; withholding promotion and routing for review"
+                    );
+                    changed |= flag_different_usdt_transfer(
+                        &mut tx,
+                        &order,
+                        Some(&original_txid),
+                        usdt,
+                        now,
+                    )
+                    .await?;
+                }
+                UsdtFinalityMatch::Rejected(reason) => {
+                    tracing::error!(
+                        order_id = %row.id,
+                        tx_hash = %usdt.tx_hash,
+                        reason,
+                        code = "usdt_finality_replacement_mismatch",
+                        "ALERT finalized USDT transfer does not match order settlement \
+                         terms; withholding finality promotion"
+                    );
+                }
+                verification @ (UsdtFinalityMatch::Original
+                | UsdtFinalityMatch::Replacement { .. }) => {
+                    let refunded = crate::paykit_attempts::has_refunded_usdt_finality_decision(
+                        &mut tx,
+                        row.id,
+                        row.paykit_invoice_id,
+                    )
+                    .await?;
+                    if refunded {
+                        tracing::warn!(
+                            order_id = %row.id,
+                            "skipping USDT finality promotion because operator recorded refund"
+                        );
+                    } else {
+                        let mut promoted_final = false;
+                        match verification {
+                            UsdtFinalityMatch::Original => {
+                                if set_payment_finality(&mut tx, row.id, "final", now).await? {
+                                    changed = true;
+                                    promoted_final = true;
+                                }
+                            }
+                            UsdtFinalityMatch::Replacement { replaced_txid } => {
+                                if set_payment_finality(&mut tx, row.id, "final", now).await? {
+                                    persist_replacement_usdt_observation(
+                                        &mut tx,
+                                        row.id,
+                                        usdt,
+                                        replaced_txid.as_deref(),
+                                        now,
+                                    )
+                                    .await?;
+                                    changed = true;
+                                    promoted_final = true;
+                                }
+                            }
+                            UsdtFinalityMatch::LateReplacement { .. }
+                            | UsdtFinalityMatch::DifferentTransfer { .. }
+                            | UsdtFinalityMatch::Rejected(_) => unreachable!(),
+                        }
+                        if promoted_final {
+                            crate::paykit_attempts::close_usdt_finality_review_on_promotion(
+                                &mut tx,
+                                row.id,
+                                row.paykit_invoice_id,
+                                "finality confirmed on settled poll",
+                                SYSTEM_ACTOR,
+                                now,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            },
+            Some(usdt) if usdt.included() => match verify_included_usdt_transfer(&order, usdt) {
+                UsdtFinalityMatch::LateReplacement {
+                    replaced_txid,
+                    replacement_txid,
+                } => {
+                    tracing::error!(
+                        order_id = %row.id,
+                        original_txid = ?replaced_txid,
+                        replacement_txid = %replacement_txid,
+                        finalized = usdt.finalized,
+                        confirmations = usdt.confirmations,
+                        code = "usdt_late_replacement_review",
+                        "ALERT included late USDT replacement transfer (paid_on_time = false) \
+                         observed after revert; withholding pending transition and routing for \
+                         operator review"
+                    );
+                    changed |= flag_different_usdt_transfer(
+                        &mut tx,
+                        &order,
+                        replaced_txid.as_deref(),
+                        usdt,
+                        now,
+                    )
+                    .await?;
+                }
+                UsdtFinalityMatch::DifferentTransfer {
+                    original_txid,
+                    alternate_txid,
+                } => {
+                    tracing::error!(
+                        order_id = %row.id,
+                        original_txid = %original_txid,
+                        alternate_txid = %alternate_txid,
+                        code = "usdt_different_transfer_while_pending",
+                        "ALERT included USDT transfer carries a different tx hash while original \
+                         transfer is not reverted; preserving original observation and routing \
+                         for review"
+                    );
+                    changed |= flag_different_usdt_transfer(
+                        &mut tx,
+                        &order,
+                        Some(&original_txid),
+                        usdt,
+                        now,
+                    )
+                    .await?;
+                }
+                UsdtFinalityMatch::Rejected(reason) => {
+                    tracing::error!(
+                        order_id = %row.id,
+                        tx_hash = %usdt.tx_hash,
+                        reason,
+                        code = "usdt_finality_replacement_mismatch",
+                        "ALERT included USDT transfer does not match order settlement \
+                         terms; withholding pending finality transition"
+                    );
+                }
+                verification @ (UsdtFinalityMatch::Original
+                | UsdtFinalityMatch::Replacement { .. }) => {
+                    let refunded = crate::paykit_attempts::has_refunded_usdt_finality_decision(
+                        &mut tx,
+                        row.id,
+                        row.paykit_invoice_id,
+                    )
+                    .await?;
+                    if refunded {
+                        tracing::warn!(
+                            order_id = %row.id,
+                            "skipping USDT pending finality transition because operator recorded refund"
+                        );
+                    } else {
+                        match verification {
+                            UsdtFinalityMatch::Original => {
+                                changed |=
+                                    set_payment_finality(&mut tx, row.id, "pending", now).await?;
+                            }
+                            UsdtFinalityMatch::Replacement { replaced_txid } => {
+                                if set_payment_finality(&mut tx, row.id, "pending", now).await? {
+                                    persist_replacement_usdt_observation(
+                                        &mut tx,
+                                        row.id,
+                                        usdt,
+                                        replaced_txid.as_deref(),
+                                        now,
+                                    )
+                                    .await?;
+                                    changed = true;
+                                }
+                            }
+                            UsdtFinalityMatch::LateReplacement { .. }
+                            | UsdtFinalityMatch::DifferentTransfer { .. }
+                            | UsdtFinalityMatch::Rejected(_) => unreachable!(),
+                        }
+                    }
+                }
+            },
+            // A non-included (e.g. 0-confirmation) USDT observation with a
+            // DIFFERENT valid hash must NEVER manufacture `reverted` while the
+            // original transfer is not proven gone: preserve A and route B to
+            // operator review. Only the same original transfer losing inclusion
+            // (or explicit absence `None`) authorizes transitioning to `reverted`.
+            Some(usdt) => {
+                if let Some((original_txid, alternate_txid)) =
+                    different_usdt_transfer_while_unreverted(&order, usdt)
+                {
+                    tracing::error!(
+                        order_id = %row.id,
+                        original_txid = %original_txid,
+                        alternate_txid = %alternate_txid,
+                        code = "usdt_different_transfer_while_pending",
+                        "ALERT non-included USDT transfer carries a different tx hash while \
+                         original transfer is not reverted; preserving pending finality and \
+                         routing for operator review"
+                    );
+                    changed |= flag_different_usdt_transfer(
+                        &mut tx,
+                        &order,
+                        Some(&original_txid),
+                        usdt,
+                        now,
+                    )
+                    .await?;
+                } else {
+                    let original_tx = order
+                        .paykit_observation
+                        .as_ref()
+                        .and_then(|v| v.get("txid"))
+                        .and_then(Value::as_str)
+                        .and_then(normalized_valid_usdt_tx_hash);
+                    let same_original = original_tx.is_none()
+                        || original_tx.as_deref()
+                            == normalized_valid_usdt_tx_hash(&usdt.tx_hash).as_deref();
+                    if same_original {
+                        changed |= set_payment_finality(&mut tx, row.id, "reverted", now).await?;
+                    }
+                }
             }
             // An included transfer that the status no longer carries was
             // reorganised away. Only a definitive answer reverts it.
-            _ => {
+            None => {
                 changed |= set_payment_finality(&mut tx, row.id, "reverted", now).await?;
+            }
+        }
+    } else if paid_on == Some("USDT") && order.payment_finality.as_deref() == Some("final") {
+        // Finality is terminal, but a different USDT tx hash observed during
+        // the post-settlement observation tail (either a duplicate USDT payment
+        // or an earlier reverted transfer reappearing after a replacement
+        // finalized) must still be routed to operator review without mutating
+        // `payment_finality`, `paykit_observation`, or payment amounts.
+        if let Some(usdt) = usdt {
+            if let Some((original_txid, alternate_txid)) =
+                different_usdt_transfer_while_unreverted(&order, usdt)
+            {
+                tracing::error!(
+                    order_id = %row.id,
+                    original_txid = %original_txid,
+                    alternate_txid = %alternate_txid,
+                    finalized = usdt.finalized,
+                    confirmations = usdt.confirmations,
+                    code = "usdt_different_transfer_after_final",
+                    "ALERT USDT transfer with a different tx hash observed after order \
+                     finality became final; keeping finality and primary observation intact \
+                     and routing for operator review"
+                );
+                changed |=
+                    flag_different_usdt_transfer(&mut tx, &order, Some(&original_txid), usdt, now)
+                        .await?;
             }
         }
     }
@@ -4854,11 +6253,12 @@ async fn apply_settled_status(
 /// On-demand recovery for a paid USDT order whose `payment_finality` stayed
 /// `pending` or `reverted` past [`USDT_FINALITY_POLL_DAYS`] (after automatic
 /// background polling stopped). Queries `paykit-server` OUTSIDE any open
-/// database transaction; if finality is now confirmed, promotes
-/// `orders.payment_finality` to `final` (guarded by `revision = pre_revision`),
-/// records `payment.finality_changed`, and dismisses any open
-/// `usdt_finality_*` escalation row inside one single transaction, returning
-/// `Some(promoted_revision)` ONLY when `promoted_revision == pre_revision + 1`.
+/// database transaction; records confirmed second-rail Bitcoin independently of
+/// whether USDT finality can promote, and promotes `orders.payment_finality`
+/// to `final` (guarded by `revision = pre_revision`, settlement verification of
+/// the finalized transfer, and absence of a recorded `refunded` operator
+/// decision) inside one single transaction, returning `Some(promoted_revision)`
+/// ONLY when `promoted_revision == pre_revision + 1`.
 pub async fn recheck_stale_usdt_finality_once(
     state: &AppState,
     order_id: Uuid,
@@ -4874,12 +6274,14 @@ pub async fn recheck_stale_usdt_finality_once(
     else {
         return Ok(None);
     };
-    let row: Option<(ClaimedPaykitOrder, i64)> = sqlx::query(
+    let row: Option<(ClaimedPaykitOrder, i64, Option<String>, Option<String>)> = sqlx::query(
         "SELECT o.id, p.id AS payment_id, o.buyer_pubky, o.seller_pubky, o.paykit_invoice_id, \
                 o.paykit_api, o.paykit_request_reference, o.paykit_request_state, \
                 o.paykit_expires_at, o.paykit_allocation_mode, o.paykit_stack_id, \
                 o.paykit_stack_endpoint, o.seller_confirms_bitcoin, o.payment_confirmation, \
-                o.revision \
+                o.paykit_last_checked_at, o.paykit_last_check_completed_at, \
+                o.payment_finality, o.payment_finality_at, o.payment_finality_fence, \
+                o.revision, o.paykit_observation->>'txid' AS original_txid \
          FROM orders o JOIN payments p ON p.order_id = o.id \
          WHERE o.id = $1 AND (o.seller_pubky = $2 OR ($5 AND o.buyer_pubky = $2)) \
            AND o.payment_method = 'paykit' AND o.payment_asset = 'USDT' \
@@ -4900,11 +6302,13 @@ pub async fn recheck_stale_usdt_finality_once(
         Ok((
             ClaimedPaykitOrder::from_row(&row)?,
             row.try_get::<i64, _>("revision")?,
+            row.try_get::<Option<String>, _>("payment_finality")?,
+            row.try_get::<Option<String>, _>("original_txid")?,
         ))
     })
     .fetch_optional(&state.pool)
     .await?;
-    let Some((row, pre_revision)) = row else {
+    let Some((row, pre_revision, pre_finality, pre_original_tx_raw)) = row else {
         return Ok(None);
     };
     if expected_revision.is_some_and(|expected| expected != pre_revision) {
@@ -4922,26 +6326,59 @@ pub async fn recheck_stale_usdt_finality_once(
     if let Some(delivery) = delivery {
         let _ = record_paykit_delivery(&state.pool, &row, delivery).await;
     }
-    let (usdt_finalized, bitcoin_leg) = match &outcome {
+    let (usdt_obs, btc_obs): (
+        Option<&PaykitUsdtObservation>,
+        Option<&crate::payments::PaykitObservation>,
+    ) = match &outcome {
         PaykitStatusOutcome::UsdtObserved { usdt, bitcoin, .. } => {
-            (usdt.finalized, Some(bitcoin.as_ref()))
+            let btc = match bitcoin.as_ref() {
+                PaykitStatusOutcome::Confirmed { facts, .. }
+                | PaykitStatusOutcome::AcceptancePending { facts } => Some(&facts.observation),
+                _ => None,
+            };
+            (Some(usdt), btc)
         }
-        _ => (false, None),
+        PaykitStatusOutcome::Confirmed { facts, .. }
+        | PaykitStatusOutcome::AcceptancePending { facts } => (None, Some(&facts.observation)),
+        _ => (None, None),
     };
-    if !usdt_finalized {
+    let pre_original_tx = pre_original_tx_raw
+        .as_deref()
+        .and_then(normalized_valid_usdt_tx_hash);
+    let has_finalized_usdt = usdt_obs.is_some_and(|usdt| usdt.finalized);
+    let has_different_usdt = pre_finality.as_deref() != Some("reverted")
+        && usdt_obs.is_some_and(|usdt| {
+            matches!(
+                (pre_original_tx.as_deref(), normalized_valid_usdt_tx_hash(&usdt.tx_hash)),
+                (Some(orig), Some(alt)) if orig != alt.as_str()
+            )
+        });
+    let has_late_replacement_usdt = pre_finality.as_deref() == Some("reverted")
+        && usdt_obs.is_some_and(|usdt| {
+            usdt.included()
+                && !usdt.paid_on_time
+                && normalized_valid_usdt_tx_hash(&usdt.tx_hash)
+                    .is_some_and(|alt| pre_original_tx.as_deref() != Some(alt.as_str()))
+        });
+    if !has_finalized_usdt && !has_different_usdt && !has_late_replacement_usdt && btc_obs.is_none()
+    {
         return Ok(None);
     }
 
-    // Commit finality promotion, payment.finality_changed event, any second-rail
-    // flag, and escalation dismissal atomically inside one single transaction
-    // guarded by `revision = pre_revision`.
+    // Open one transaction to record any confirmed second-rail Bitcoin
+    // independently of finality promotion, and to promote finality only when
+    // revision, transfer settlement rules, and non-refunded operator status all
+    // hold under lock.
     let mut tx = state.pool.begin().await?;
-    let payment_state: Option<(String,)> =
-        sqlx::query_as("SELECT state FROM payments WHERE id = $1 FOR UPDATE")
+    let payment_info: Option<(String, String)> =
+        sqlx::query_as("SELECT state, adapter FROM payments WHERE id = $1 FOR UPDATE")
             .bind(row.payment_id)
             .fetch_optional(&mut *tx)
             .await?;
-    if payment_state.as_ref().map(|(state,)| state.as_str()) != Some("confirmed") {
+    if !matches!(
+        payment_info.as_ref().map(|(s, a)| (s.as_str(), a.as_str())),
+        Some(("confirmed", "paykit"))
+    ) {
         tx.rollback().await?;
         return Ok(None);
     }
@@ -4954,40 +6391,228 @@ pub async fn recheck_stale_usdt_finality_once(
         || order.paykit_api.as_deref() != Some("upstream")
         || order.paykit_request_state.as_deref() != Some("confirmed")
         || order.paykit_invoice_id != Some(row.paykit_invoice_id)
-        || order.revision != pre_revision
     {
         tx.rollback().await?;
         return Ok(None);
     }
+
+    // Fence stale live rechecks BEFORE recording second-rail Bitcoin,
+    // different-transfer reviews, or finality promotion so an overtaken HTTP
+    // response can never write a spurious mandatory-refund review or mutate
+    // `paykit_second_rail_at`.
+    if is_stale_paykit_finality_poll(&row, &order) {
+        log_stale_paykit_poll("recheck_stale_usdt_finality_once", &row, &order);
+        tx.rollback().await?;
+        return Ok(None);
+    }
+
+    // Record confirmed second-rail Bitcoin independently of whether USDT
+    // finality promotes so an operator always sees Bitcoin owed back even
+    // while USDT remains pending, reverted, disappeared, underpaid, or refunded.
+    let second_rail_recorded = if let Some(observation) = btc_obs {
+        flag_second_rail(&mut tx, &order, observation, now).await?
+    } else {
+        false
+    };
+
+    // Record any differently hashed USDT transfer (included or zero-confirmation,
+    // finalized or not) while the original transfer is not reverted, even if
+    // `btc_obs` is None or `order.revision` moved concurrently.
+    let different_recorded = if let Some(usdt) = usdt_obs {
+        if let Some((original_txid, alternate_txid)) =
+            different_usdt_transfer_while_unreverted(&order, usdt)
+        {
+            tracing::error!(
+                order_id = %order.id,
+                original_txid = %original_txid,
+                alternate_txid = %alternate_txid,
+                finalized = usdt.finalized,
+                confirmations = usdt.confirmations,
+                code = "usdt_different_transfer_while_pending",
+                "ALERT live USDT finality recheck observed a different tx hash while original \
+                 transfer is not reverted; withholding finality promotion and routing for \
+                 operator review"
+            );
+            let recorded =
+                flag_different_usdt_transfer(&mut tx, &order, Some(&original_txid), usdt, now)
+                    .await?;
+            if second_rail_recorded || recorded {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            return Ok(None);
+        }
+        if !usdt.finalized {
+            if let UsdtFinalityMatch::LateReplacement {
+                replaced_txid,
+                replacement_txid,
+            } = verify_included_usdt_transfer(&order, usdt)
+            {
+                tracing::error!(
+                    order_id = %order.id,
+                    original_txid = ?replaced_txid,
+                    replacement_txid = %replacement_txid,
+                    finalized = usdt.finalized,
+                    confirmations = usdt.confirmations,
+                    code = "usdt_late_replacement_review",
+                    "ALERT live USDT finality recheck observed an included late replacement \
+                     transfer (paid_on_time = false) after revert; withholding promotion and \
+                     routing for operator review"
+                );
+                let recorded = flag_different_usdt_transfer(
+                    &mut tx,
+                    &order,
+                    replaced_txid.as_deref(),
+                    usdt,
+                    now,
+                )
+                .await?;
+                if second_rail_recorded || recorded {
+                    tx.commit().await?;
+                } else {
+                    tx.rollback().await?;
+                }
+                return Ok(None);
+            }
+        }
+        false
+    } else {
+        false
+    };
+
+    if !has_finalized_usdt || order.revision != pre_revision {
+        if second_rail_recorded || different_recorded {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        return Ok(None);
+    }
+    let usdt = usdt_obs.expect("has_finalized_usdt implies Some(usdt)");
+
+    let replacement_txid = match verify_finalized_usdt_transfer(&order, usdt) {
+        UsdtFinalityMatch::Original => None,
+        UsdtFinalityMatch::Replacement { replaced_txid } => Some(replaced_txid),
+        UsdtFinalityMatch::LateReplacement {
+            replaced_txid,
+            replacement_txid,
+        } => {
+            tracing::error!(
+                order_id = %order.id,
+                original_txid = ?replaced_txid,
+                replacement_txid = %replacement_txid,
+                finalized = usdt.finalized,
+                confirmations = usdt.confirmations,
+                code = "usdt_late_replacement_review",
+                "ALERT live USDT finality recheck observed a finalized late replacement transfer \
+                 (paid_on_time = false) after revert; withholding finality promotion and routing \
+                 for operator review"
+            );
+            let recorded =
+                flag_different_usdt_transfer(&mut tx, &order, replaced_txid.as_deref(), usdt, now)
+                    .await?;
+            if second_rail_recorded || recorded {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            return Ok(None);
+        }
+        UsdtFinalityMatch::DifferentTransfer {
+            original_txid,
+            alternate_txid,
+        } => {
+            tracing::error!(
+                order_id = %order.id,
+                original_txid = %original_txid,
+                alternate_txid = %alternate_txid,
+                code = "usdt_different_transfer_while_pending",
+                "ALERT live USDT finality recheck observed a different finalized tx hash while \
+                 original transfer is not reverted; withholding finality promotion and routing \
+                 for operator review"
+            );
+            let recorded =
+                flag_different_usdt_transfer(&mut tx, &order, Some(&original_txid), usdt, now)
+                    .await?;
+            if second_rail_recorded || recorded {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            return Ok(None);
+        }
+        UsdtFinalityMatch::Rejected(reason) => {
+            tracing::error!(
+                order_id = %order.id,
+                tx_hash = %usdt.tx_hash,
+                reason,
+                code = "usdt_finality_replacement_mismatch",
+                "ALERT live USDT finality recheck refused finalized transfer that does not \
+                 satisfy order settlement terms; fulfilment stays blocked"
+            );
+            if second_rail_recorded {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            return Ok(None);
+        }
+    };
+
+    if crate::paykit_attempts::has_refunded_usdt_finality_decision(
+        &mut tx,
+        order.id,
+        row.paykit_invoice_id,
+    )
+    .await?
+    {
+        tracing::warn!(
+            order_id = %order.id,
+            invoice_id = %row.paykit_invoice_id,
+            "withholding live USDT finality promotion because operator already recorded refund"
+        );
+        if second_rail_recorded {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        return Ok(None);
+    }
+
     let Some(promoted_revision) =
         set_payment_finality_returning_revision(&mut tx, row.id, "final", Some(pre_revision), now)
             .await?
     else {
-        tx.rollback().await?;
+        if second_rail_recorded {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
         return Ok(None);
     };
-    if let Some(bitcoin) = bitcoin_leg.filter(|bitcoin| bitcoin_holds_money(bitcoin)) {
-        let (PaykitStatusOutcome::Confirmed { facts, .. }
-        | PaykitStatusOutcome::AcceptancePending { facts }) = bitcoin
-        else {
-            anyhow::bail!("a Bitcoin leg holding money carries facts");
-        };
-        let _ = flag_second_rail(&mut tx, &order, &facts.observation, now).await?;
+    if let Some(replaced_txid) = replacement_txid {
+        persist_replacement_usdt_observation(&mut tx, row.id, usdt, replaced_txid.as_deref(), now)
+            .await?;
     }
     sqlx::query(
-        "UPDATE paykit_superseded_attempts SET state = 'resolved', \
-         resolution_outcome = 'dismissed', \
-         resolution_note = 'finality confirmed on live recheck', \
-         resolved_by = $3, resolved_at = $4 \
-         WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' \
-           AND review_reason = 'detected_unconfirmed' \
-           AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')",
+        "UPDATE orders \
+         SET paykit_last_checked_at = GREATEST(COALESCE(paykit_last_checked_at, $2), $2), \
+             paykit_last_check_completed_at = GREATEST(COALESCE(paykit_last_check_completed_at, $2), $2) \
+         WHERE id = $1",
     )
-    .bind(order_id)
-    .bind(row.paykit_invoice_id)
-    .bind(SYSTEM_ACTOR)
+    .bind(row.id)
     .bind(now)
     .execute(&mut *tx)
+    .await?;
+    crate::paykit_attempts::close_usdt_finality_review_on_promotion(
+        &mut tx,
+        order_id,
+        row.paykit_invoice_id,
+        "finality confirmed on live recheck",
+        SYSTEM_ACTOR,
+        now,
+    )
     .await?;
     tx.commit().await?;
     tracing::info!(
@@ -4998,8 +6623,644 @@ pub async fn recheck_stale_usdt_finality_once(
     Ok((promoted_revision == pre_revision + 1).then_some(promoted_revision))
 }
 
+#[derive(sqlx::FromRow)]
+struct PriorAttemptResolutionRow {
+    state: String,
+    review_reason: Option<String>,
+    observation_status: Option<String>,
+    observation: Option<Value>,
+    closed_at: Option<DateTime<Utc>>,
+    resolution_outcome: Option<String>,
+    resolution_note: Option<String>,
+    resolved_by: Option<String>,
+    resolved_at: Option<DateTime<Utc>>,
+}
+
+/// Archives a resolved `paykit_superseded_attempts` decision in immutable
+/// `paykit_attempt_resolutions` (when not already present) and builds the
+/// structured `prior_resolution` object to embed in the reopened observation.
+async fn archive_prior_resolution(
+    tx: &mut Transaction<'_, Postgres>,
+    order_id: Uuid,
+    invoice_id: Uuid,
+    prior: &PriorAttemptResolutionRow,
+) -> Result<Option<Value>, sqlx::Error> {
+    if prior.state != "resolved" {
+        return Ok(None);
+    }
+    let (Some(outcome), Some(note), Some(operator), Some(resolved_at)) = (
+        prior.resolution_outcome.as_deref(),
+        prior.resolution_note.as_deref(),
+        prior.resolved_by.as_deref(),
+        prior.resolved_at,
+    ) else {
+        return Ok(None);
+    };
+    let already_archived: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM paykit_attempt_resolutions \
+             WHERE order_id = $1 AND invoice_id = $2 \
+               AND action = $3 AND note = $4 \
+               AND operator = $5 AND recorded_at = $6 \
+         )",
+    )
+    .bind(order_id)
+    .bind(invoice_id)
+    .bind(outcome)
+    .bind(note)
+    .bind(operator)
+    .bind(resolved_at)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !already_archived {
+        crate::paykit_attempts::record_attempt_resolution(
+            tx,
+            order_id,
+            invoice_id,
+            outcome,
+            prior.review_reason.as_deref(),
+            prior.observation_status.as_deref(),
+            note,
+            operator,
+            resolved_at,
+        )
+        .await?;
+    }
+    let mut prior_json = serde_json::json!({
+        "outcome": outcome,
+        "note": note,
+        "resolved_by": operator,
+        "resolved_at": resolved_at,
+        "review_reason": prior.review_reason,
+        "status": prior.observation_status,
+    });
+    if let Some(obs) = prior.observation.as_ref() {
+        let txids = recorded_alternate_txids(obs);
+        if !txids.is_empty() {
+            prior_json["alternate_txids"] = serde_json::json!(txids);
+        }
+        if let Some(alt_txid) = obs.get("alternate_txid").and_then(Value::as_str) {
+            prior_json["alternate_txid"] = serde_json::json!(alt_txid);
+        }
+        if let Some(refunded) = obs.get("refunded_alternate_txids") {
+            prior_json["refunded_alternate_txids"] = refunded.clone();
+        }
+        if let Some(alt_refunds) = obs.get("alternate_refunds") {
+            prior_json["alternate_refunds"] = alt_refunds.clone();
+        }
+    }
+    Ok(Some(prior_json))
+}
+
+fn alternate_transfer_status(usdt: &PaykitUsdtObservation) -> &'static str {
+    if usdt.finalized {
+        "finalized"
+    } else if usdt.included() {
+        "included"
+    } else {
+        "unconfirmed"
+    }
+}
+
+fn alternate_transfer_entry(
+    alternate_txid: &str,
+    usdt: &PaykitUsdtObservation,
+    now: DateTime<Utc>,
+) -> Value {
+    serde_json::json!({
+        "txid": alternate_txid,
+        "amount_minor": usdt.observed_units,
+        "finalized": usdt.finalized,
+        "included": usdt.included(),
+        "status": alternate_transfer_status(usdt),
+        "amount_matched": usdt.amount_matched,
+        "paid_on_time": usdt.paid_on_time,
+        "late_settlement": !usdt.paid_on_time,
+        "confirmations": usdt.confirmations,
+        "observed_at": now,
+    })
+}
+
+/// Extracts existing alternate transfer entries from a standalone or nested
+/// `usdt_different_transfer` observation JSON object (supporting both the
+/// deduplicated `alternate_transfers` array and single-alternate legacy shape).
+fn extract_alternate_transfers(diff_obj: &Value) -> Vec<Value> {
+    if let Some(arr) = diff_obj
+        .get("alternate_transfers")
+        .and_then(Value::as_array)
+    {
+        if !arr.is_empty() {
+            return arr.clone();
+        }
+    }
+    if let Some(txid) = diff_obj.get("alternate_txid").and_then(Value::as_str) {
+        let mut entry = serde_json::json!({
+            "txid": txid,
+            "amount_minor": diff_obj.get("alternate_amount_minor").cloned().unwrap_or(Value::Null),
+            "finalized": diff_obj.get("alternate_finalized").cloned().unwrap_or(Value::Null),
+            "amount_matched": diff_obj.get("alternate_amount_matched").and_then(Value::as_bool).unwrap_or(false),
+            "confirmations": diff_obj.get("alternate_confirmations").cloned().unwrap_or(Value::Null),
+            "observed_at": diff_obj.get("observed_at").cloned().unwrap_or(Value::Null),
+        });
+        if let Some(inc) = diff_obj.get("alternate_included") {
+            entry["included"] = inc.clone();
+        }
+        if let Some(st) = diff_obj.get("alternate_status") {
+            entry["status"] = st.clone();
+        }
+        return vec![entry];
+    }
+    Vec::new()
+}
+
+/// Collects every normalized lowercase alternate `txid` present on a
+/// `usdt_different_transfer` observation or `prior_resolution` object.
+fn recorded_alternate_txids(obj: &Value) -> Vec<String> {
+    let mut txids = Vec::new();
+    let mut push_unique = |s: &str| {
+        let norm = s.to_ascii_lowercase();
+        if !txids.contains(&norm) {
+            txids.push(norm);
+        }
+    };
+    if let Some(arr) = obj.get("alternate_txids").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                push_unique(s);
+            }
+        }
+    }
+    if let Some(arr) = obj.get("alternate_transfers").and_then(Value::as_array) {
+        for entry in arr {
+            if let Some(s) = entry.get("txid").and_then(Value::as_str) {
+                push_unique(s);
+            }
+        }
+    }
+    if let Some(s) = obj.get("alternate_txid").and_then(Value::as_str) {
+        push_unique(s);
+    }
+    txids
+}
+
+/// Collects every alternate USDT `txid` permanently resolved via `refunded` on
+/// this `(order_id, invoice_id)` row, combining cumulative
+/// `resolved_alternate_txids`, refunded `prior_resolution` entries, and (when
+/// the current row itself is a `refunded` `usdt_different_transfer`) its
+/// recorded alternates. Dismissed zero-confirmation alternates are excluded so
+/// they reopen if later included in a block.
+fn collect_resolved_alternate_txids_for_prior(prior: &PriorAttemptResolutionRow) -> Vec<String> {
+    let mut txids = prior
+        .observation
+        .as_ref()
+        .map(crate::paykit_attempts::collect_resolved_alternate_txids)
+        .unwrap_or_default();
+    if let Some(obs) = prior.observation.as_ref() {
+        if prior.state == "resolved"
+            && prior.review_reason.as_deref() == Some("upstream_inconsistent")
+            && prior.observation_status.as_deref() == Some("usdt_different_transfer")
+        {
+            match prior.resolution_outcome.as_deref() {
+                Some("refunded") => {
+                    // When explicit per-transfer refund coverage (`refunded_alternate_txids`
+                    // or `alternate_refunds`) is present, `collect_resolved_alternate_txids`
+                    // already harvested the exact covered txids. For legacy single-alternate
+                    // rows without explicit coverage, only auto-mark when there is at most
+                    // one recorded alternate txid so unrefunded transfers on a multi-alternate
+                    // row are never silently suppressed.
+                    let has_explicit_coverage = obs.get("refunded_alternate_txids").is_some()
+                        || obs.get("alternate_refunds").is_some();
+                    if !has_explicit_coverage {
+                        let recorded = recorded_alternate_txids(obs);
+                        if recorded.len() == 1 {
+                            let norm = recorded[0].to_ascii_lowercase();
+                            if !txids.contains(&norm) {
+                                txids.push(norm);
+                            }
+                        }
+                    }
+                }
+                Some("dismissed") => {
+                    let dismissed_here = recorded_alternate_txids(obs);
+                    txids.retain(|tx| !dismissed_here.iter().any(|d| d.eq_ignore_ascii_case(tx)));
+                }
+                _ => {}
+            }
+        }
+    }
+    txids
+}
+
+/// Collects every alternate USDT `txid` previously dismissed while explicitly
+/// zero-confirmation on this `(order_id, invoice_id)` row (excluding any txid
+/// already permanently refunded).
+fn collect_dismissed_unconfirmed_alternate_txids_for_prior(
+    prior: &PriorAttemptResolutionRow,
+) -> Vec<String> {
+    let refunded = collect_resolved_alternate_txids_for_prior(prior);
+    let mut txids = prior
+        .observation
+        .as_ref()
+        .map(crate::paykit_attempts::collect_dismissed_unconfirmed_alternate_txids)
+        .unwrap_or_default();
+    txids.retain(|tx| !refunded.iter().any(|r| r.eq_ignore_ascii_case(tx)));
+    if let Some(obs) = prior.observation.as_ref() {
+        if prior.state == "resolved"
+            && prior.resolution_outcome.as_deref() == Some("dismissed")
+            && prior.review_reason.as_deref() == Some("upstream_inconsistent")
+            && prior.observation_status.as_deref() == Some("usdt_different_transfer")
+        {
+            for tx in recorded_alternate_txids(obs) {
+                let norm = tx.to_ascii_lowercase();
+                if !refunded.iter().any(|r| r.eq_ignore_ascii_case(&norm)) && !txids.contains(&norm)
+                {
+                    txids.push(norm);
+                }
+            }
+        }
+    }
+    txids
+}
+
+/// Merges `new_entry` (for `alternate_txid`) into `existing` keyed by
+/// normalized lowercase `txid`, preserving every distinct prior alternate
+/// transfer so a third transfer C never erases unresolved alternate B.
+/// Returns `(merged_entries, changed)` where `changed` is `false` when the
+/// same `txid` is already recorded with identical finality, inclusion state
+/// (`confirmations > 0`), amount, and `amount_matched`.
+fn merge_alternate_transfers(
+    mut existing: Vec<Value>,
+    alternate_txid: &str,
+    usdt: &PaykitUsdtObservation,
+    now: DateTime<Utc>,
+) -> (Vec<Value>, bool) {
+    let new_entry = alternate_transfer_entry(alternate_txid, usdt, now);
+    let new_included = usdt.included();
+    for slot in &mut existing {
+        let same_tx = slot
+            .get("txid")
+            .and_then(Value::as_str)
+            .is_some_and(|tx| tx.eq_ignore_ascii_case(alternate_txid));
+        if same_tx {
+            if slot.get("finalized").and_then(Value::as_bool) == Some(true) && !usdt.finalized {
+                return (existing, false);
+            }
+            let same_finalized =
+                slot.get("finalized").and_then(Value::as_bool) == Some(usdt.finalized);
+            let same_included = slot
+                .get("confirmations")
+                .and_then(Value::as_u64)
+                .map(|c| c > 0)
+                == Some(new_included);
+            let same_amount =
+                slot.get("amount_minor").and_then(Value::as_u64) == usdt.observed_units;
+            let same_matched =
+                slot.get("amount_matched").and_then(Value::as_bool) == Some(usdt.amount_matched);
+            if same_finalized && same_included && same_amount && same_matched {
+                return (existing, false);
+            }
+            *slot = new_entry;
+            return (existing, true);
+        }
+    }
+    existing.push(new_entry);
+    (existing, true)
+}
+
+/// Routes an unexpected differently hashed USDT transfer observed while the
+/// original transfer is not proven `reverted` to operator review in
+/// `paykit_superseded_attempts` (`review_reason = 'upstream_inconsistent'`,
+/// `observation.status = 'usdt_different_transfer'`), preserving BOTH the
+/// original transfer (`original_txid` + `original_amount_minor`) AND every
+/// distinct unresolved alternate transfer in `alternate_transfers`.
+///
+/// Coexists cleanly with second-rail (`payment_settled`) and stale finality
+/// (`usdt_finality_*`) rows: never clobbers an open `payment_settled` review
+/// (merging into its nested `usdt_different_transfer.alternate_transfers`),
+/// preserves prior resolutions in `paykit_attempt_resolutions`, and stays
+/// idempotent once an alternate transfer has already been recorded or resolved.
+async fn flag_different_usdt_transfer(
+    tx: &mut Transaction<'_, Postgres>,
+    order: &crate::model::OrderRow,
+    original_txid: Option<&str>,
+    usdt: &PaykitUsdtObservation,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let Some(invoice_id) = order.paykit_invoice_id else {
+        tracing::error!(
+            order_id = %order.id,
+            original_txid = ?original_txid,
+            alternate_txid = %usdt.tx_hash,
+            code = "usdt_different_transfer_missing_invoice",
+            "ALERT different USDT transfer observed without paykit_invoice_id; cannot write \
+             superseded attempt review row"
+        );
+        return Ok(false);
+    };
+    crate::paykit_attempts::record_released_attempt(tx, order.id, now).await?;
+    let existing: Option<PriorAttemptResolutionRow> = sqlx::query_as(
+        "SELECT state, review_reason, observation->>'status' AS observation_status, \
+                observation, closed_at, resolution_outcome, resolution_note, \
+                resolved_by, resolved_at \
+         FROM paykit_superseded_attempts \
+         WHERE order_id = $1 AND invoice_id = $2 FOR UPDATE",
+    )
+    .bind(order.id)
+    .bind(invoice_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(prior) = existing else {
+        return Ok(false);
+    };
+    let alternate_txid = normalized_valid_usdt_tx_hash(&usdt.tx_hash)
+        .unwrap_or_else(|| usdt.tx_hash.to_ascii_lowercase());
+    let original_amount_minor = order.payment_amount_minor.or_else(|| {
+        order
+            .paykit_observation
+            .as_ref()
+            .and_then(|v| v.get("observed_units"))
+            .and_then(Value::as_i64)
+    });
+    let already_resolved_txids = collect_resolved_alternate_txids_for_prior(&prior);
+    let dismissed_unconfirmed_txids =
+        collect_dismissed_unconfirmed_alternate_txids_for_prior(&prior);
+    if already_resolved_txids
+        .iter()
+        .any(|tx| tx.eq_ignore_ascii_case(&alternate_txid))
+    {
+        // Operator already permanently refunded this alternate transfer (either
+        // on this row or in an earlier cycle); never reopen or flicker it back
+        // into another open review.
+        return Ok(false);
+    }
+    let explicitly_unconfirmed_now = !usdt.included() && !usdt.finalized && usdt.confirmations == 0;
+    if explicitly_unconfirmed_now
+        && dismissed_unconfirmed_txids
+            .iter()
+            .any(|tx| tx.eq_ignore_ascii_case(&alternate_txid))
+    {
+        // This alternate was dismissed while zero-confirmation and is STILL
+        // explicitly unconfirmed: suppress duplicate zero-conf reopen spam.
+        // If it later confirms (`included() || finalized`), it falls through
+        // and reopens as a mandatory-refund review.
+        return Ok(false);
+    }
+    // Since we are actively recording `alternate_txid` (e.g. a previously
+    // dismissed zero-conf transfer that has now entered a block), remove it
+    // from the dismissed-unconfirmed set while preserving other entries.
+    let remaining_dismissed_unconfirmed: Vec<String> = dismissed_unconfirmed_txids
+        .iter()
+        .filter(|tx| !tx.eq_ignore_ascii_case(&alternate_txid))
+        .cloned()
+        .collect();
+    let existing_alternate_refunds = prior
+        .observation
+        .as_ref()
+        .map(crate::paykit_attempts::collect_alternate_refunds)
+        .filter(|m| !m.is_empty())
+        .map(Value::Object);
+    let build_details = |alternates: Vec<Value>| {
+        let mut doc = serde_json::json!({
+            "status": "usdt_different_transfer",
+            "paid_asset": order.payment_asset,
+            "payment_finality": order.payment_finality,
+            "original_txid": original_txid,
+            "original_amount_minor": original_amount_minor,
+            "alternate_txid": alternate_txid,
+            "alternate_amount_minor": usdt.observed_units,
+            "alternate_finalized": usdt.finalized,
+            "alternate_included": usdt.included(),
+            "alternate_status": alternate_transfer_status(usdt),
+            "alternate_amount_matched": usdt.amount_matched,
+            "alternate_paid_on_time": usdt.paid_on_time,
+            "late_settlement": !usdt.paid_on_time,
+            "alternate_confirmations": usdt.confirmations,
+            "alternate_transfers": alternates,
+            "observed_at": now,
+        });
+        if !already_resolved_txids.is_empty() {
+            doc["refunded_alternate_txids"] = serde_json::json!(already_resolved_txids);
+            doc["resolved_alternate_txids"] = serde_json::json!(already_resolved_txids);
+        }
+        if let Some(ref alt_refunds) = existing_alternate_refunds {
+            doc["alternate_refunds"] = alt_refunds.clone();
+        }
+        if !remaining_dismissed_unconfirmed.is_empty() {
+            doc["dismissed_unconfirmed_alternate_txids"] =
+                serde_json::json!(remaining_dismissed_unconfirmed);
+        }
+        doc
+    };
+
+    match prior.state.as_str() {
+        "needs_review"
+            if prior.review_reason.as_deref() == Some("upstream_inconsistent")
+                && prior.observation_status.as_deref() == Some("usdt_different_transfer") =>
+        {
+            let prev_entries = prior
+                .observation
+                .as_ref()
+                .map(extract_alternate_transfers)
+                .unwrap_or_default();
+            let (merged, changed) =
+                merge_alternate_transfers(prev_entries, &alternate_txid, usdt, now);
+            if !changed {
+                return Ok(false);
+            }
+            let mut details = build_details(merged);
+            if let Some(obs) = prior.observation.as_ref() {
+                if let Some(stale) = obs.get("usdt_finality_stale") {
+                    details["usdt_finality_stale"] = stale.clone();
+                }
+                if let Some(pr) = obs.get("prior_resolution") {
+                    details["prior_resolution"] = pr.clone();
+                }
+            }
+            let updated = sqlx::query(
+                "UPDATE paykit_superseded_attempts SET observation = $3 \
+                 WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' \
+                   AND review_reason = 'upstream_inconsistent' \
+                   AND observation->>'status' = 'usdt_different_transfer'",
+            )
+            .bind(order.id)
+            .bind(invoice_id)
+            .bind(&details)
+            .execute(&mut **tx)
+            .await?;
+            Ok(updated.rows_affected() == 1)
+        }
+        "needs_review" if prior.review_reason.as_deref() == Some("payment_settled") => {
+            // Preserve the open mandatory-refund second-rail review without
+            // overwriting its review_reason; merge into nested
+            // `usdt_different_transfer.alternate_transfers` so multiple distinct
+            // alternates are all retained for operator review.
+            let prev_entries = prior
+                .observation
+                .as_ref()
+                .and_then(|obs| obs.get("usdt_different_transfer"))
+                .map(extract_alternate_transfers)
+                .unwrap_or_default();
+            let (merged, changed) =
+                merge_alternate_transfers(prev_entries, &alternate_txid, usdt, now);
+            if !changed {
+                return Ok(false);
+            }
+            let details = build_details(merged);
+            let annotated = sqlx::query(
+                "UPDATE paykit_superseded_attempts \
+                 SET observation = jsonb_set( \
+                     COALESCE(observation, '{}'::jsonb), \
+                     '{usdt_different_transfer}', \
+                     $3, \
+                     true \
+                 ) \
+                 WHERE order_id = $1 AND invoice_id = $2 \
+                   AND state = 'needs_review' AND review_reason = 'payment_settled'",
+            )
+            .bind(order.id)
+            .bind(invoice_id)
+            .bind(&details)
+            .execute(&mut **tx)
+            .await?;
+            Ok(annotated.rows_affected() == 1)
+        }
+        "needs_review"
+            if prior.review_reason.as_deref() == Some("detected_unconfirmed")
+                && matches!(
+                    prior.observation_status.as_deref(),
+                    Some("usdt_finality_pending" | "usdt_finality_reverted")
+                ) =>
+        {
+            let prev_entries = prior
+                .observation
+                .as_ref()
+                .and_then(|obs| {
+                    obs.get("prior_usdt_different_transfer")
+                        .or_else(|| obs.get("usdt_different_transfer"))
+                        .and_then(|v| {
+                            crate::paykit_attempts::filter_unresolved_alternate_diff(
+                                v,
+                                &already_resolved_txids,
+                                &remaining_dismissed_unconfirmed,
+                            )
+                        })
+                })
+                .map(|v| extract_alternate_transfers(&v))
+                .unwrap_or_default();
+            let (merged, _) = merge_alternate_transfers(prev_entries, &alternate_txid, usdt, now);
+            let mut details = build_details(merged);
+            if let Some(obs) = prior.observation.as_ref() {
+                details["usdt_finality_stale"] = obs.clone();
+                if let Some(pr) = obs.get("prior_resolution") {
+                    details["prior_resolution"] = pr.clone();
+                }
+            }
+            let upgraded = sqlx::query(
+                "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
+                 review_reason = 'upstream_inconsistent', observation = $3, closed_at = $4 \
+                 WHERE order_id = $1 AND invoice_id = $2 AND state = 'needs_review' \
+                   AND review_reason = 'detected_unconfirmed' \
+                   AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')",
+            )
+            .bind(order.id)
+            .bind(invoice_id)
+            .bind(&details)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+            Ok(upgraded.rows_affected() == 1)
+        }
+        "watching" | "resolved" | "late_money" | "closed_unpaid" => {
+            // If reopening a resolved row that still carried unresolved
+            // alternates -- whether a legacy top-level multi-alternate
+            // `usdt_different_transfer` row without explicit per-transfer
+            // coverage OR a resolved `payment_settled` / `detected_unconfirmed`
+            // row with nested alternates -- seed every unrefunded, non-dismissed
+            // sibling before merging this observation so no sibling is dropped.
+            let seed_entries = if prior.state == "resolved" {
+                let is_top_level_diff = prior.review_reason.as_deref()
+                    == Some("upstream_inconsistent")
+                    && prior.observation_status.as_deref() == Some("usdt_different_transfer");
+                let mut entries: Vec<Value> = Vec::new();
+                if let Some(obs) = prior.observation.as_ref() {
+                    let mut sources: Vec<&Value> = Vec::new();
+                    if is_top_level_diff {
+                        sources.push(obs);
+                    }
+                    if let Some(nested) = obs
+                        .get("prior_usdt_different_transfer")
+                        .or_else(|| obs.get("usdt_different_transfer"))
+                    {
+                        sources.push(nested);
+                    }
+                    for src in sources {
+                        if let Some(filtered) =
+                            crate::paykit_attempts::filter_unresolved_alternate_diff(
+                                src,
+                                &already_resolved_txids,
+                                &remaining_dismissed_unconfirmed,
+                            )
+                        {
+                            for entry in extract_alternate_transfers(&filtered) {
+                                let dup =
+                                    entry.get("txid").and_then(Value::as_str).is_some_and(|tx| {
+                                        entries.iter().any(|e| {
+                                            e.get("txid")
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|seen| seen.eq_ignore_ascii_case(tx))
+                                        })
+                                    });
+                                if !dup {
+                                    entries.push(entry);
+                                }
+                            }
+                        }
+                    }
+                }
+                entries
+            } else {
+                Vec::new()
+            };
+            let (merged, _) = merge_alternate_transfers(seed_entries, &alternate_txid, usdt, now);
+            let mut details = build_details(merged);
+            if matches!(prior.state.as_str(), "late_money" | "closed_unpaid") {
+                details["prior_attempt"] = serde_json::json!({
+                    "state": prior.state,
+                    "closed_at": prior.closed_at,
+                    "observation": prior.observation,
+                });
+            }
+            if let Some(prior_json) =
+                archive_prior_resolution(tx, order.id, invoice_id, &prior).await?
+            {
+                details["prior_resolution"] = prior_json;
+            }
+            let held = sqlx::query(
+                "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
+                 review_reason = 'upstream_inconsistent', observation = $3, closed_at = $4, \
+                 resolution_outcome = NULL, resolution_note = NULL, \
+                 resolved_by = NULL, resolved_at = NULL \
+                 WHERE order_id = $1 AND invoice_id = $2 \
+                   AND state IN ('watching', 'resolved', 'late_money', 'closed_unpaid')",
+            )
+            .bind(order.id)
+            .bind(invoice_id)
+            .bind(&details)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+            Ok(held.rows_affected() == 1)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Holds money seen on the rail that did not pay an order for an operator.
-/// The order and its payment are untouched. Once per order.
+/// The order and its payment are untouched. Once per order. If an earlier USDT
+/// finality or different-transfer review row on `(order_id, invoice_id)` was
+/// already resolved, its operator decision and note are preserved durably in
+/// `paykit_attempt_resolutions` and embedded in `observation.prior_resolution`
+/// before reopening the row for second-rail review.
 async fn flag_second_rail(
     tx: &mut Transaction<'_, Postgres>,
     order: &crate::model::OrderRow,
@@ -5018,22 +7279,128 @@ async fn flag_second_rail(
         return Ok(false);
     }
     crate::paykit_attempts::record_released_attempt(tx, order.id, now).await?;
-    let details = serde_json::json!({
+    let mut details = serde_json::json!({
         "status": "second_rail",
         "paid_asset": order.payment_asset,
         "observed_at": now,
         "observation": observation,
     });
-    sqlx::query(
+    if let Some(invoice_id) = order.paykit_invoice_id {
+        let already_resolved_second_rail: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM paykit_attempt_resolutions \
+                 WHERE order_id = $1 AND invoice_id = $2 \
+                   AND review_reason = 'payment_settled' \
+             )",
+        )
+        .bind(order.id)
+        .bind(invoice_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if already_resolved_second_rail {
+            return Ok(false);
+        }
+        let existing: Option<PriorAttemptResolutionRow> = sqlx::query_as(
+            "SELECT state, review_reason, observation->>'status' AS observation_status, \
+                    observation, closed_at, resolution_outcome, resolution_note, \
+                    resolved_by, resolved_at \
+             FROM paykit_superseded_attempts \
+             WHERE order_id = $1 AND invoice_id = $2 FOR UPDATE",
+        )
+        .bind(order.id)
+        .bind(invoice_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(prior) = existing {
+            let carried_resolved_alts = collect_resolved_alternate_txids_for_prior(&prior);
+            let carried_dismissed_alts =
+                collect_dismissed_unconfirmed_alternate_txids_for_prior(&prior);
+            let carried_alt_refunds = prior
+                .observation
+                .as_ref()
+                .map(crate::paykit_attempts::collect_alternate_refunds)
+                .unwrap_or_default();
+            if !carried_alt_refunds.is_empty() {
+                details["alternate_refunds"] = Value::Object(carried_alt_refunds);
+            }
+            if !carried_resolved_alts.is_empty() {
+                details["refunded_alternate_txids"] = serde_json::json!(carried_resolved_alts);
+                details["resolved_alternate_txids"] = serde_json::json!(carried_resolved_alts);
+            }
+            if !carried_dismissed_alts.is_empty() {
+                details["dismissed_unconfirmed_alternate_txids"] =
+                    serde_json::json!(carried_dismissed_alts);
+            }
+            let is_usdt_finality_row = prior.review_reason.as_deref()
+                == Some("detected_unconfirmed")
+                && matches!(
+                    prior.observation_status.as_deref(),
+                    Some("usdt_finality_pending" | "usdt_finality_reverted")
+                );
+            let is_usdt_diff_row = prior.review_reason.as_deref() == Some("upstream_inconsistent")
+                && prior.observation_status.as_deref() == Some("usdt_different_transfer");
+            if prior.state == "resolved" && (is_usdt_finality_row || is_usdt_diff_row) {
+                if let Some(prior_json) =
+                    archive_prior_resolution(tx, order.id, invoice_id, &prior).await?
+                {
+                    details["prior_resolution"] = prior_json;
+                }
+                if is_usdt_diff_row {
+                    if let Some(filtered) = prior.observation.as_ref().and_then(|obs| {
+                        crate::paykit_attempts::filter_unresolved_alternate_diff(
+                            obs,
+                            &carried_resolved_alts,
+                            &carried_dismissed_alts,
+                        )
+                    }) {
+                        details["usdt_different_transfer"] = filtered;
+                    }
+                }
+            } else if prior.state == "needs_review" && is_usdt_diff_row {
+                if let Some(filtered) = prior.observation.as_ref().and_then(|obs| {
+                    crate::paykit_attempts::filter_unresolved_alternate_diff(
+                        obs,
+                        &carried_resolved_alts,
+                        &carried_dismissed_alts,
+                    )
+                }) {
+                    details["usdt_different_transfer"] = filtered;
+                }
+            } else if prior.state == "needs_review" && is_usdt_finality_row {
+                if let Some(filtered) = prior.observation.as_ref().and_then(|obs| {
+                    obs.get("prior_usdt_different_transfer")
+                        .or_else(|| obs.get("usdt_different_transfer"))
+                        .and_then(|v| {
+                            crate::paykit_attempts::filter_unresolved_alternate_diff(
+                                v,
+                                &carried_resolved_alts,
+                                &carried_dismissed_alts,
+                            )
+                        })
+                }) {
+                    details["usdt_different_transfer"] = filtered;
+                }
+            } else if matches!(prior.state.as_str(), "late_money" | "closed_unpaid") {
+                details["prior_attempt"] = serde_json::json!({
+                    "state": prior.state,
+                    "closed_at": prior.closed_at,
+                    "observation": prior.observation,
+                });
+            }
+        }
+    }
+    let updated = sqlx::query(
         "UPDATE paykit_superseded_attempts SET state = 'needs_review', \
          review_reason = 'payment_settled', observation = $3, closed_at = $4, \
          resolution_outcome = NULL, resolution_note = NULL, \
          resolved_by = NULL, resolved_at = NULL \
          WHERE order_id = $1 AND invoice_id = $2 \
-           AND (state = 'watching' \
+           AND (state IN ('watching', 'late_money', 'closed_unpaid') \
                 OR (state IN ('needs_review', 'resolved') \
-                    AND review_reason = 'detected_unconfirmed' \
-                    AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')))",
+                    AND ((review_reason = 'detected_unconfirmed' \
+                          AND observation->>'status' IN ('usdt_finality_pending', 'usdt_finality_reverted')) \
+                         OR (review_reason = 'upstream_inconsistent' \
+                             AND observation->>'status' = 'usdt_different_transfer'))))",
     )
     .bind(order.id)
     .bind(order.paykit_invoice_id)
@@ -5041,13 +7408,25 @@ async fn flag_second_rail(
     .bind(now)
     .execute(&mut **tx)
     .await?;
-    tracing::error!(
-        order_id = %order.id,
-        paid_asset = ?order.payment_asset,
-        other_rail = ?observation.asset,
-        code = "paykit_second_rail_paid_after_settlement",
-        "ALERT money confirmed on the rail that did not pay a settled order; held for review"
-    );
+    if updated.rows_affected() != 1 {
+        tracing::error!(
+            order_id = %order.id,
+            invoice_id = ?order.paykit_invoice_id,
+            paid_asset = ?order.payment_asset,
+            other_rail = ?observation.asset,
+            code = "paykit_second_rail_review_row_not_updated",
+            "ALERT second-rail money arrived after settlement but no paykit_superseded_attempts \
+             review row could be transitioned to needs_review"
+        );
+    } else {
+        tracing::error!(
+            order_id = %order.id,
+            paid_asset = ?order.payment_asset,
+            other_rail = ?observation.asset,
+            code = "paykit_second_rail_paid_after_settlement",
+            "ALERT money confirmed on the rail that did not pay a settled order; held for review"
+        );
+    }
     Ok(true)
 }
 
@@ -5106,6 +7485,12 @@ pub async fn verify_due_paykit_payments(
     })
     .await;
     let mut applied: u64 = outcomes.into_iter().sum();
+    if let Err(error) = Box::pin(escalate_stale_detected_expired_orders(&state.pool, now)).await {
+        tracing::error!(
+            error = %error,
+            "expired detected paykit escalation pass failed"
+        );
+    }
     match Box::pin(crate::paykit_attempts::verify_due_released_attempts(
         state, source, now,
     ))
@@ -5428,7 +7813,10 @@ const MARK_PAYKIT_DETECTED: &str = "UPDATE orders SET paykit_request_state = 'de
              + make_interval(secs => paykit_payment_window_seconds + 60)) \
          ELSE hold_expires_at END, \
      updated_at = $2 \
-     WHERE id = $1 AND paykit_request_state = 'pending'";
+     WHERE id = $1 AND paykit_invoice_id = $3 AND paykit_request_state = 'pending' \
+       AND payment_method IN ('paykit', 'bitcoin') \
+       AND paykit_last_checked_at IS NOT DISTINCT FROM $4 \
+       AND paykit_last_check_completed_at IS NOT DISTINCT FROM $5";
 
 /// The payment half of the window sweeps: a payment the window may still
 /// expire, or a Locks payment parked by [`park_unverified_completion`]. A
@@ -6422,7 +8810,8 @@ pub async fn sample_fx_rate_for(
 
     let expected_codes: Vec<&str> = provider
         .expected_currencies(feed_url)
-        .into_iter()
+        .iter()
+        .copied()
         .map(marketplace_domain::currency::Currency::code)
         .collect();
     let expected_len = i64::try_from(expected_codes.len()).unwrap_or(i64::MAX);
@@ -7600,5 +9989,268 @@ mod tests {
                 "txid {txid}"
             );
         }
+    }
+
+    #[test]
+    fn verify_usdt_transfer_fails_closed_without_required_units_and_gates_unfinalized_replacements()
+    {
+        use serde_json::json;
+
+        let now = Utc::now();
+        let mut order = crate::model::OrderRow::new_for_insert(
+            Uuid::new_v4(),
+            None,
+            None,
+            "buyer".into(),
+            "seller".into(),
+            true,
+            json!([]),
+            None,
+            1_000,
+            0,
+            1_000,
+            "USD".into(),
+            2,
+            Uuid::new_v4(),
+            false,
+            None,
+            "shipping".into(),
+            now,
+            "listing".into(),
+        );
+        let original_tx = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        let replacement_tx = "0x2222222222222222222222222222222222222222222222222222222222222222";
+        order.paykit_observation = Some(json!({ "asset": "USDT", "txid": original_tx }));
+
+        // 0. While the original transfer has NOT been proven reverted (`pending`
+        //    or `None`), a differently hashed transfer MUST NEVER classify as
+        //    `Replacement` (it may be a second payment); it routes as
+        //    `DifferentTransfer` preserving both hashes.
+        let replacement_unfinalized = PaykitUsdtObservation {
+            tx_hash: replacement_tx.into(),
+            observed_units: Some(10_000_000),
+            confirmations: 2,
+            amount_matched: true,
+            paid_on_time: true,
+            finalized: false,
+        };
+        let replacement_finalized = PaykitUsdtObservation {
+            finalized: true,
+            ..replacement_unfinalized.clone()
+        };
+        let replacement_no_amount = PaykitUsdtObservation {
+            observed_units: None,
+            ..replacement_finalized.clone()
+        };
+        order.payment_finality = Some("pending".into());
+        assert_eq!(
+            verify_included_usdt_transfer(&order, &replacement_unfinalized),
+            UsdtFinalityMatch::DifferentTransfer {
+                original_txid: original_tx.into(),
+                alternate_txid: replacement_tx.into(),
+            }
+        );
+        assert_eq!(
+            verify_finalized_usdt_transfer(&order, &replacement_finalized),
+            UsdtFinalityMatch::DifferentTransfer {
+                original_txid: original_tx.into(),
+                alternate_txid: replacement_tx.into(),
+            }
+        );
+
+        // 1. Only AFTER authoritative disappearance (`payment_finality == "reverted"`)
+        //    is replacement verification evaluated, and missing required USDT units
+        //    (both paykit_payment_amounts and payment_amount_minor are None) MUST
+        //    still fail closed.
+        order.payment_finality = Some("reverted".into());
+        assert_eq!(
+            verify_included_usdt_transfer(&order, &replacement_unfinalized),
+            UsdtFinalityMatch::Rejected("missing_required_usdt_units")
+        );
+        assert_eq!(
+            verify_finalized_usdt_transfer(&order, &replacement_finalized),
+            UsdtFinalityMatch::Rejected("missing_required_usdt_units")
+        );
+        assert_eq!(
+            verify_finalized_usdt_transfer(&order, &replacement_no_amount),
+            UsdtFinalityMatch::Rejected("missing_required_usdt_units")
+        );
+
+        // 2. With offered USDT units set, a short or unmatched unfinalized
+        //    replacement is rejected while a full-amount replacement is allowed
+        //    only for included (pending) and rejected for finalized until final.
+        order.paykit_payment_amounts = Some(
+            OfferedAssets {
+                btc_sats: None,
+                usdt_units: Some(10_000_000),
+            }
+            .to_json(),
+        );
+        let short_unfinalized = PaykitUsdtObservation {
+            observed_units: Some(5_000_000),
+            amount_matched: false,
+            ..replacement_unfinalized.clone()
+        };
+        assert_eq!(
+            verify_included_usdt_transfer(&order, &short_unfinalized),
+            UsdtFinalityMatch::Rejected("replacement_amount_not_matched")
+        );
+        let short_but_flagged_matched = PaykitUsdtObservation {
+            observed_units: Some(5_000_000),
+            amount_matched: true,
+            ..replacement_unfinalized.clone()
+        };
+        assert_eq!(
+            verify_included_usdt_transfer(&order, &short_but_flagged_matched),
+            UsdtFinalityMatch::Rejected("replacement_differs_from_offer")
+        );
+        assert_eq!(
+            verify_included_usdt_transfer(&order, &replacement_unfinalized),
+            UsdtFinalityMatch::Replacement {
+                replaced_txid: Some(original_tx.into()),
+            }
+        );
+        assert_eq!(
+            verify_finalized_usdt_transfer(&order, &replacement_unfinalized),
+            UsdtFinalityMatch::Rejected("not_finalized")
+        );
+        assert_eq!(
+            verify_finalized_usdt_transfer(&order, &replacement_finalized),
+            UsdtFinalityMatch::Replacement {
+                replaced_txid: Some(original_tx.into()),
+            }
+        );
+
+        // 2b. A late exact-amount replacement (`paid_on_time = false`) after
+        //     revert MUST NOT auto-promote as `Replacement` (included or
+        //     finalized); it routes as `LateReplacement` for operator review.
+        let late_replacement_unfinalized = PaykitUsdtObservation {
+            paid_on_time: false,
+            ..replacement_unfinalized.clone()
+        };
+        let late_replacement_finalized = PaykitUsdtObservation {
+            paid_on_time: false,
+            ..replacement_finalized.clone()
+        };
+        assert_eq!(
+            verify_included_usdt_transfer(&order, &late_replacement_unfinalized),
+            UsdtFinalityMatch::LateReplacement {
+                replaced_txid: Some(original_tx.into()),
+                replacement_txid: replacement_tx.into(),
+            }
+        );
+        assert_eq!(
+            verify_finalized_usdt_transfer(&order, &late_replacement_finalized),
+            UsdtFinalityMatch::LateReplacement {
+                replaced_txid: Some(original_tx.into()),
+                replacement_txid: replacement_tx.into(),
+            }
+        );
+
+        // 3. Strict 0x + 64 hex validation and all-zero sentinel rejection MUST
+        //    run before BOTH Original and Replacement matching.
+        let hex_orig = "0xabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        order.paykit_observation = Some(json!({ "asset": "USDT", "txid": hex_orig }));
+        let upper_orig = PaykitUsdtObservation {
+            tx_hash: format!(
+                "0x{}",
+                hex_orig.trim_start_matches("0x").to_ascii_uppercase()
+            ),
+            ..replacement_finalized.clone()
+        };
+        assert_eq!(
+            verify_finalized_usdt_transfer(&order, &upper_orig),
+            UsdtFinalityMatch::Original
+        );
+
+        for bad_hash in [
+            "",
+            "0x",
+            "0xabcd",
+            crate::refund_destination::ZERO_TRANSACTION_HASH,
+            "0Xabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+            "0xgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        ] {
+            // Even if orders.paykit_observation were somehow corrupted with the
+            // same malformed hash, validation runs BEFORE Original matching.
+            order.paykit_observation = Some(json!({ "asset": "USDT", "txid": bad_hash }));
+            let malformed = PaykitUsdtObservation {
+                tx_hash: bad_hash.into(),
+                ..replacement_finalized.clone()
+            };
+            assert_eq!(
+                verify_included_usdt_transfer(&order, &malformed),
+                UsdtFinalityMatch::Rejected("invalid_tx_hash"),
+                "bad hash {bad_hash:?} must fail included verification"
+            );
+            assert_eq!(
+                verify_finalized_usdt_transfer(&order, &malformed),
+                UsdtFinalityMatch::Rejected("invalid_tx_hash"),
+                "bad hash {bad_hash:?} must fail finalized verification"
+            );
+        }
+    }
+
+    #[test]
+    fn alternate_transfer_merge_retains_all_distinct_hashes_and_updates_status_in_place() {
+        let now = Utc::now();
+        let tx_b = "0x2222222222222222222222222222222222222222222222222222222222222222";
+        let tx_c = "0x3333333333333333333333333333333333333333333333333333333333333333";
+
+        let obs_b0 = PaykitUsdtObservation {
+            tx_hash: tx_b.into(),
+            observed_units: Some(137_000_000),
+            confirmations: 0,
+            amount_matched: true,
+            paid_on_time: true,
+            finalized: false,
+        };
+        let (alts, changed) = merge_alternate_transfers(Vec::new(), tx_b, &obs_b0, now);
+        assert!(changed);
+        assert_eq!(alts.len(), 1);
+        assert_eq!(alts[0]["txid"], serde_json::json!(tx_b));
+        assert_eq!(alts[0]["confirmations"], serde_json::json!(0));
+
+        // Identical 0-conf re-poll is idempotent.
+        let (alts, changed) = merge_alternate_transfers(alts, tx_b, &obs_b0, now);
+        assert!(!changed);
+
+        // B gaining inclusion (`confirmations: 1`) updates in place without duplicating.
+        let obs_b1 = PaykitUsdtObservation {
+            confirmations: 1,
+            ..obs_b0.clone()
+        };
+        let (alts, changed) = merge_alternate_transfers(alts, tx_b, &obs_b1, now);
+        assert!(changed);
+        assert_eq!(alts.len(), 1);
+        assert_eq!(alts[0]["confirmations"], serde_json::json!(1));
+
+        // B finalizing updates in place; repeated finalized poll with higher confs is idempotent.
+        let obs_bf = PaykitUsdtObservation {
+            confirmations: 220,
+            finalized: true,
+            ..obs_b0.clone()
+        };
+        let (alts, changed) = merge_alternate_transfers(alts, tx_b, &obs_bf, now);
+        assert!(changed);
+        assert_eq!(alts[0]["finalized"], serde_json::json!(true));
+        let obs_bf2 = PaykitUsdtObservation {
+            confirmations: 230,
+            ..obs_bf.clone()
+        };
+        let (alts, changed) = merge_alternate_transfers(alts, tx_b, &obs_bf2, now);
+        assert!(!changed);
+
+        // Distinct third transfer C appends while preserving B!
+        let obs_c = PaykitUsdtObservation {
+            tx_hash: tx_c.into(),
+            ..obs_bf
+        };
+        let (alts, changed) = merge_alternate_transfers(alts, tx_c, &obs_c, now);
+        assert!(changed);
+        assert_eq!(alts.len(), 2);
+        let wrapper = serde_json::json!({ "alternate_transfers": alts });
+        let recorded = recorded_alternate_txids(&wrapper);
+        assert_eq!(recorded, vec![tx_b.to_string(), tx_c.to_string()]);
     }
 }

@@ -35,6 +35,9 @@ pub struct OrderSnapshot {
     pub payment_method: Option<String>,
     pub payment_asset: Option<String>,
     pub payment_finality: Option<String>,
+    pub paykit_second_rail_at: Option<DateTime<Utc>>,
+    pub paykit_asset: Option<String>,
+    pub paykit_observation: Option<Value>,
     pub external_refund: Option<Value>,
     pub checkout_command_id: Option<Uuid>,
     pub connector_share_domain: Option<String>,
@@ -50,7 +53,8 @@ pub async fn load_order(
     sqlx::query_as(
         "SELECT id, buyer_pubky, seller_pubky, state, lines, subtotal_minor, shipping_minor, \
                 total_minor, currency, exponent, payment_method, payment_asset, \
-                payment_finality, external_refund, checkout_command_id, \
+                payment_finality, paykit_second_rail_at, paykit_asset, paykit_observation, \
+                external_refund, checkout_command_id, \
                 connector_share_domain, connector_address_envelope, connector_key_id, \
                 created_at \
          FROM orders WHERE id = $1",
@@ -165,11 +169,24 @@ pub async fn build_push(
         _ => {}
     }
     let is_usdt = order.payment_method.as_deref() == Some("usdt")
-        || order.payment_asset.as_deref() == Some("USDT");
+        || order.payment_asset.as_deref() == Some("USDT")
+        || order
+            .paykit_observation
+            .as_ref()
+            .and_then(|v| v.get("asset"))
+            .and_then(|v| v.as_str())
+            == Some("USDT");
+    let unknown_dual_rail = order.paykit_second_rail_at.is_some() && order.payment_asset.is_none();
+    let unknown_denomination = order.payment_method.as_deref() == Some("paykit")
+        && order.payment_asset.is_none()
+        && order.paykit_asset.as_deref().is_some_and(|asset| {
+            crate::payment_attempt::PaymentAsset::from_column(asset).is_none()
+        });
     if matches!(
         order.payment_finality.as_deref(),
         Some("pending" | "reverted")
-    ) || (is_usdt && order.payment_finality.as_deref() != Some("final"))
+    ) || ((is_usdt || unknown_dual_rail || unknown_denomination)
+        && order.payment_finality.as_deref() != Some("final"))
     {
         return Ok(Err(withheld(
             reason::PAYMENT_NOT_FINAL,

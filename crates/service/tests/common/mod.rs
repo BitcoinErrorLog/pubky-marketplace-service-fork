@@ -3096,6 +3096,13 @@ impl FakePaykit {
         barrier
     }
 
+    pub fn clear_marketplace_status_rendezvous(&self) {
+        self.state
+            .lock()
+            .expect("fake paykit lock")
+            .marketplace_status_rendezvous = None;
+    }
+
     /// Returns once `count` status requests for `invoice_id` have arrived.
     pub async fn wait_for_marketplace_status_requests(&self, invoice_id: uuid::Uuid, count: usize) {
         let wanted = serde_json::json!(invoice_id);

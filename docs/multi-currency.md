@@ -90,10 +90,16 @@ The `fx_sampler` task takes one snapshot per minute across the fiat currencies
 the resolved feed URL quotes (one HTTP request for Blocktank, Coinbase, Mempool,
 Bitstamp's all-pairs array, or a single-pair Bitstamp ticker; concurrent pair
 requests under the shared 3-second deadline for Kraken when no single `pair` is
-configured), checks each against its own median, and drops a rejected currency
-for that minute only. A currency with fewer than three samples is refused with
-`fx_reference_unavailable` and no feed fetch. After the first deploy of 0061
-the non-USD references fill in about three minutes.
+configured). Every valid positive-finite sample is persisted into the rolling
+1-hour window so genuine volatility moves above 5% advance the persisted median
+instead of locking out fiat-to-BTC quotes; samples deviating more than 5% from
+the rolling median log a warning while single-tick spikes remain dampened by the
+median. The separate bind-time deviation check (`MAX_DEVIATION_BPS`, 5%) still
+rejects any quote whose live ticker deviates more than 5% from that currency's
+persisted 1-hour median, and a currency with fewer than three samples in the
+1-hour window is still refused with `fx_reference_unavailable` and no feed fetch.
+After the first deploy of 0061 the non-USD references fill in about three
+minutes.
 
 ## Rounding
 

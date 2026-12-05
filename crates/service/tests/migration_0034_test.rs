@@ -243,7 +243,7 @@ async fn migration_0034_caps_conflicts_and_indexes_the_count_prefix(pool: PgPool
 }
 
 #[test]
-fn migration_catalog_is_contiguous_through_0061_then_0070_to_0113() {
+fn migration_catalog_is_contiguous_through_0061_then_0070_to_0116() {
     let mut numbers: Vec<u32> = std::fs::read_dir(MIGRATIONS_DIR)
         .expect("migrations dir")
         .filter_map(|entry| {
@@ -260,7 +260,7 @@ fn migration_catalog_is_contiguous_through_0061_then_0070_to_0113() {
             .chain([
                 62, 63, 64, 65, 66, 67, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84,
                 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103,
-                104, 105, 106, 107, 108, 109, 110, 111, 112, 113
+                104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116
             ])
             .collect::<Vec<_>>()
     );

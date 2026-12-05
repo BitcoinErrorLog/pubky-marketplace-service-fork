@@ -104,7 +104,10 @@ struct DueEvent {
     provider_event_id: String,
     event: serde_json::Value,
     attempts: i32,
+    claim_generation: i64,
     received_at: DateTime<Utc>,
+    arrival_seq: Option<i64>,
+    next_attempt_at: DateTime<Utc>,
 }
 
 enum Handled {
@@ -130,6 +133,75 @@ pub(crate) fn inbound_batch_size(
         .clamp(1, INBOUND_MAX_BATCH_SIZE)
 }
 
+/// Releases claimed inbound rows that never began processing, refunding their
+/// pre-charged attempt (`GREATEST(attempts - 1, 0)`) and clearing `lease_until`
+/// strictly under `(id, state = 'pending', claim_generation, attempts,
+/// unstarted_claim_attempts = attempts)` so stale pre-0116 workers and
+/// overlapping expired unstarted claims can neither clobber live owners nor
+/// leak retry budget.
+async fn release_unstarted(
+    pool: &PgPool,
+    rows: impl IntoIterator<Item = DueEvent>,
+) -> Result<u64, sqlx::Error> {
+    let mut entries: Vec<(Uuid, i64, i32)> = rows
+        .into_iter()
+        .map(|row| (row.id, row.claim_generation, row.attempts))
+        .collect();
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    // Lock rows in deterministic primary-key order across concurrent writers.
+    entries.sort_unstable_by_key(|(id, _, _)| *id);
+    let mut ids = Vec::with_capacity(entries.len());
+    let mut expected_generations = Vec::with_capacity(entries.len());
+    let mut expected_attempts = Vec::with_capacity(entries.len());
+    for (id, generation, attempts) in entries {
+        ids.push(id);
+        expected_generations.push(generation);
+        expected_attempts.push(attempts);
+    }
+    Ok(sqlx::query(
+        "UPDATE connector_inbound_events e \
+         SET attempts = GREATEST(e.attempts - 1, 0), \
+             unstarted_claim_attempts = NULL, \
+             lease_until = NULL \
+         FROM UNNEST($1::uuid[], $2::int8[], $3::int4[]) \
+              AS u(id, expected_generation, expected_attempts) \
+         WHERE e.id = u.id \
+           AND e.state = 'pending' \
+           AND e.claim_generation = u.expected_generation \
+           AND e.attempts = u.expected_attempts \
+           AND e.unstarted_claim_attempts = u.expected_attempts",
+    )
+    .bind(&ids)
+    .bind(&expected_generations)
+    .bind(&expected_attempts)
+    .execute(pool)
+    .await?
+    .rows_affected())
+}
+
+/// Marks a claimed inbound row as having started real processing after its
+/// pre-processing lease guard passes (clearing `unstarted_claim_attempts`
+/// without incrementing `attempts` a second time), fenced by
+/// `(claim_generation, attempts)`. Returns `false` if another worker already
+/// reclaimed the row.
+async fn start_attempt(pool: &PgPool, due: &DueEvent) -> Result<bool, sqlx::Error> {
+    let changed = sqlx::query(
+        "UPDATE connector_inbound_events \
+         SET unstarted_claim_attempts = NULL \
+         WHERE id = $1 AND state = 'pending' \
+           AND claim_generation = $2 AND attempts = $3",
+    )
+    .bind(due.id)
+    .bind(due.claim_generation)
+    .bind(due.attempts)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(changed == 1)
+}
+
 /// Claims and applies due inbound events in lease-safe batches. Returns how
 /// many reached a final state.
 pub async fn process_due(
@@ -144,16 +216,35 @@ pub async fn process_due(
         let batch_size = (limit - handled).min(max_batch);
         let now = state.clock.now();
         let lease_until = super::config::after(now, runtime.settings.lease);
-        let claimed: Vec<DueEvent> = sqlx::query_as(
+        let mut claimed: Vec<DueEvent> = sqlx::query_as(
             "WITH due AS ( \
                  SELECT id FROM connector_inbound_events \
                  WHERE state = 'pending' AND next_attempt_at <= $1 \
                    AND (lease_until IS NULL OR lease_until <= $1) \
-                 ORDER BY next_attempt_at, id FOR UPDATE SKIP LOCKED LIMIT $3 \
+                 ORDER BY next_attempt_at, received_at, arrival_seq NULLS FIRST, id FOR UPDATE SKIP LOCKED LIMIT $3 \
              ) \
-             UPDATE connector_inbound_events e SET attempts = e.attempts + 1, lease_until = $2 \
+             UPDATE connector_inbound_events e \
+             SET claim_generation = e.claim_generation + 1, \
+                 attempts = CASE \
+                     WHEN e.lease_until IS NOT NULL \
+                          AND e.lease_until <= $1 \
+                          AND e.claim_generation > 0 \
+                          AND e.unstarted_claim_attempts = e.attempts \
+                     THEN e.attempts \
+                     ELSE e.attempts + 1 \
+                 END, \
+                 unstarted_claim_attempts = CASE \
+                     WHEN e.lease_until IS NOT NULL \
+                          AND e.lease_until <= $1 \
+                          AND e.claim_generation > 0 \
+                          AND e.unstarted_claim_attempts = e.attempts \
+                     THEN e.attempts \
+                     ELSE e.attempts + 1 \
+                 END, \
+                 lease_until = $2 \
              FROM due WHERE e.id = due.id \
-             RETURNING e.id, e.connection_id, e.provider_event_id, e.event, e.attempts, e.received_at",
+             RETURNING e.id, e.connection_id, e.provider_event_id, e.event, e.attempts, \
+                       e.claim_generation, e.received_at, e.arrival_seq, e.next_attempt_at",
         )
         .bind(now)
         .bind(lease_until)
@@ -163,19 +254,51 @@ pub async fn process_due(
         if claimed.is_empty() {
             break;
         }
-        handled += claimed.len();
-        for due in claimed {
+        // PostgreSQL `UPDATE ... FROM due RETURNING` does not preserve the CTE's
+        // ORDER BY; restore exact due order before applying absolute updates.
+        claimed.sort_unstable_by_key(|event| {
+            (
+                event.next_attempt_at,
+                event.received_at,
+                event.arrival_seq,
+                event.id,
+            )
+        });
+        let mut claimed_iter = claimed.into_iter();
+        let mut yielded = false;
+        while let Some(due) = claimed_iter.next() {
             if super::config::after(state.clock.now(), runtime.settings.provider_timeout)
                 >= lease_until
             {
                 tracing::warn!(
                     event_id = %due.id,
-                    "inbound batch lease remaining is shorter than provider_timeout; yielding"
+                    "inbound batch lease remaining is shorter than provider_timeout; releasing unstarted claims and yielding"
                 );
+                release_unstarted(&state.pool, std::iter::once(due).chain(claimed_iter)).await?;
+                yielded = true;
                 break;
             }
+            match start_attempt(&state.pool, &due).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    release_unstarted(&state.pool, claimed_iter).await?;
+                    yielded = true;
+                    break;
+                }
+                Err(error) => {
+                    let _ = release_unstarted(&state.pool, claimed_iter).await;
+                    return Err(error);
+                }
+            }
+            handled += 1;
             let handled_outcome = match serde_json::from_value::<InboundEvent>(due.event.clone()) {
-                Ok(event) => handle(state, runtime, &due, event, lease_until).await?,
+                Ok(event) => match handle(state, runtime, &due, event, lease_until).await {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        let _ = release_unstarted(&state.pool, claimed_iter).await;
+                        return Err(error);
+                    }
+                },
                 Err(_) => Handled::Ignored("unreadable_event".to_string()),
             };
             let now = state.clock.now();
@@ -183,25 +306,80 @@ pub async fn process_due(
                 Handled::LeaseExpired => {
                     tracing::warn!(
                         event_id = %due.id,
-                        "inbound event lease remaining is shorter than provider_timeout before remote call; yielding"
+                        "inbound event lease remaining is shorter than provider_timeout before remote call; releasing unvisited tail claims and yielding"
                     );
+                    release_unstarted(&state.pool, claimed_iter).await?;
+                    yielded = true;
                     break;
                 }
                 Handled::Applied(outcome) => {
-                    if settle(&state.pool, due.id, due.attempts, "applied", &outcome, now).await? {
-                        finished += 1;
+                    match settle(
+                        &state.pool,
+                        due.id,
+                        due.claim_generation,
+                        due.attempts,
+                        "applied",
+                        &outcome,
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(true) => finished += 1,
+                        Ok(false) => {}
+                        Err(error) => {
+                            let _ = release_unstarted(&state.pool, claimed_iter).await;
+                            return Err(error);
+                        }
                     }
                 }
                 Handled::Ignored(outcome) => {
-                    if settle(&state.pool, due.id, due.attempts, "ignored", &outcome, now).await? {
-                        finished += 1;
+                    match settle(
+                        &state.pool,
+                        due.id,
+                        due.claim_generation,
+                        due.attempts,
+                        "ignored",
+                        &outcome,
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(true) => finished += 1,
+                        Ok(false) => {}
+                        Err(error) => {
+                            let _ = release_unstarted(&state.pool, claimed_iter).await;
+                            return Err(error);
+                        }
                     }
                 }
                 Handled::Retry(outcome) if due.attempts >= runtime.settings.max_attempts => {
-                    if settle(&state.pool, due.id, due.attempts, "failed", &outcome, now).await? {
-                        if let Some(connection) = store::get(&state.pool, due.connection_id).await?
-                        {
-                            store::raise_alert(
+                    let settled = match settle(
+                        &state.pool,
+                        due.id,
+                        due.claim_generation,
+                        due.attempts,
+                        "failed",
+                        &outcome,
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(settled) => settled,
+                        Err(error) => {
+                            let _ = release_unstarted(&state.pool, claimed_iter).await;
+                            return Err(error);
+                        }
+                    };
+                    if settled {
+                        let connection = match store::get(&state.pool, due.connection_id).await {
+                            Ok(connection) => connection,
+                            Err(error) => {
+                                let _ = release_unstarted(&state.pool, claimed_iter).await;
+                                return Err(error);
+                            }
+                        };
+                        if let Some(connection) = connection {
+                            if let Err(error) = store::raise_alert(
                                 &state.pool,
                                 now,
                                 &connection,
@@ -210,7 +388,11 @@ pub async fn process_due(
                                 &format!("A store event could not be applied: {outcome}"),
                                 &format!("inbound|{}", due.id),
                             )
-                            .await?;
+                            .await
+                            {
+                                let _ = release_unstarted(&state.pool, claimed_iter).await;
+                                return Err(error);
+                            }
                         }
                         finished += 1;
                     }
@@ -218,19 +400,28 @@ pub async fn process_due(
                 Handled::Retry(outcome) => {
                     let retry_at =
                         super::config::after(now, runtime.settings.backoff(due.attempts));
-                    sqlx::query(
+                    if let Err(error) = sqlx::query(
                         "UPDATE connector_inbound_events SET lease_until = NULL, \
-                         next_attempt_at = $2, outcome = $3 \
-                         WHERE id = $1 AND state = 'pending' AND attempts = $4",
+                         unstarted_claim_attempts = NULL, next_attempt_at = $2, outcome = $3 \
+                         WHERE id = $1 AND state = 'pending' \
+                           AND claim_generation = $4 AND attempts = $5",
                     )
                     .bind(due.id)
                     .bind(retry_at)
                     .bind(store::truncate(&outcome, 500))
+                    .bind(due.claim_generation)
                     .bind(due.attempts)
                     .execute(&state.pool)
-                    .await?;
+                    .await
+                    {
+                        let _ = release_unstarted(&state.pool, claimed_iter).await;
+                        return Err(error);
+                    }
                 }
             }
+        }
+        if yielded {
+            break;
         }
     }
     Ok(finished)
@@ -239,6 +430,7 @@ pub async fn process_due(
 async fn settle(
     pool: &PgPool,
     id: Uuid,
+    expected_generation: i64,
     expected_attempts: i32,
     final_state: &str,
     outcome: &str,
@@ -246,12 +438,15 @@ async fn settle(
 ) -> Result<bool, sqlx::Error> {
     let rows = sqlx::query(
         "UPDATE connector_inbound_events SET state = $2, outcome = $3, lease_until = NULL, \
-         processed_at = $4 WHERE id = $1 AND state = 'pending' AND attempts = $5",
+         unstarted_claim_attempts = NULL, processed_at = $4 \
+         WHERE id = $1 AND state = 'pending' \
+           AND claim_generation = $5 AND attempts = $6",
     )
     .bind(id)
     .bind(final_state)
     .bind(store::truncate(outcome, 500))
     .bind(now)
+    .bind(expected_generation)
     .bind(expected_attempts)
     .execute(pool)
     .await?
@@ -276,16 +471,39 @@ async fn handle(
     if !connection.is_live() {
         return Ok(Handled::Ignored("connection_not_live".to_string()));
     }
-    let event = match event {
+    // Payload-snapshot webhooks (`StockLevel`, `MadeToOrder`) carry a stock
+    // level frozen at `due.received_at`. Any pending frozen-payload stock
+    // webhook with `arrival_seq IS NULL` arrived BEFORE migration 0114 added
+    // watermarks, so a newer pre-upgrade webhook may already have applied
+    // while `last_webhook_received_at IS NULL`: retire it safely and schedule
+    // an immediate catalog refresh so live provider stock reconciles cleanly.
+    // `InventoryChanged` fetches live stock from the store API right now, so
+    // its observation timestamp is the instant right before `resolve_inventory`.
+    let (event, stock_event_order) = match event {
         InboundEvent::InventoryChanged { inventory_item_id } => {
+            let live_read_at = state.clock.now().max(due.received_at);
+            let live_read_seq = store::next_stock_observation_seq(&state.pool).await?;
             match resolve_inventory(state, runtime, &connection, &inventory_item_id, lease_until)
                 .await?
             {
-                Ok(resolved) => resolved,
+                Ok(resolved) => (resolved, Some((live_read_at, live_read_seq))),
                 Err(handled) => return Ok(handled),
             }
         }
-        other => other,
+        other @ (InboundEvent::StockLevel { .. } | InboundEvent::MadeToOrder { .. }) => {
+            let Some(arrival_seq) = due.arrival_seq else {
+                let scheduled =
+                    store::schedule_stock_refresh_retry(&state.pool, connection.id, now).await?;
+                if !scheduled {
+                    return Ok(Handled::Ignored("connection_not_live".to_string()));
+                }
+                return Ok(Handled::Ignored(
+                    "legacy_pre_watermark_stock_webhook".to_string(),
+                ));
+            };
+            (other, Some((due.received_at, arrival_seq)))
+        }
+        other => (other, None),
     };
     match event {
         InboundEvent::StockLevel {
@@ -293,7 +511,7 @@ async fn handle(
             provider_variant_id,
             available,
         } => {
-            let Some(mapping) = store::mapping_for_provider_variant(
+            let Some(live_mapping) = store::live_mapping_for_provider_variant(
                 &state.pool,
                 connection.id,
                 &provider_product_id,
@@ -304,12 +522,13 @@ async fn handle(
                 return Ok(Handled::Ignored("unmapped_variant".to_string()));
             };
             Ok(
-                match stock::apply_stock_level(
+                match stock::apply_stock_level_for_webhook_event(
                     state,
                     &connection,
-                    &mapping,
+                    &live_mapping,
                     available,
                     Some(&due.provider_event_id),
+                    stock_event_order,
                 )
                 .await?
                 {
@@ -329,7 +548,7 @@ async fn handle(
             provider_product_id,
             provider_variant_id,
         } => {
-            let Some(mapping) = store::mapping_for_provider_variant(
+            let Some(live_mapping) = store::live_mapping_for_provider_variant(
                 &state.pool,
                 connection.id,
                 &provider_product_id,
@@ -340,7 +559,14 @@ async fn handle(
                 return Ok(Handled::Ignored("unmapped_variant".to_string()));
             };
             Ok(
-                match stock::apply_made_to_order(state, &connection, &mapping).await? {
+                match stock::apply_made_to_order_for_webhook_event(
+                    state,
+                    &connection,
+                    &live_mapping,
+                    stock_event_order,
+                )
+                .await?
+                {
                     StockOutcome::Switched { .. } => Handled::Applied("made to order".to_string()),
                     StockOutcome::Unchanged => Handled::Ignored("unchanged".to_string()),
                     StockOutcome::Ignored(reason) => Handled::Ignored(reason.to_string()),
