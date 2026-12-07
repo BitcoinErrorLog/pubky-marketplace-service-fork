@@ -276,6 +276,10 @@ pub struct Observed {
     /// The read started before the product's last read, or before its link
     /// fence (its last link or unlink): nothing was done.
     pub stale: bool,
+    /// The catalog walk's `catalog_walk_generation` was superseded (or the
+    /// connection is no longer active) before this write committed: nothing
+    /// was done.
+    pub superseded: bool,
     /// Groups taken as the base (first sight, or after a rebase).
     pub based: u32,
     /// Changes queued or whose proposal was replaced.
@@ -660,16 +664,42 @@ async fn queue(
 /// Compares the store's current values with the product's base and queues
 /// the differences. `now` is when the store was read: an observation older
 /// than the product's last read is dropped, and a newer one becomes its
-/// `checked_at`, which [`checked_since`] compares deliveries with.
+/// `checked_at`, which [`checked_since`] compares deliveries with. When
+/// `expected_walk_generation` is `Some(gen)`, acquires `FOR SHARE` on
+/// `connector_connections` FIRST (matching the canonical
+/// `connector_connections -> connector_product_snapshots -> connector_product_changes`
+/// lock order) and aborts with `Observed { superseded: true, .. }` if the
+/// connection is no longer active or its `catalog_walk_generation` moved on.
 async fn compare(
     pool: &PgPool,
     now: DateTime<Utc>,
     connection_id: Uuid,
     provider_product_id: &str,
     current: &[(FieldGroup, Value)],
+    expected_walk_generation: Option<i64>,
 ) -> Result<Observed, sqlx::Error> {
     let mut observed = Observed::default();
     let mut tx = pool.begin().await?;
+    if let Some(expected_gen) = expected_walk_generation {
+        let live: Option<(String, i64)> = sqlx::query_as(
+            "SELECT status, catalog_walk_generation FROM connector_connections \
+             WHERE id = $1 FOR SHARE",
+        )
+        .bind(connection_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let active_match = matches!(
+            live,
+            Some((ref status, generation))
+                if matches!(status.as_str(), "connected" | "needs_attention")
+                    && generation == expected_gen
+        );
+        if !active_match {
+            observed.superseded = true;
+            tx.rollback().await?;
+            return Ok(observed);
+        }
+    }
     let Some(snapshot) = lock_snapshot(&mut tx, now, connection_id, provider_product_id).await?
     else {
         tx.rollback().await?;
@@ -785,6 +815,35 @@ pub async fn observe(
     connection_id: Uuid,
     product: &CatalogProduct,
 ) -> Result<Observed, sqlx::Error> {
+    observe_inner(pool, now, connection_id, product, None).await
+}
+
+/// Compares a product the store sells with its base while atomically fencing on
+/// `expected_walk_generation` inside the transaction.
+pub async fn observe_fenced(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    connection_id: Uuid,
+    product: &CatalogProduct,
+    expected_walk_generation: i64,
+) -> Result<Observed, sqlx::Error> {
+    observe_inner(
+        pool,
+        now,
+        connection_id,
+        product,
+        Some(expected_walk_generation),
+    )
+    .await
+}
+
+async fn observe_inner(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    connection_id: Uuid,
+    product: &CatalogProduct,
+    expected_walk_generation: Option<i64>,
+) -> Result<Observed, sqlx::Error> {
     let values = values_of(product);
     let current: Vec<(FieldGroup, Value)> = [
         FieldGroup::Content,
@@ -801,6 +860,7 @@ pub async fn observe(
         connection_id,
         &product.provider_product_id,
         &current,
+        expected_walk_generation,
     )
     .await
 }
@@ -820,6 +880,28 @@ pub async fn observe_removed(
         connection_id,
         provider_product_id,
         &[(FieldGroup::Status, available(false))],
+        None,
+    )
+    .await
+}
+
+/// Records that the store no longer sells a product while atomically fencing on
+/// `expected_walk_generation` inside the transaction so a superseded
+/// `fetch_product` or single-page completion cannot commit a stale removal.
+pub async fn observe_removed_fenced(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    connection_id: Uuid,
+    provider_product_id: &str,
+    expected_walk_generation: i64,
+) -> Result<Observed, sqlx::Error> {
+    compare(
+        pool,
+        now,
+        connection_id,
+        provider_product_id,
+        &[(FieldGroup::Status, available(false))],
+        Some(expected_walk_generation),
     )
     .await
 }

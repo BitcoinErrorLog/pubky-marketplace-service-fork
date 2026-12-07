@@ -109,6 +109,7 @@ pub struct TestStore {
     pub refund_calls: AtomicUsize,
     pub catalog_calls: AtomicUsize,
     pub fetch_product_calls: AtomicUsize,
+    pub fetch_product_called_ids: Mutex<Vec<String>>,
     pub disconnect_calls: AtomicUsize,
     pub script: Mutex<VecDeque<PushScript>>,
     pub gate: Mutex<Option<Arc<Gate>>>,
@@ -128,6 +129,7 @@ pub struct TestStore {
     pub catalog: Mutex<Vec<CatalogProduct>>,
     pub catalog_fault_at_page: Mutex<Option<(usize, CatalogFault)>>,
     pub fetch_product_fault: Mutex<Option<FetchProductFault>>,
+    pub fetch_product_fault_for_id: Mutex<std::collections::HashMap<String, FetchProductFault>>,
     pub fetch_product_rejected_ids: Mutex<Vec<String>>,
     pub refunded_total_gate: Mutex<Option<Arc<Gate>>>,
     pub reject_credentials: AtomicBool,
@@ -521,6 +523,11 @@ impl ConnectorProvider for TestProvider {
         self.store
             .fetch_product_calls
             .fetch_add(1, Ordering::SeqCst);
+        self.store
+            .fetch_product_called_ids
+            .lock()
+            .expect("fetch_product_called_ids lock")
+            .push(provider_product_id.to_string());
         blob(connection)?;
         let gate = self
             .store
@@ -535,13 +542,21 @@ impl ConnectorProvider for TestProvider {
         if self.store.reject_credentials.load(Ordering::SeqCst) {
             return Err(ProviderError::Unauthorized);
         }
-        if let Some(fault) = self
+        let fault = self
             .store
-            .fetch_product_fault
+            .fetch_product_fault_for_id
             .lock()
-            .expect("fetch fault lock")
-            .clone()
-        {
+            .expect("fetch fault map lock")
+            .get(provider_product_id)
+            .cloned()
+            .or_else(|| {
+                self.store
+                    .fetch_product_fault
+                    .lock()
+                    .expect("fetch fault lock")
+                    .clone()
+            });
+        if let Some(fault) = fault {
             return Err(match fault {
                 FetchProductFault::RateLimited => ProviderError::RateLimited {
                     retry_after: Some(Duration::from_secs(30)),
@@ -931,27 +946,21 @@ async fn feed_caught_up(pool: &PgPool) -> bool {
     .expect("cursor position")
 }
 
-/// A worker pass, repeated until the event feed is consumed.
+/// A worker pass after waiting for the event feed to settle.
 ///
 /// The consumer reads only events whose writing transaction is older than
 /// every transaction still open anywhere in the Postgres cluster (it must not
 /// pass an event a slower transaction could still commit before), so a
-/// transaction of another test database, another process or `psql` that is
-/// open for a few milliseconds defers an event to the next pass. A test that
-/// writes an event and then runs one pass would see no effect. This waits for
-/// the deferral to end, up to ten seconds; nothing about what a test asserts
-/// changes, and when nothing defers it is exactly one pass.
+/// background transaction (such as autovacuum or another test database) that
+/// is open for a few milliseconds defers an event to the next pass. Waiting
+/// for `settled_consume` first ensures every written event is consumed before
+/// running exactly one `worker::run_pass` (so push/action drive counts and
+/// scripted faults execute once).
 pub async fn settled_pass(app: &TestApp) {
-    for _ in 0..500 {
-        marketplace_service::connectors::worker::run_pass(&app.state)
-            .await
-            .expect("pass");
-        if feed_caught_up(&app.pool).await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the connector's event cursor never caught up with the feed");
+    settled_consume(app).await;
+    marketplace_service::connectors::worker::run_pass(&app.state)
+        .await
+        .expect("pass");
 }
 
 /// [`settled_pass`] for the event consumer alone.

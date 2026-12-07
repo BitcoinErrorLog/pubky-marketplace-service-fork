@@ -9,7 +9,7 @@ mod common;
 mod woocommerce_support;
 
 use axum::http::StatusCode;
-use common::connector_provider::{api, as_json, raw};
+use common::connector_provider::{api, as_json, raw, settled_pass};
 use common::{create_paid_order, new_actor};
 use marketplace_service::clock::Clock;
 use marketplace_service::connectors::store;
@@ -89,7 +89,7 @@ async fn a_merchant_connects_picks_products_and_gets_paid_orders_stock_and_track
     // A paid Pubky order becomes a paid, processing order in the store.
     let order = create_paid_order(&app, &seller, &buyer).await;
     map_test_product(&app, &seller, connection).await;
-    worker::run_pass(&app.state).await.expect("pass");
+    settled_pass(&app).await;
     let (state, external) = push_state(&app, &order.order_id).await;
     assert_eq!(state, "created");
     let external = external.expect("the store order id");
@@ -142,7 +142,7 @@ async fn a_merchant_connects_picks_products_and_gets_paid_orders_stock_and_track
         (status, body["status"].as_str()),
         (StatusCode::OK, Some("duplicate"))
     );
-    worker::run_pass(&app.state).await.expect("pass");
+    settled_pass(&app).await;
     assert_eq!(listing_available(&app, &seller.pubky).await, 6);
 
     // Completed in the store with tracking: the Pubky order ships.
@@ -170,7 +170,7 @@ async fn a_merchant_connects_picks_products_and_gets_paid_orders_stock_and_track
         (status, body["status"].as_str()),
         (StatusCode::OK, Some("accepted"))
     );
-    worker::run_pass(&app.state).await.expect("pass");
+    settled_pass(&app).await;
     let (state, shipment): (String, Value) =
         sqlx::query_as("SELECT state, shipment FROM orders WHERE id = $1::uuid")
             .bind(&order.order_id)
@@ -324,7 +324,7 @@ async fn a_pubky_cancel_cancels_the_store_order_and_its_echo_raises_no_alert(poo
     let shop = pushed_shop(pool, "flow_c").await;
     let external = shop.external.clone();
     cancel_in_pubky(&shop).await;
-    worker::run_pass(&shop.app.state).await.expect("pass");
+    settled_pass(&shop.app).await;
     let action: String =
         sqlx::query_scalar("SELECT state FROM connector_order_actions WHERE kind = 'cancel'")
             .fetch_one(&shop.app.pool)
@@ -395,7 +395,7 @@ async fn a_pubky_refund_is_recorded_in_the_store_without_moving_money(pool: PgPo
     let shop = pushed_shop(pool, "flow_d").await;
     let external = shop.external.clone();
     refund_in_pubky(&shop).await;
-    worker::run_pass(&shop.app.state).await.expect("pass");
+    settled_pass(&shop.app).await;
     let action: String =
         sqlx::query_scalar("SELECT state FROM connector_order_actions WHERE kind = 'refund'")
             .fetch_one(&shop.app.pool)

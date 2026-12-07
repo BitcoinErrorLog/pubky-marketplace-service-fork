@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use common::connector_provider::{
     api, as_json, connection_for, map_listing, push_state, query_param, raw, rebuild,
-    save_credentials, start_connect, test_keys, test_settings,
+    save_credentials, settled_pass, start_connect, test_keys, test_settings,
 };
 use common::shopify_fake::{FakeShopify, Fault, ACCESS_TOKEN, GOOD_CODE};
 use common::{create_paid_order, execute, new_actor, order_command, TestActor, TestApp};
@@ -195,7 +195,7 @@ impl Rig {
     }
 
     async fn pass(&self) {
-        worker::run_pass(&self.app.state).await.expect("pass");
+        settled_pass(&self.app).await;
     }
 
     async fn alerts(&self, seller: &TestActor) -> Vec<Value> {

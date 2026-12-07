@@ -14,8 +14,8 @@ use axum::http::StatusCode;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use common::connector_provider::{
-    api, as_json, map_listing, query_param, raw, rebuild, save_credentials, start_connect,
-    test_keys, test_settings,
+    api, as_json, map_listing, query_param, raw, rebuild, save_credentials, settled_pass,
+    start_connect, test_keys, test_settings,
 };
 use common::lock_order::wait_until_blocked_by;
 use common::shopify_fake::{FakeShopify, Fault, ACCESS_TOKEN, GOOD_CODE};
@@ -172,7 +172,7 @@ impl Rig {
     }
 
     async fn pass(&self) {
-        worker::run_pass(&self.app.state).await.expect("pass");
+        settled_pass(&self.app).await;
     }
 
     async fn call(&self, method: &str, path: &str, body: &Value) -> (StatusCode, Value) {
@@ -516,6 +516,8 @@ async fn a_catalog_walk_cut_short_records_no_removal(pool: PgPool) {
         Vec::<Value>::new(),
         "the walk proved nothing"
     );
+    // Advance past the 500 retry backoff before the next periodic poll runs.
+    r.app.clock.advance_seconds(30);
     r.poll().await;
     let changes = r.changes().await;
     assert_eq!(only(&changes, "status")["provider_product_id"], MUG);

@@ -26,7 +26,11 @@ async fn migration_0114_is_rerunnable_and_adds_walk_generation_and_token(pool: P
          FROM information_schema.columns \
          WHERE table_schema = 'public' \
            AND table_name = 'connector_connections' \
-           AND column_name IN ('catalog_walk_generation', 'catalog_walk_refresh_prepared_at') \
+           AND column_name IN ( \
+               'catalog_walk_generation', \
+               'catalog_walk_refresh_prepared_at', \
+               'catalog_retry_after' \
+           ) \
          ORDER BY column_name",
     )
     .fetch_all(&pool)
@@ -35,6 +39,11 @@ async fn migration_0114_is_rerunnable_and_adds_walk_generation_and_token(pool: P
     assert_eq!(
         conn_cols,
         vec![
+            (
+                "catalog_retry_after".to_string(),
+                "timestamp with time zone".to_string(),
+                "YES".to_string(),
+            ),
             (
                 "catalog_walk_generation".to_string(),
                 "bigint".to_string(),
@@ -53,7 +62,7 @@ async fn migration_0114_is_rerunnable_and_adds_walk_generation_and_token(pool: P
          FROM information_schema.columns \
          WHERE table_schema = 'public' \
            AND table_name = 'connector_catalog_poll_state' \
-           AND column_name IN ('walk_generation', 'walk_token') \
+           AND column_name IN ('walk_generation', 'walk_token', 'pending_missing_product_ids') \
          ORDER BY column_name",
     )
     .fetch_all(&pool)
@@ -62,6 +71,11 @@ async fn migration_0114_is_rerunnable_and_adds_walk_generation_and_token(pool: P
     assert_eq!(
         poll_cols,
         vec![
+            (
+                "pending_missing_product_ids".to_string(),
+                "ARRAY".to_string(),
+                "NO".to_string()
+            ),
             (
                 "walk_generation".to_string(),
                 "bigint".to_string(),
@@ -104,11 +118,11 @@ async fn migration_0114_is_rerunnable_and_adds_walk_generation_and_token(pool: P
     .expect("connection insert");
     assert_eq!(gen, 0);
 
-    let (walk_gen, walk_token): (i64, Uuid) = sqlx::query_as(
+    let (walk_gen, walk_token, pending_missing): (i64, Uuid, Vec<String>) = sqlx::query_as(
         "INSERT INTO connector_catalog_poll_state \
              (connection_id, next_page, walk_started_at, updated_at) \
          VALUES ($1, '50', now(), now()) \
-         RETURNING walk_generation, walk_token",
+         RETURNING walk_generation, walk_token, pending_missing_product_ids",
     )
     .bind(conn_id)
     .fetch_one(&pool)
@@ -116,6 +130,7 @@ async fn migration_0114_is_rerunnable_and_adds_walk_generation_and_token(pool: P
     .expect("poll state insert");
     assert_eq!(walk_gen, 0);
     assert_eq!(walk_token, Uuid::nil());
+    assert!(pending_missing.is_empty());
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]

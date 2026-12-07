@@ -913,17 +913,11 @@ pub async fn poll_stock(state: &AppState) -> Result<u64, sqlx::Error> {
         )
         .await?;
         applied += outcome.applied;
-        if let Some(delay) = outcome.verify_retry {
-            let _ = store::schedule_stock_refresh_retry(
-                &state.pool,
-                connection.id,
-                after(state.clock.now(), delay),
-            )
-            .await?;
-        } else if !outcome.completed
+        if !outcome.completed
             && !outcome.cursor_saved
             && !outcome.superseded
             && !outcome.terminal_stop
+            && !outcome.deferred_by_backoff
         {
             if let Some(delay) = outcome.retry_after {
                 let _ = store::schedule_stock_refresh_retry(
@@ -939,9 +933,10 @@ pub async fn poll_stock(state: &AppState) -> Result<u64, sqlx::Error> {
 }
 
 /// Continues ONLY connections that currently have a due, unexpired,
-/// active-mapped multi-tick catalog cursor in bounded continuation chunks so
-/// fast continuation ticks never poll unrelated stores, never hammer errored
-/// connections, and keep requested mapping-save refreshes responsive.
+/// active-mapped multi-tick catalog cursor or pending missing-product
+/// verification state in bounded continuation chunks so fast continuation
+/// ticks never poll unrelated stores, never hammer errored connections, and
+/// keep requested mapping-save refreshes responsive.
 pub async fn continue_pending_stock_walks(state: &AppState) -> Result<u64, sqlx::Error> {
     let Some(runtime) = runtime_of(state) else {
         return Ok(0);
@@ -967,14 +962,6 @@ pub async fn continue_pending_stock_walks(state: &AppState) -> Result<u64, sqlx:
         )
         .await?;
         applied += outcome.applied;
-        if let Some(delay) = outcome.verify_retry {
-            let _ = store::schedule_stock_refresh_retry(
-                &state.pool,
-                connection.id,
-                after(state.clock.now(), delay),
-            )
-            .await?;
-        }
     }
     Ok(applied)
 }
@@ -1006,16 +993,30 @@ pub async fn refresh_requested_stock(state: &AppState) -> Result<u64, sqlx::Erro
         )
         .await?;
         applied += outcome.applied;
-        if let Some(delay) = outcome.verify_retry {
-            store::replace_stock_refresh_with_retry(
+        if outcome.verification_deferred {
+            if let Some(delay) = outcome.retry_after {
+                store::defer_stock_refresh(
+                    &state.pool,
+                    connection.id,
+                    requested_at,
+                    after(state.clock.now(), delay),
+                    prepared_generation,
+                    outcome.provider_backoff,
+                )
+                .await?;
+            }
+        } else if outcome.deferred_by_backoff {
+            // Another tick/replica recorded an active provider backoff before
+            // this refresh called the store; keep the refresh pending until
+            // the retry deadline elapses.
+        } else if outcome.completed || outcome.cursor_saved || outcome.terminal_stop {
+            let _ = store::clear_stock_refresh(
                 &state.pool,
                 connection.id,
                 requested_at,
-                after(state.clock.now(), delay),
+                prepared_generation,
             )
             .await?;
-        } else if outcome.completed || outcome.cursor_saved || outcome.terminal_stop {
-            store::clear_stock_refresh(&state.pool, connection.id, requested_at).await?;
         } else if !outcome.superseded {
             if let Some(delay) = outcome.retry_after {
                 store::defer_stock_refresh(
@@ -1024,6 +1025,7 @@ pub async fn refresh_requested_stock(state: &AppState) -> Result<u64, sqlx::Erro
                     requested_at,
                     after(state.clock.now(), delay),
                     prepared_generation,
+                    outcome.provider_backoff,
                 )
                 .await?;
             }
@@ -1036,6 +1038,7 @@ pub async fn refresh_requested_stock(state: &AppState) -> Result<u64, sqlx::Erro
 struct ApplyProductOutcome {
     applied: u64,
     needs_retry: bool,
+    superseded: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1051,13 +1054,27 @@ async fn apply_catalog_product(
 ) -> Result<ApplyProductOutcome, sqlx::Error> {
     let mut applied = 0;
     let mut needs_retry = false;
-    if linked.contains(&product.provider_product_id) {
-        seen.insert(product.provider_product_id.clone());
-        product_sync::observe(&state.pool, read_at, connection.id, product).await?;
-    }
     let Some(walk_generation) = fences.walk_generation else {
         return Ok(ApplyProductOutcome::default());
     };
+    if linked.contains(&product.provider_product_id) {
+        let observed = product_sync::observe_fenced(
+            &state.pool,
+            read_at,
+            connection.id,
+            product,
+            walk_generation,
+        )
+        .await?;
+        if observed.superseded {
+            return Ok(ApplyProductOutcome {
+                applied: 0,
+                needs_retry: false,
+                superseded: true,
+            });
+        }
+        seen.insert(product.provider_product_id.clone());
+    }
     for variant in &product.variants {
         if !variant.made_to_order && variant.stock.is_none() {
             continue;
@@ -1162,6 +1179,7 @@ async fn apply_catalog_product(
     Ok(ApplyProductOutcome {
         applied,
         needs_retry,
+        superseded: false,
     })
 }
 
@@ -1180,9 +1198,11 @@ struct CatalogPollOutcome {
     superseded: bool,
     completed: bool,
     cursor_saved: bool,
+    verification_deferred: bool,
+    deferred_by_backoff: bool,
     terminal_stop: bool,
     retry_after: Option<Duration>,
-    verify_retry: Option<Duration>,
+    provider_backoff: bool,
 }
 
 async fn clear_catalog_cursor_on_terminal_open_failure(
@@ -1201,7 +1221,7 @@ async fn clear_catalog_cursor_on_terminal_open_failure(
             generation: snapshot.generation,
             token: Some(saved.walk_token),
         };
-        if store::clear_catalog_poll_state(pool, connection_id, fence)
+        if store::retire_catalog_poll_state(pool, connection_id, fence)
             .await?
             .is_none()
         {
@@ -1269,23 +1289,40 @@ async fn poll_connection_stock(
             ..CatalogPollOutcome::default()
         });
     }
+    // Honor any active provider-imposed catalog retry deadline on BOTH the
+    // saved-cursor path AND the no-cursor path (periodic poll and requested
+    // refresh) before issuing any catalog or single-product request.
+    if let Some(until) = snapshot.catalog_retry_after.filter(|&until| until > now) {
+        tracing::debug!(
+            connection_id = %connection.id,
+            due_at = %until,
+            "skipping catalog poll while connection retry deadline is active"
+        );
+        return Ok(CatalogPollOutcome {
+            deferred_by_backoff: true,
+            ..CatalogPollOutcome::default()
+        });
+    }
     let (fence, saved) = match snapshot.state {
         Some(saved)
-            if saved.next_page.is_some()
+            if (saved.next_page.is_some() || !saved.pending_missing_product_ids.is_empty())
                 && saved.walk_started_at
                     + chrono::Duration::hours(CATALOG_CURSOR_MAX_AGE_HOURS)
                     > now =>
         {
-            // Honor saved Retry-After / backoff deadlines on periodic polls as
-            // well as fast continuations so periodic polling never bypasses a
-            // 429/5xx backoff recorded seconds earlier.
-            if expected_generation.is_none() && saved.updated_at > now {
+            // Honor saved Retry-After / backoff deadlines on periodic polls,
+            // fast continuations, and deferred refreshes so no path bypasses
+            // an active cursor or verification backoff.
+            if saved.updated_at > now {
                 tracing::debug!(
                     connection_id = %connection.id,
                     due_at = %saved.updated_at,
-                    "skipping catalog poll while saved cursor retry backoff is active"
+                    "skipping catalog poll while saved walk retry backoff is active"
                 );
-                return Ok(CatalogPollOutcome::default());
+                return Ok(CatalogPollOutcome {
+                    deferred_by_backoff: true,
+                    ..CatalogPollOutcome::default()
+                });
             }
             let fence = store::CatalogWalkFence {
                 generation: snapshot.generation,
@@ -1294,6 +1331,24 @@ async fn poll_connection_stock(
             (fence, Some(saved))
         }
         Some(expired) => {
+            // Also respect a deferred future `stock_refresh_requested_at` on
+            // the no-cursor periodic path even if `catalog_retry_after` was
+            // not set separately.
+            if expected_generation.is_none()
+                && snapshot
+                    .stock_refresh_requested_at
+                    .is_some_and(|at| at > now)
+            {
+                tracing::debug!(
+                    connection_id = %connection.id,
+                    due_at = ?snapshot.stock_refresh_requested_at,
+                    "skipping periodic catalog poll while deferred refresh retry deadline is active"
+                );
+                return Ok(CatalogPollOutcome {
+                    deferred_by_backoff: true,
+                    ..CatalogPollOutcome::default()
+                });
+            }
             // Discard expired or empty walk state explicitly under its fence
             // so a concurrent replica or mapping refresh cannot be erased.
             let expired_fence = store::CatalogWalkFence {
@@ -1322,169 +1377,259 @@ async fn poll_connection_stock(
                 None,
             )
         }
-        None => (
-            store::CatalogWalkFence {
-                generation: snapshot.generation,
-                token: None,
-            },
-            None,
-        ),
+        None => {
+            // No saved cursor: periodic polls must still honor a deferred
+            // future retry deadline stored on the connection (for example when
+            // a requested refresh just received 429 on page 1 in the same tick).
+            if expected_generation.is_none()
+                && snapshot
+                    .stock_refresh_requested_at
+                    .is_some_and(|at| at > now)
+            {
+                tracing::debug!(
+                    connection_id = %connection.id,
+                    due_at = ?snapshot.stock_refresh_requested_at,
+                    "skipping periodic catalog poll while no-cursor retry deadline is active"
+                );
+                return Ok(CatalogPollOutcome {
+                    deferred_by_backoff: true,
+                    ..CatalogPollOutcome::default()
+                });
+            }
+            (
+                store::CatalogWalkFence {
+                    generation: snapshot.generation,
+                    token: None,
+                },
+                None,
+            )
+        }
     };
     let resumed_walk = saved.is_some();
-    let (mut page, walk_started, mut seen): (
+    let (mut page, walk_started, mut seen, resumed_missing): (
         Option<String>,
         chrono::DateTime<chrono::Utc>,
         std::collections::BTreeSet<String>,
+        Option<Vec<String>>,
     ) = match saved {
+        Some(saved)
+            if saved.next_page.is_none() && !saved.pending_missing_product_ids.is_empty() =>
+        {
+            (
+                None,
+                saved.walk_started_at,
+                std::collections::BTreeSet::new(),
+                Some(saved.pending_missing_product_ids),
+            )
+        }
         Some(saved) => (
             saved.next_page,
             saved.walk_started_at,
             saved.seen_product_ids.into_iter().collect(),
+            None,
         ),
-        None => (None, now, std::collections::BTreeSet::new()),
+        None => (None, now, std::collections::BTreeSet::new(), None),
     };
     let mut pages_fetched = 0usize;
-    let mut stop = CatalogWalkStop::PageCapPaused;
-    for _ in 0..max_pages.max(1) {
-        let mut stock_fences = store::snapshot_connection_stock_fences(
-            &state.pool,
-            connection.id,
-            &connection.seller_pubky,
-        )
-        .await?;
-        if stock_fences.walk_generation != Some(fence.generation) {
-            tracing::info!(
-                connection_id = %connection.id,
-                expected_generation = fence.generation,
-                actual_generation = ?stock_fences.walk_generation,
-                "catalog walk superseded before page read; yielding"
-            );
-            return Ok(CatalogPollOutcome {
-                applied,
-                superseded: true,
-                ..CatalogPollOutcome::default()
-            });
-        }
-        let read_at = state.clock.now();
-        let read_seq = store::next_stock_observation_seq(&state.pool).await?;
-        let catalog = match with_timeout(
-            runtime.settings.provider_timeout,
-            provider.list_catalog(&context, page.as_deref()),
-        )
-        .await
-        {
-            Ok(catalog) => catalog,
-            Err(ProviderError::Unauthorized) => {
-                credentials_rejected(&state.pool, connection, state.clock.now()).await?;
-                stop = CatalogWalkStop::Unauthorized;
-                break;
-            }
-            Err(ProviderError::Rejected { code, message }) => {
-                tracing::warn!(
-                    connection_id = %connection.id,
-                    code = %code,
-                    message = %message,
-                    "stock poll rejected cursor or request; resetting walk cursor"
-                );
-                stop = CatalogWalkStop::InvalidCursor;
-                break;
-            }
-            Err(ProviderError::Invalid(message)) => {
-                tracing::warn!(
-                    connection_id = %connection.id,
-                    message = %message,
-                    "stock poll cursor is invalid; resetting walk cursor"
-                );
-                stop = CatalogWalkStop::InvalidCursor;
-                break;
-            }
-            Err(ProviderError::RateLimited { retry_after }) => {
-                tracing::warn!(
-                    connection_id = %connection.id,
-                    ?retry_after,
-                    "stock poll rate limited; deferring cursor continuation"
-                );
-                stop = CatalogWalkStop::TransientError { retry_after };
-                break;
-            }
-            Err(ProviderError::Unknown(message)) => {
-                tracing::warn!(
-                    connection_id = %connection.id,
-                    message = %message,
-                    "stock poll could not read the catalog; deferring cursor continuation"
-                );
-                stop = CatalogWalkStop::TransientError { retry_after: None };
-                break;
-            }
-        };
-        pages_fetched += 1;
-        let current_page = page.clone();
-        let mut page_needs_retry = false;
-        for product in &catalog.products {
-            let item = apply_catalog_product(
-                state,
-                connection,
-                &linked,
-                &mut seen,
-                &mut stock_fences,
-                read_at,
-                read_seq,
-                product,
+    let mut stop = if resumed_missing.is_some() {
+        CatalogWalkStop::Complete
+    } else {
+        CatalogWalkStop::PageCapPaused
+    };
+    if resumed_missing.is_none() {
+        for _ in 0..max_pages.max(1) {
+            let mut stock_fences = store::snapshot_connection_stock_fences(
+                &state.pool,
+                connection.id,
+                &connection.seller_pubky,
             )
             .await?;
-            applied += item.applied;
-            page_needs_retry |= item.needs_retry;
-        }
-        if page_needs_retry {
-            // Re-run this exact page on the next tick instead of advancing past
-            // the conflicted product or marking the walk complete.
-            page = current_page;
-            stop = CatalogWalkStop::StockRetry;
-            break;
-        }
-        page = catalog.next_page;
-        if page.is_none() {
-            stop = CatalogWalkStop::Complete;
-            break;
-        }
-    }
-    let mut superseded = false;
-    let mut completed = false;
-    let mut cursor_saved = false;
-    let mut terminal_stop = false;
-    let mut deferred_retry: Option<Duration> = None;
-    let mut verify_retry: Option<Duration> = None;
-    match stop {
-        CatalogWalkStop::Complete => {
-            let Some(post_clear_generation) =
-                store::clear_catalog_poll_state(&state.pool, connection.id, fence).await?
-            else {
+            if stock_fences.walk_generation != Some(fence.generation) {
                 tracing::info!(
                     connection_id = %connection.id,
-                    generation = fence.generation,
-                    "catalog walk superseded before completion; skipping stale clear and removal reconciliation"
+                    expected_generation = fence.generation,
+                    actual_generation = ?stock_fences.walk_generation,
+                    "catalog walk superseded before page read; yielding"
                 );
                 return Ok(CatalogPollOutcome {
                     applied,
                     superseded: true,
                     ..CatalogPollOutcome::default()
                 });
+            }
+            let read_at = state.clock.now();
+            let read_seq = store::next_stock_observation_seq(&state.pool).await?;
+            let catalog = match with_timeout(
+                runtime.settings.provider_timeout,
+                provider.list_catalog(&context, page.as_deref()),
+            )
+            .await
+            {
+                Ok(catalog) => catalog,
+                Err(ProviderError::Unauthorized) => {
+                    credentials_rejected(&state.pool, connection, state.clock.now()).await?;
+                    stop = CatalogWalkStop::Unauthorized;
+                    break;
+                }
+                Err(ProviderError::Rejected { code, message }) => {
+                    tracing::warn!(
+                        connection_id = %connection.id,
+                        code = %code,
+                        message = %message,
+                        "stock poll rejected cursor or request; resetting walk cursor"
+                    );
+                    stop = CatalogWalkStop::InvalidCursor;
+                    break;
+                }
+                Err(ProviderError::Invalid(message)) => {
+                    tracing::warn!(
+                        connection_id = %connection.id,
+                        message = %message,
+                        "stock poll cursor is invalid; resetting walk cursor"
+                    );
+                    stop = CatalogWalkStop::InvalidCursor;
+                    break;
+                }
+                Err(ProviderError::RateLimited { retry_after }) => {
+                    tracing::warn!(
+                        connection_id = %connection.id,
+                        ?retry_after,
+                        "stock poll rate limited; deferring cursor continuation"
+                    );
+                    stop = CatalogWalkStop::TransientError { retry_after };
+                    break;
+                }
+                Err(ProviderError::Unknown(message)) => {
+                    tracing::warn!(
+                        connection_id = %connection.id,
+                        message = %message,
+                        "stock poll could not read the catalog; deferring cursor continuation"
+                    );
+                    stop = CatalogWalkStop::TransientError { retry_after: None };
+                    break;
+                }
             };
-            completed = true;
-            let verify_missing = resumed_walk || pages_fetched > 1;
-            let missing: Vec<String> = linked.difference(&seen).cloned().collect();
-            for product_id in missing {
-                if verify_missing {
-                    let mut stock_fences = store::snapshot_connection_stock_fences(
+            pages_fetched += 1;
+            let current_page = page.clone();
+            let mut page_needs_retry = false;
+            for product in &catalog.products {
+                let item = apply_catalog_product(
+                    state,
+                    connection,
+                    &linked,
+                    &mut seen,
+                    &mut stock_fences,
+                    read_at,
+                    read_seq,
+                    product,
+                )
+                .await?;
+                if item.superseded {
+                    tracing::info!(
+                        connection_id = %connection.id,
+                        expected_generation = fence.generation,
+                        "catalog walk superseded while applying product observation; yielding"
+                    );
+                    return Ok(CatalogPollOutcome {
+                        applied,
+                        superseded: true,
+                        ..CatalogPollOutcome::default()
+                    });
+                }
+                applied += item.applied;
+                page_needs_retry |= item.needs_retry;
+            }
+            if page_needs_retry {
+                // Re-run this exact page on the next tick instead of advancing past
+                // the conflicted product or marking the walk complete.
+                page = current_page;
+                stop = CatalogWalkStop::StockRetry;
+                break;
+            }
+            page = catalog.next_page;
+            if page.is_none() {
+                stop = CatalogWalkStop::Complete;
+                break;
+            }
+        }
+    }
+    let mut superseded = false;
+    let mut completed = false;
+    let mut cursor_saved = false;
+    let mut verification_deferred = false;
+    let mut terminal_stop = false;
+    let mut deferred_retry: Option<Duration> = None;
+    let mut provider_backoff = false;
+    match stop {
+        CatalogWalkStop::Complete => {
+            let verify_missing = resumed_missing.is_some() || resumed_walk || pages_fetched > 1;
+            let missing: Vec<String> = match resumed_missing {
+                Some(pending) => pending,
+                None => linked.difference(&seen).cloned().collect(),
+            };
+            if !verify_missing || missing.is_empty() {
+                let Some(post_clear_generation) = store::complete_catalog_poll_state(
+                    &state.pool,
+                    connection.id,
+                    fence,
+                    state.clock.now(),
+                )
+                .await?
+                else {
+                    tracing::info!(
+                        connection_id = %connection.id,
+                        generation = fence.generation,
+                        "catalog walk superseded before completion; skipping stale clear and removal reconciliation"
+                    );
+                    return Ok(CatalogPollOutcome {
+                        applied,
+                        superseded: true,
+                        ..CatalogPollOutcome::default()
+                    });
+                };
+                completed = true;
+                for product_id in missing {
+                    let observed = product_sync::observe_removed_fenced(
+                        &state.pool,
+                        walk_started,
+                        connection.id,
+                        &product_id,
+                        post_clear_generation,
+                    )
+                    .await?;
+                    if observed.superseded {
+                        tracing::info!(
+                            connection_id = %connection.id,
+                            provider_product_id = %product_id,
+                            expected_generation = post_clear_generation,
+                            "catalog walk superseded during removal reconciliation; yielding"
+                        );
+                        return Ok(CatalogPollOutcome {
+                            applied,
+                            superseded: true,
+                            ..CatalogPollOutcome::default()
+                        });
+                    }
+                }
+            } else {
+                let mut retry_missing: Vec<String> = Vec::new();
+                let mut remaining_from: Option<usize> = None;
+                let mut verify_error_delay: Option<(Duration, bool)> = None;
+                for (idx, product_id) in missing.iter().enumerate() {
+                    if !linked.contains(product_id) {
+                        continue;
+                    }
+                    let mut stock_fences = store::snapshot_product_stock_fences(
                         &state.pool,
                         connection.id,
                         &connection.seller_pubky,
+                        product_id,
                     )
                     .await?;
-                    if stock_fences.walk_generation != Some(post_clear_generation) {
+                    if stock_fences.walk_generation != Some(fence.generation) {
                         tracing::info!(
                             connection_id = %connection.id,
-                            expected_generation = post_clear_generation,
+                            expected_generation = fence.generation,
                             actual_generation = ?stock_fences.walk_generation,
                             "catalog walk superseded during missing-product verification; yielding"
                         );
@@ -1498,7 +1643,7 @@ async fn poll_connection_stock(
                     let read_seq = store::next_stock_observation_seq(&state.pool).await?;
                     match with_timeout(
                         runtime.settings.provider_timeout,
-                        provider.fetch_product(&context, &product_id),
+                        provider.fetch_product(&context, product_id),
                     )
                     .await
                     {
@@ -1517,14 +1662,48 @@ async fn poll_connection_stock(
                                 &live_product,
                             )
                             .await?;
+                            if item.superseded {
+                                tracing::info!(
+                                    connection_id = %connection.id,
+                                    provider_product_id = %product_id,
+                                    expected_generation = fence.generation,
+                                    "catalog walk superseded after fetch_product live observation; yielding"
+                                );
+                                return Ok(CatalogPollOutcome {
+                                    applied,
+                                    superseded: true,
+                                    ..CatalogPollOutcome::default()
+                                });
+                            }
                             applied += item.applied;
                             if item.needs_retry {
-                                verify_retry =
-                                    Some(runtime.settings.tick.min(super::config::MAX_RETRY_DELAY));
+                                retry_missing.push(product_id.clone());
                             }
                             continue;
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            let observed = product_sync::observe_removed_fenced(
+                                &state.pool,
+                                walk_started,
+                                connection.id,
+                                product_id,
+                                fence.generation,
+                            )
+                            .await?;
+                            if observed.superseded {
+                                tracing::info!(
+                                    connection_id = %connection.id,
+                                    provider_product_id = %product_id,
+                                    expected_generation = fence.generation,
+                                    "catalog walk superseded before committing removal; yielding"
+                                );
+                                return Ok(CatalogPollOutcome {
+                                    applied,
+                                    superseded: true,
+                                    ..CatalogPollOutcome::default()
+                                });
+                            }
+                        }
                         Err(ProviderError::Rejected { code, message }) => {
                             // Item-specific permanent rejection (e.g. a malformed
                             // or negative WooCommerce product ID): skip this
@@ -1539,53 +1718,143 @@ async fn poll_connection_stock(
                             );
                             continue;
                         }
-                        Err(ProviderError::Unauthorized) => {
-                            credentials_rejected(&state.pool, connection, state.clock.now())
-                                .await?;
-                            terminal_stop = true;
-                            verify_retry = None;
-                            break;
-                        }
-                        Err(ProviderError::RateLimited { retry_after }) => {
-                            tracing::warn!(
-                                connection_id = %connection.id,
-                                provider_product_id = %product_id,
-                                ?retry_after,
-                                "stopping missing-product verification after rate limit; leaving remaining candidates unremoved"
-                            );
-                            break;
-                        }
-                        Err(ProviderError::Unknown(message)) => {
+                        Err(ProviderError::Invalid(message)) => {
+                            // Permanent invalid-input or capability failure
+                            // where nothing was sent: skip without marking
+                            // removed and without persisting into
+                            // `pending_missing_product_ids` so verification
+                            // does not permanently livelock the remaining tail.
                             tracing::warn!(
                                 connection_id = %connection.id,
                                 provider_product_id = %product_id,
                                 message = %message,
-                                "stopping missing-product verification after transient provider error; leaving remaining candidates unremoved"
+                                "skipping missing-product verification for invalid product check; continuing remaining candidates"
                             );
+                            continue;
+                        }
+                        Err(ProviderError::Unauthorized) => {
+                            credentials_rejected(&state.pool, connection, state.clock.now())
+                                .await?;
+                            if store::retire_catalog_poll_state(&state.pool, connection.id, fence)
+                                .await?
+                                .is_none()
+                            {
+                                superseded = true;
+                            } else {
+                                terminal_stop = true;
+                            }
                             break;
                         }
-                        Err(error) => {
+                        Err(ProviderError::RateLimited { retry_after }) => {
+                            let delay = retry_after
+                                .unwrap_or_else(|| runtime.settings.backoff(1))
+                                .max(runtime.settings.tick)
+                                .min(super::config::MAX_RETRY_DELAY);
                             tracing::warn!(
                                 connection_id = %connection.id,
                                 provider_product_id = %product_id,
-                                error = %error,
-                                "stopping missing-product verification after single-product check failure; leaving remaining candidates unremoved"
+                                ?retry_after,
+                                "pausing missing-product verification after rate limit; retaining remaining candidates"
                             );
+                            remaining_from = Some(idx);
+                            verify_error_delay = Some((delay, true));
+                            break;
+                        }
+                        Err(ProviderError::Unknown(message)) => {
+                            let delay = runtime
+                                .settings
+                                .backoff(1)
+                                .max(runtime.settings.tick)
+                                .min(super::config::MAX_RETRY_DELAY);
+                            tracing::warn!(
+                                connection_id = %connection.id,
+                                provider_product_id = %product_id,
+                                message = %message,
+                                "pausing missing-product verification after transient provider error; retaining remaining candidates"
+                            );
+                            remaining_from = Some(idx);
+                            verify_error_delay = Some((delay, true));
                             break;
                         }
                     }
                 }
-                product_sync::observe_removed(
-                    &state.pool,
-                    walk_started,
-                    connection.id,
-                    &product_id,
-                )
-                .await?;
+                if !superseded && !terminal_stop {
+                    // Place the unprocessed tail FIRST and rotate retryable
+                    // stock-conflict items AFTER it so a repeating conflict on
+                    // a prefix item plus a quota boundary cannot starve later
+                    // missing products.
+                    let mut remaining: Vec<String> = Vec::new();
+                    let mut queued: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    if let Some(start_idx) = remaining_from {
+                        for id in &missing[start_idx..] {
+                            if queued.insert(id.as_str()) {
+                                remaining.push(id.clone());
+                            }
+                        }
+                    }
+                    for id in &retry_missing {
+                        if queued.insert(id.as_str()) {
+                            remaining.push(id.clone());
+                        }
+                    }
+                    if remaining.is_empty() {
+                        if store::complete_catalog_poll_state(
+                            &state.pool,
+                            connection.id,
+                            fence,
+                            state.clock.now(),
+                        )
+                        .await?
+                        .is_none()
+                        {
+                            tracing::info!(
+                                connection_id = %connection.id,
+                                generation = fence.generation,
+                                "catalog walk superseded before verification completion; preserving newer walk state"
+                            );
+                            superseded = true;
+                        } else {
+                            completed = true;
+                        }
+                    } else {
+                        let (delay, is_provider_backoff) = verify_error_delay.unwrap_or((
+                            runtime.settings.tick.min(super::config::MAX_RETRY_DELAY),
+                            false,
+                        ));
+                        let retry_at = after(state.clock.now(), delay);
+                        if store::save_catalog_poll_state(
+                            &state.pool,
+                            connection.id,
+                            fence,
+                            None,
+                            walk_started,
+                            &[],
+                            &remaining,
+                            retry_at,
+                            is_provider_backoff.then_some(retry_at),
+                        )
+                        .await?
+                        .is_none()
+                        {
+                            tracing::info!(
+                                connection_id = %connection.id,
+                                generation = fence.generation,
+                                "catalog walk superseded before saving remaining missing-product checks; preserving newer walk state"
+                            );
+                            superseded = true;
+                        } else {
+                            cursor_saved = true;
+                            verification_deferred = true;
+                            deferred_retry = Some(delay);
+                            provider_backoff = is_provider_backoff;
+                        }
+                    }
+                }
             }
         }
         CatalogWalkStop::Unauthorized | CatalogWalkStop::InvalidCursor => {
-            if store::clear_catalog_poll_state(&state.pool, connection.id, fence)
+            if store::retire_catalog_poll_state(&state.pool, connection.id, fence)
                 .await?
                 .is_none()
             {
@@ -1609,7 +1878,9 @@ async fn poll_connection_stock(
                     Some(next_page),
                     walk_started,
                     &seen_vec,
+                    &[],
                     state.clock.now(),
+                    None,
                 )
                 .await?
                 .is_none()
@@ -1636,7 +1907,9 @@ async fn poll_connection_stock(
                     Some(retry_page),
                     walk_started,
                     &seen_vec,
+                    &[],
                     after(state.clock.now(), delay),
+                    None,
                 )
                 .await?
                 .is_none()
@@ -1656,12 +1929,14 @@ async fn poll_connection_stock(
         }
         CatalogWalkStop::TransientError { retry_after } => {
             if let Some(next_page) = page.as_deref() {
-                // Defer continuation via `updated_at` so fast ticks do not
-                // storm the store while it is returning 5xx/429/timeouts.
+                // Defer continuation via `updated_at` and connection-level
+                // `catalog_retry_after` so fast ticks and periodic polls do
+                // not storm the store while it is returning 5xx/429/timeouts.
                 let delay = retry_after
                     .unwrap_or(runtime.settings.stock_poll_interval)
                     .max(runtime.settings.tick)
                     .min(super::config::MAX_RETRY_DELAY);
+                let retry_at = after(state.clock.now(), delay);
                 let seen_vec: Vec<String> = seen.into_iter().collect();
                 if store::save_catalog_poll_state(
                     &state.pool,
@@ -1670,7 +1945,9 @@ async fn poll_connection_stock(
                     Some(next_page),
                     walk_started,
                     &seen_vec,
-                    after(state.clock.now(), delay),
+                    &[],
+                    retry_at,
+                    Some(retry_at),
                 )
                 .await?
                 .is_none()
@@ -1685,14 +1962,28 @@ async fn poll_connection_stock(
                     cursor_saved = true;
                 }
             } else {
-                // First-page transient failure (429/5xx/timeout): preserve any
-                // pending stock refresh request and defer it cleanly (clamped
-                // to at least one tick so `Retry-After: 0` cannot spin).
+                // First-page transient failure (429/5xx/timeout): record the
+                // connection retry deadline under our walk fence so both
+                // no-cursor periodic polls and requested refreshes honor it
+                // (clamped to at least one tick so `Retry-After: 0` cannot spin).
                 let delay = retry_after
                     .unwrap_or_else(|| runtime.settings.backoff(1))
                     .max(runtime.settings.tick)
                     .min(super::config::MAX_RETRY_DELAY);
-                deferred_retry = Some(delay);
+                let retry_at = after(state.clock.now(), delay);
+                if !store::record_catalog_retry_after(&state.pool, connection.id, fence, retry_at)
+                    .await?
+                {
+                    tracing::info!(
+                        connection_id = %connection.id,
+                        generation = fence.generation,
+                        "catalog walk superseded before first-page retry deferral; preserving newer walk state"
+                    );
+                    superseded = true;
+                } else {
+                    deferred_retry = Some(delay);
+                    provider_backoff = true;
+                }
             }
         }
     }
@@ -1701,9 +1992,11 @@ async fn poll_connection_stock(
         superseded,
         completed,
         cursor_saved,
+        verification_deferred,
+        deferred_by_backoff: false,
         terminal_stop,
         retry_after: deferred_retry,
-        verify_retry,
+        provider_backoff,
     })
 }
 
