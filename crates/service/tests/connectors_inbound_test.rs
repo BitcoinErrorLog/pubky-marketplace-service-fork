@@ -40,7 +40,7 @@ async fn shop_with_settings(
     let connection = connect_shop(&app, &seller, SHOP).await;
     let order = create_paid_order(&app, &seller, &buyer).await;
     map_listing(&app, &seller, connection, "boots_01", "prod-1", "var-1").await;
-    worker::run_pass(&app.state).await.expect("pass");
+    settled_pass(&app).await;
     assert_eq!(push_state(&app.pool, &order.order_id).await.0, "created");
     Shop {
         app,

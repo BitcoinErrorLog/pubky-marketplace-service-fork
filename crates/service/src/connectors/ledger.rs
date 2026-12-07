@@ -925,91 +925,159 @@ pub async fn claim_due_actions(
     }
     let lease_until = super::config::after(now, lease);
     let mut tx = pool.begin().await?;
-    let candidates: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id, push_id FROM ( \
-             SELECT DISTINCT ON (a.push_id) a.id, a.push_id, a.next_attempt_at \
-             FROM connector_order_actions a \
-             JOIN connector_order_push p ON p.id = a.push_id \
-             WHERE p.state = 'created' AND p.provider = ANY($2) \
-               AND ((a.state = 'pending' AND a.next_attempt_at <= $1) \
-                    OR (a.state = 'sending' AND a.lease_until <= $1)) \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM connector_order_actions o \
-                   WHERE o.push_id = a.push_id AND o.state = 'sending' \
-                     AND o.lease_until > $1 \
-               ) \
-             ORDER BY a.push_id, a.next_attempt_at, a.id \
-         ) distinct_pushes \
-         ORDER BY next_attempt_at, id \
-         LIMIT $3",
-    )
-    .bind(now)
-    .bind(providers)
-    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut claimed = Vec::with_capacity(candidates.len());
-    for (action_id, push_id) in candidates {
-        // Lock push then action in deterministic order and re-verify no
-        // sibling action for this push started concurrently.
-        let push: Option<PushRow> = sqlx::query_as(&format!(
-            "SELECT {PUSH_COLUMNS} FROM connector_order_push \
-             WHERE id = $1 AND state = 'created' FOR NO KEY UPDATE SKIP LOCKED"
-        ))
-        .bind(push_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(push) = push else {
-            continue;
-        };
-        let in_flight: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM connector_order_actions o \
-             WHERE o.push_id = $1 AND o.id <> $2 AND o.state = 'sending' AND o.lease_until > $3)",
+    let mut claimed = Vec::with_capacity(limit);
+    let mut seen_pushes: Vec<Uuid> = Vec::new();
+    while claimed.len() < limit {
+        // Fetch a window of distinct candidate pushes larger than `limit` so
+        // skipping a locked push or locked pending action (e.g. a concurrent
+        // refund reversal) still advances to other stores' ready orders in the
+        // same call.
+        let batch_fetch = i64::try_from((limit - claimed.len()).max(8)).unwrap_or(8);
+        let candidates: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT id, push_id FROM ( \
+                 SELECT DISTINCT ON (a.push_id) a.id, a.push_id, a.next_attempt_at \
+                 FROM connector_order_actions a \
+                 JOIN connector_order_push p ON p.id = a.push_id \
+                 WHERE p.state = 'created' AND p.provider = ANY($2) \
+                   AND NOT (a.push_id = ANY($3)) \
+                   AND ((a.state = 'pending' AND a.next_attempt_at <= $1) \
+                        OR (a.state = 'sending' AND a.lease_until <= $1)) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM connector_order_actions o \
+                       WHERE o.push_id = a.push_id AND o.state = 'sending' \
+                         AND o.lease_until > $1 \
+                   ) \
+                 ORDER BY a.push_id, a.next_attempt_at, a.id \
+             ) distinct_pushes \
+             ORDER BY next_attempt_at, id \
+             LIMIT $4",
         )
-        .bind(push_id)
-        .bind(action_id)
         .bind(now)
-        .fetch_one(&mut *tx)
+        .bind(providers)
+        .bind(&seen_pushes)
+        .bind(batch_fetch)
+        .fetch_all(&mut *tx)
         .await?;
-        if in_flight {
-            continue;
+        if candidates.is_empty() {
+            break;
         }
-        let action: Option<ActionRow> = sqlx::query_as(&format!(
-            "UPDATE connector_order_actions a \
-             SET state = 'sending', \
-                 claim_generation = a.claim_generation + 1, \
-                 attempts = CASE \
-                     WHEN a.state = 'sending' \
-                          AND a.lease_until IS NOT NULL \
-                          AND a.lease_until <= $3 \
-                          AND a.claim_generation > 0 \
-                          AND a.unstarted_claim_attempts = a.attempts \
-                     THEN a.attempts \
-                     ELSE a.attempts + 1 \
-                 END, \
-                 unstarted_claim_attempts = CASE \
-                     WHEN a.state = 'sending' \
-                          AND a.lease_until IS NOT NULL \
-                          AND a.lease_until <= $3 \
-                          AND a.claim_generation > 0 \
-                          AND a.unstarted_claim_attempts = a.attempts \
-                     THEN a.attempts \
-                     ELSE a.attempts + 1 \
-                 END, \
-                 lease_until = $2, updated_at = $3 \
-             WHERE a.id = $1 \
-               AND ((a.state = 'pending' AND a.next_attempt_at <= $3) \
-                    OR (a.state = 'sending' AND a.lease_until <= $3)) \
-             RETURNING {}",
-            prefixed(ACTION_COLUMNS, "a")
-        ))
-        .bind(action_id)
-        .bind(lease_until)
-        .bind(now)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(action) = action {
-            claimed.push((action, push));
+        for (action_id, push_id) in candidates {
+            seen_pushes.push(push_id);
+            if claimed.len() >= limit {
+                break;
+            }
+            // Wrap each candidate attempt in a savepoint so if the push is free
+            // but the candidate action is locked (e.g. held by a concurrent
+            // refund reversal), rolling back the savepoint releases the push
+            // lock immediately and moves on to the next eligible order with
+            // zero blocking and zero deadlock.
+            sqlx::query("SAVEPOINT claim_action_try")
+                .execute(&mut *tx)
+                .await?;
+            // Lock push then action nonblocking (`SKIP LOCKED`), preserving
+            // the push -> action order of quarantine/retry/cancel/refund
+            // writers while never waiting on a busy push or action.
+            let push: Option<PushRow> = sqlx::query_as(&format!(
+                "SELECT {PUSH_COLUMNS} FROM connector_order_push \
+                 WHERE id = $1 AND state = 'created' FOR NO KEY UPDATE SKIP LOCKED"
+            ))
+            .bind(push_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(push) = push else {
+                sqlx::query("ROLLBACK TO SAVEPOINT claim_action_try")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("RELEASE SAVEPOINT claim_action_try")
+                    .execute(&mut *tx)
+                    .await?;
+                continue;
+            };
+            let locked_action: Option<Uuid> = sqlx::query_scalar(
+                "SELECT a.id FROM connector_order_actions a \
+                 WHERE a.id = $1 \
+                   AND ((a.state = 'pending' AND a.next_attempt_at <= $2) \
+                        OR (a.state = 'sending' AND a.lease_until <= $2)) \
+                 FOR NO KEY UPDATE SKIP LOCKED",
+            )
+            .bind(action_id)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if locked_action.is_none() {
+                sqlx::query("ROLLBACK TO SAVEPOINT claim_action_try")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("RELEASE SAVEPOINT claim_action_try")
+                    .execute(&mut *tx)
+                    .await?;
+                continue;
+            }
+            let in_flight: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM connector_order_actions o \
+                 WHERE o.push_id = $1 AND o.id <> $2 AND o.state = 'sending' AND o.lease_until > $3)",
+            )
+            .bind(push_id)
+            .bind(action_id)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            if in_flight {
+                sqlx::query("ROLLBACK TO SAVEPOINT claim_action_try")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("RELEASE SAVEPOINT claim_action_try")
+                    .execute(&mut *tx)
+                    .await?;
+                continue;
+            }
+            let action: Option<ActionRow> = sqlx::query_as(&format!(
+                "UPDATE connector_order_actions a \
+                 SET state = 'sending', \
+                     claim_generation = a.claim_generation + 1, \
+                     attempts = CASE \
+                         WHEN a.state = 'sending' \
+                              AND a.lease_until IS NOT NULL \
+                              AND a.lease_until <= $3 \
+                              AND a.claim_generation > 0 \
+                              AND a.unstarted_claim_attempts = a.attempts \
+                         THEN a.attempts \
+                         ELSE a.attempts + 1 \
+                     END, \
+                     unstarted_claim_attempts = CASE \
+                         WHEN a.state = 'sending' \
+                              AND a.lease_until IS NOT NULL \
+                              AND a.lease_until <= $3 \
+                              AND a.claim_generation > 0 \
+                              AND a.unstarted_claim_attempts = a.attempts \
+                         THEN a.attempts \
+                         ELSE a.attempts + 1 \
+                     END, \
+                     lease_until = $2, updated_at = $3 \
+                 WHERE a.id = $1 \
+                   AND ((a.state = 'pending' AND a.next_attempt_at <= $3) \
+                        OR (a.state = 'sending' AND a.lease_until <= $3)) \
+                 RETURNING {}",
+                prefixed(ACTION_COLUMNS, "a")
+            ))
+            .bind(action_id)
+            .bind(lease_until)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(action) = action {
+                sqlx::query("RELEASE SAVEPOINT claim_action_try")
+                    .execute(&mut *tx)
+                    .await?;
+                claimed.push((action, push));
+            } else {
+                sqlx::query("ROLLBACK TO SAVEPOINT claim_action_try")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("RELEASE SAVEPOINT claim_action_try")
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
     }
     tx.commit().await?;

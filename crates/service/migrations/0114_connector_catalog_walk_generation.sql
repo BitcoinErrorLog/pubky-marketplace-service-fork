@@ -20,7 +20,8 @@ BEGIN;
 SET LOCAL lock_timeout = '10s';
 ALTER TABLE connector_connections
     ADD COLUMN IF NOT EXISTS catalog_walk_generation BIGINT NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS catalog_walk_refresh_prepared_at TIMESTAMPTZ;
+    ADD COLUMN IF NOT EXISTS catalog_walk_refresh_prepared_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS catalog_retry_after TIMESTAMPTZ;
 COMMIT;
 
 -- Transaction 2 (`connector_variant_map` only)
@@ -40,7 +41,8 @@ BEGIN;
 SET LOCAL lock_timeout = '10s';
 ALTER TABLE connector_catalog_poll_state
     ADD COLUMN IF NOT EXISTS walk_generation BIGINT NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS walk_token UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000';
+    ADD COLUMN IF NOT EXISTS walk_token UUID NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+    ADD COLUMN IF NOT EXISTS pending_missing_product_ids TEXT[] NOT NULL DEFAULT '{}';
 COMMIT;
 
 -- Transaction 4 (Scratch-DB legacy trigger cleanup ONLY if present in

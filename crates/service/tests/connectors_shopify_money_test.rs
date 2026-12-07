@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use common::connector_provider::{
     api, as_json, map_listing, push_state, query_param, raw, rebuild, save_credentials,
-    start_connect, test_keys, test_settings,
+    settled_consume, settled_pass, start_connect, test_keys, test_settings,
 };
 use common::shopify_fake::{FakeShopify, Fault, GOOD_CODE};
 use common::{create_paid_order, execute, new_actor, order_command, TestActor, TestApp};
@@ -146,7 +146,7 @@ async fn shop_with(
     if let Some(prepare) = prepare {
         prepare(&fake);
     }
-    worker::run_pass(&app.state).await.expect("pass");
+    settled_pass(&app).await;
     if expect_created {
         assert_eq!(push_state(&app.pool, &order.order_id).await.0, "created");
     }
@@ -230,7 +230,7 @@ impl Shop {
     }
 
     async fn pass(&self) {
-        worker::run_pass(&self.app.state).await.expect("pass");
+        settled_pass(&self.app).await;
     }
 
     async fn inbound(&self) {
@@ -505,7 +505,7 @@ async fn an_echo_that_arrives_while_the_mirror_is_still_running_waits_for_it(poo
             release: release.clone(),
         }],
     );
-    worker::consume_events(&s.app.state).await.expect("consume");
+    settled_consume(&s.app).await;
     let worker_state = s.app.state.clone();
     let running = tokio::spawn(async move { worker::drive_actions(&worker_state, 10).await });
     entered.notified().await;
@@ -738,7 +738,7 @@ async fn a_refund_reversed_before_it_is_consumed_mirrors_nothing(pool: PgPool) {
 async fn two_refund_mirrors_of_one_order_never_run_at_the_same_time(pool: PgPool) {
     let mut s = pushed(pool).await;
     s.record_refund(5_000).await;
-    worker::consume_events(&s.app.state).await.expect("consume");
+    settled_consume(&s.app).await;
     s.queue_cumulative_refund("second-record", s.total_minor)
         .await;
     let entered = Arc::new(Notify::new());
@@ -801,7 +801,7 @@ async fn two_refund_mirrors_of_one_order_never_run_at_the_same_time(pool: PgPool
 async fn concurrent_claims_of_one_pushs_actions_hand_out_one_at_a_time(pool: PgPool) {
     let mut s = pushed(pool).await;
     s.record_refund(5_000).await;
-    worker::consume_events(&s.app.state).await.expect("consume");
+    settled_consume(&s.app).await;
     let providers = vec!["shopify".to_string()];
     for round in 0..12 {
         s.queue_cumulative_refund(&format!("round-{round}"), 5_000 + round)
@@ -849,7 +849,7 @@ async fn concurrent_claims_of_one_pushs_actions_hand_out_one_at_a_time(pool: PgP
 async fn a_claim_that_is_still_open_on_a_push_makes_a_second_worker_move_on(pool: PgPool) {
     let mut s = pushed(pool).await;
     s.record_refund(5_000).await;
-    worker::consume_events(&s.app.state).await.expect("consume");
+    settled_consume(&s.app).await;
     s.queue_cumulative_refund("second-record", s.total_minor)
         .await;
     let providers = vec!["shopify".to_string()];
@@ -1418,7 +1418,7 @@ async fn an_order_found_by_the_lookup_gets_the_same_total_check(pool: PgPool) {
 async fn a_free_push_is_claimed_however_many_actions_a_busy_push_has_queued_first(pool: PgPool) {
     let mut s = pushed(pool).await;
     s.record_refund(5_000).await;
-    worker::consume_events(&s.app.state).await.expect("consume");
+    settled_consume(&s.app).await;
     let now = s.app.clock.now();
     // Push A has one action in flight (live lease) and many more due ahead of
     // anything on push B.

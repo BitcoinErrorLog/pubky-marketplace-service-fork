@@ -311,7 +311,8 @@ pub async fn complete_connect(
     let claimed = sqlx::query_as::<_, ConnectionRow>(&format!(
         "UPDATE connector_connections SET status = $5, connect_state_hash = NULL, \
          state_expires_at = NULL, connect_expires_at = NULL, scopes = $3, missing_scopes = $6, \
-         connected_at = $4, last_error = NULL, last_error_at = NULL, updated_at = $4 \
+         connected_at = $4, last_error = NULL, last_error_at = NULL, catalog_retry_after = NULL, \
+         updated_at = $4 \
          WHERE id = $1 AND status IN ('draft', 'needs_attention', 'error') \
            AND connect_state_hash = $2 AND (status <> 'draft' OR connect_expires_at > $4) \
          RETURNING {CONNECTION_COLUMNS}"
@@ -789,7 +790,7 @@ pub async fn disconnect(
         "UPDATE connector_connections SET status = 'disconnected', connect_state_hash = NULL, \
          state_expires_at = NULL, connect_expires_at = NULL, \
          catalog_walk_generation = catalog_walk_generation + 1, \
-         catalog_walk_refresh_prepared_at = NULL, updated_at = $2 \
+         catalog_walk_refresh_prepared_at = NULL, catalog_retry_after = NULL, updated_at = $2 \
          WHERE id = $1 AND status <> 'disconnected'",
     )
     .bind(id)
@@ -1140,7 +1141,9 @@ pub async fn stock_refresh_due(
 ) -> Result<Vec<(ConnectionRow, DateTime<Utc>)>, sqlx::Error> {
     let rows: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
         "SELECT c.id, c.stock_refresh_requested_at FROM connector_connections c \
-         WHERE c.stock_refresh_requested_at <= $1 AND c.status IN ('connected', 'needs_attention') \
+         WHERE c.stock_refresh_requested_at <= $1 \
+           AND (c.catalog_retry_after IS NULL OR c.catalog_retry_after <= $1) \
+           AND c.status IN ('connected', 'needs_attention') \
            AND EXISTS (SELECT 1 FROM connector_variant_map m WHERE m.connection_id = c.id) \
          ORDER BY c.stock_refresh_requested_at, c.id",
     )
@@ -1157,16 +1160,19 @@ pub async fn stock_refresh_due(
 }
 
 /// Defers a connection's requested stock refresh to `retry_at` after a
-/// transient first-page catalog failure without clearing the request or
-/// overwriting any newer mapping-save refresh, keeping
+/// transient catalog or missing-product verification failure without clearing
+/// the request or overwriting any newer mapping-save refresh, keeping
 /// `catalog_walk_refresh_prepared_at` aligned so the retry shares the same
-/// walk generation fence.
+/// walk generation fence. When `record_catalog_backoff` is true, also updates
+/// `catalog_retry_after` monotonically so no-cursor periodic polls and
+/// concurrent refreshes honor the provider's retry deadline.
 pub async fn defer_stock_refresh(
     pool: &PgPool,
     connection_id: Uuid,
     requested_at: DateTime<Utc>,
     retry_at: DateTime<Utc>,
     expected_generation: i64,
+    record_catalog_backoff: bool,
 ) -> Result<bool, sqlx::Error> {
     let updated = sqlx::query(
         "UPDATE connector_connections \
@@ -1174,6 +1180,10 @@ pub async fn defer_stock_refresh(
              catalog_walk_refresh_prepared_at = CASE \
                  WHEN catalog_walk_refresh_prepared_at = $2 THEN $3 \
                  ELSE catalog_walk_refresh_prepared_at \
+             END, \
+             catalog_retry_after = CASE \
+                 WHEN $5 THEN GREATEST(COALESCE(catalog_retry_after, $3), $3) \
+                 ELSE catalog_retry_after \
              END \
          WHERE id = $1 \
            AND stock_refresh_requested_at = $2 \
@@ -1183,10 +1193,84 @@ pub async fn defer_stock_refresh(
     .bind(requested_at)
     .bind(retry_at)
     .bind(expected_generation)
+    .bind(record_catalog_backoff)
     .execute(pool)
     .await?
     .rows_affected();
     Ok(updated == 1)
+}
+
+/// Persists a provider-imposed catalog retry deadline (`catalog_retry_after`)
+/// monotonically on `connector_connections` only while `fence` still owns the
+/// connection's current walk generation and cursor state, so a stale replica
+/// cannot defer a newer walk while live no-cursor periodic polls and refreshes
+/// both respect page-1 429/5xx backoffs.
+pub async fn record_catalog_retry_after(
+    pool: &PgPool,
+    connection_id: Uuid,
+    fence: CatalogWalkFence,
+    retry_at: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let current_gen: Option<i64> = sqlx::query_scalar(
+        "SELECT catalog_walk_generation FROM connector_connections WHERE id = $1 FOR UPDATE",
+    )
+    .bind(connection_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if current_gen != Some(fence.generation) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    match fence.token {
+        Some(expected_token) => {
+            let matches_token: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM connector_catalog_poll_state \
+                     WHERE connection_id = $1 \
+                       AND walk_generation = $2 \
+                       AND walk_token = $3 \
+                 )",
+            )
+            .bind(connection_id)
+            .bind(fence.generation)
+            .bind(expected_token)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !matches_token {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
+        None => {
+            let active_in_generation: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM connector_catalog_poll_state \
+                     WHERE connection_id = $1 AND walk_generation = $2 \
+                 )",
+            )
+            .bind(connection_id)
+            .bind(fence.generation)
+            .fetch_one(&mut *tx)
+            .await?;
+            if active_in_generation {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
+    }
+    sqlx::query(
+        "UPDATE connector_connections \
+         SET catalog_retry_after = GREATEST(COALESCE(catalog_retry_after, $2), $2) \
+         WHERE id = $1 AND catalog_walk_generation = $3",
+    )
+    .bind(connection_id)
+    .bind(retry_at)
+    .bind(fence.generation)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Schedules a deferred page-1 catalog stock retry (for example after a
@@ -1243,24 +1327,32 @@ pub async fn replace_stock_refresh_with_retry(
     Ok(())
 }
 
-/// Clears a connection's stock refresh request, unless a newer one arrived
-/// while the refresh ran.
+/// Clears a connection's stock refresh request only when both `requested_at`
+/// and `expected_generation` still match, preventing a completed or superseded
+/// refresh from clearing a newer mapping-save refresh stamped at the exact same
+/// timestamp (`catalog_walk_generation` ABA). Returns `true` when the row was
+/// cleared.
 pub async fn clear_stock_refresh(
     pool: &PgPool,
     connection_id: Uuid,
     requested_at: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    expected_generation: i64,
+) -> Result<bool, sqlx::Error> {
+    let cleared = sqlx::query(
         "UPDATE connector_connections \
          SET stock_refresh_requested_at = NULL, \
              catalog_walk_refresh_prepared_at = NULL \
-         WHERE id = $1 AND stock_refresh_requested_at = $2",
+         WHERE id = $1 \
+           AND stock_refresh_requested_at = $2 \
+           AND catalog_walk_generation = $3",
     )
     .bind(connection_id)
     .bind(requested_at)
+    .bind(expected_generation)
     .execute(pool)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected();
+    Ok(cleared == 1)
 }
 
 pub async fn selected_products(
@@ -1411,31 +1503,7 @@ pub async fn next_stock_observation_seq(pool: &PgPool) -> Result<i64, sqlx::Erro
         .await
 }
 
-pub async fn snapshot_connection_stock_fences(
-    pool: &PgPool,
-    connection_id: Uuid,
-    seller_pubky: &str,
-) -> Result<ConnectionStockFences, sqlx::Error> {
-    let rows: Vec<StockFenceSnapshotRow> = sqlx::query_as(
-        "SELECT c.catalog_walk_generation, \
-                m.id AS mapping_id, \
-                m.provider_product_id, \
-                m.provider_variant_id, \
-                m.listing_id, \
-                m.variant_id, \
-                m.stock_epoch, \
-                m.webhook_revision_bumps, \
-                l.server_revision \
-         FROM connector_connections c \
-         LEFT JOIN connector_variant_map m ON m.connection_id = c.id \
-         LEFT JOIN listings l \
-           ON l.seller_pubky = $2 AND l.listing_id = m.listing_id AND l.deleted_at IS NULL \
-         WHERE c.id = $1 AND c.status IN ('connected', 'needs_attention')",
-    )
-    .bind(connection_id)
-    .bind(seller_pubky)
-    .fetch_all(pool)
-    .await?;
+fn build_stock_fences(rows: Vec<StockFenceSnapshotRow>) -> ConnectionStockFences {
     let mut fences = ConnectionStockFences::default();
     for row in rows {
         fences.walk_generation = Some(row.catalog_walk_generation);
@@ -1473,7 +1541,70 @@ pub async fn snapshot_connection_stock_fences(
             );
         }
     }
-    Ok(fences)
+    fences
+}
+
+pub async fn snapshot_connection_stock_fences(
+    pool: &PgPool,
+    connection_id: Uuid,
+    seller_pubky: &str,
+) -> Result<ConnectionStockFences, sqlx::Error> {
+    let rows: Vec<StockFenceSnapshotRow> = sqlx::query_as(
+        "SELECT c.catalog_walk_generation, \
+                m.id AS mapping_id, \
+                m.provider_product_id, \
+                m.provider_variant_id, \
+                m.listing_id, \
+                m.variant_id, \
+                m.stock_epoch, \
+                m.webhook_revision_bumps, \
+                l.server_revision \
+         FROM connector_connections c \
+         LEFT JOIN connector_variant_map m ON m.connection_id = c.id \
+         LEFT JOIN listings l \
+           ON l.seller_pubky = $2 AND l.listing_id = m.listing_id AND l.deleted_at IS NULL \
+         WHERE c.id = $1 AND c.status IN ('connected', 'needs_attention')",
+    )
+    .bind(connection_id)
+    .bind(seller_pubky)
+    .fetch_all(pool)
+    .await?;
+    Ok(build_stock_fences(rows))
+}
+
+/// Product-scoped pre-read stock fence snapshot for single-product verification
+/// during missing-product reconciliation: reads the connection's authoritative
+/// `catalog_walk_generation` plus ONLY the mappings and listing revisions for
+/// `provider_product_id` via `connector_variant_map_provider_side`.
+pub async fn snapshot_product_stock_fences(
+    pool: &PgPool,
+    connection_id: Uuid,
+    seller_pubky: &str,
+    provider_product_id: &str,
+) -> Result<ConnectionStockFences, sqlx::Error> {
+    let rows: Vec<StockFenceSnapshotRow> = sqlx::query_as(
+        "SELECT c.catalog_walk_generation, \
+                m.id AS mapping_id, \
+                m.provider_product_id, \
+                m.provider_variant_id, \
+                m.listing_id, \
+                m.variant_id, \
+                m.stock_epoch, \
+                m.webhook_revision_bumps, \
+                l.server_revision \
+         FROM connector_connections c \
+         LEFT JOIN connector_variant_map m \
+           ON m.connection_id = c.id AND m.provider_product_id = $3 \
+         LEFT JOIN listings l \
+           ON l.seller_pubky = $2 AND l.listing_id = m.listing_id AND l.deleted_at IS NULL \
+         WHERE c.id = $1 AND c.status IN ('connected', 'needs_attention')",
+    )
+    .bind(connection_id)
+    .bind(seller_pubky)
+    .bind(provider_product_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(build_stock_fences(rows))
 }
 
 /// A live `connector_variant_map` row together with its exact UUID primary key
@@ -1714,6 +1845,7 @@ pub struct CatalogPollState {
     pub next_page: Option<String>,
     pub walk_started_at: DateTime<Utc>,
     pub seen_product_ids: Vec<String>,
+    pub pending_missing_product_ids: Vec<String>,
     pub updated_at: DateTime<Utc>,
     pub walk_generation: i64,
     pub walk_token: Uuid,
@@ -1722,29 +1854,38 @@ pub struct CatalogPollState {
 #[derive(Debug, Clone)]
 pub struct CatalogWalkSnapshot {
     pub generation: i64,
+    pub stock_refresh_requested_at: Option<DateTime<Utc>>,
+    pub catalog_retry_after: Option<DateTime<Utc>>,
     pub state: Option<CatalogPollState>,
 }
 
 #[derive(sqlx::FromRow)]
 struct CatalogWalkSnapshotRow {
     catalog_walk_generation: i64,
+    stock_refresh_requested_at: Option<DateTime<Utc>>,
+    catalog_retry_after: Option<DateTime<Utc>>,
     next_page: Option<String>,
     walk_started_at: Option<DateTime<Utc>>,
     seen_product_ids: Option<Vec<String>>,
+    pending_missing_product_ids: Option<Vec<String>>,
     updated_at: Option<DateTime<Utc>>,
     walk_generation: Option<i64>,
     walk_token: Option<Uuid>,
 }
 
-/// Loads the connection's authoritative `catalog_walk_generation` alongside
-/// any matching-generation cursor row in `connector_catalog_poll_state`.
+/// Loads the connection's authoritative `catalog_walk_generation` and stored
+/// retry deadlines alongside any matching-generation cursor or pending
+/// missing-product verification row in `connector_catalog_poll_state`.
 pub async fn load_catalog_poll_state(
     pool: &PgPool,
     connection_id: Uuid,
 ) -> Result<Option<CatalogWalkSnapshot>, sqlx::Error> {
     let row: Option<CatalogWalkSnapshotRow> = sqlx::query_as(
         "SELECT c.catalog_walk_generation, \
-                s.next_page, s.walk_started_at, s.seen_product_ids, s.updated_at, \
+                c.stock_refresh_requested_at, \
+                c.catalog_retry_after, \
+                s.next_page, s.walk_started_at, s.seen_product_ids, \
+                s.pending_missing_product_ids, s.updated_at, \
                 s.walk_generation, s.walk_token \
          FROM connector_connections c \
          LEFT JOIN connector_catalog_poll_state s ON s.connection_id = c.id \
@@ -1757,6 +1898,7 @@ pub async fn load_catalog_poll_state(
         let state = match (
             row.walk_started_at,
             row.seen_product_ids,
+            row.pending_missing_product_ids,
             row.updated_at,
             row.walk_generation,
             row.walk_token,
@@ -1764,6 +1906,7 @@ pub async fn load_catalog_poll_state(
             (
                 Some(walk_started_at),
                 Some(seen_product_ids),
+                Some(pending_missing_product_ids),
                 Some(updated_at),
                 Some(walk_generation),
                 Some(walk_token),
@@ -1771,6 +1914,7 @@ pub async fn load_catalog_poll_state(
                 next_page: row.next_page,
                 walk_started_at,
                 seen_product_ids,
+                pending_missing_product_ids,
                 updated_at,
                 walk_generation,
                 walk_token,
@@ -1779,16 +1923,21 @@ pub async fn load_catalog_poll_state(
         };
         CatalogWalkSnapshot {
             generation: row.catalog_walk_generation,
+            stock_refresh_requested_at: row.stock_refresh_requested_at,
+            catalog_retry_after: row.catalog_retry_after,
             state,
         }
     }))
 }
 
-/// Persists catalog cursor progress only when the connection is still at
-/// `fence.generation` and `connector_catalog_poll_state` matches `fence.token`
-/// (`None` requires no existing row in this generation; `Some(tok)` requires
-/// that exact token). Rotates `walk_token` on every save and returns the new
-/// token, or `None` when another replica or mapping refresh superseded this walk.
+/// Persists catalog cursor or pending missing-product verification progress
+/// only when the connection is still at `fence.generation` and
+/// `connector_catalog_poll_state` matches `fence.token` (`None` requires no
+/// existing row in this generation; `Some(tok)` requires that exact token).
+/// Rotates `walk_token` on every save, optionally advances
+/// `connector_connections.catalog_retry_after` monotonically in the same
+/// fenced transaction, and returns the new token or `None` when superseded.
+#[allow(clippy::too_many_arguments)]
 pub async fn save_catalog_poll_state(
     pool: &PgPool,
     connection_id: Uuid,
@@ -1796,7 +1945,9 @@ pub async fn save_catalog_poll_state(
     next_page: Option<&str>,
     walk_started_at: DateTime<Utc>,
     seen_product_ids: &[String],
+    pending_missing_product_ids: &[String],
     updated_at: DateTime<Utc>,
+    catalog_retry_after: Option<DateTime<Utc>>,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let current_gen: Option<i64> = sqlx::query_scalar(
@@ -1822,15 +1973,16 @@ pub async fn save_catalog_poll_state(
             .await?;
             sqlx::query(
                 "INSERT INTO connector_catalog_poll_state \
-                 (connection_id, next_page, walk_started_at, seen_product_ids, updated_at, \
-                  walk_generation, walk_token) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 (connection_id, next_page, walk_started_at, seen_product_ids, \
+                  pending_missing_product_ids, updated_at, walk_generation, walk_token) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
                  ON CONFLICT (connection_id) DO NOTHING",
             )
             .bind(connection_id)
             .bind(next_page)
             .bind(walk_started_at)
             .bind(seen_product_ids)
+            .bind(pending_missing_product_ids)
             .bind(updated_at)
             .bind(fence.generation)
             .bind(new_token)
@@ -1843,16 +1995,18 @@ pub async fn save_catalog_poll_state(
              SET next_page = $2, \
                  walk_started_at = $3, \
                  seen_product_ids = $4, \
-                 updated_at = $5, \
-                 walk_token = $6 \
+                 pending_missing_product_ids = $5, \
+                 updated_at = $6, \
+                 walk_token = $7 \
              WHERE connection_id = $1 \
-               AND walk_generation = $7 \
-               AND walk_token = $8",
+               AND walk_generation = $8 \
+               AND walk_token = $9",
         )
         .bind(connection_id)
         .bind(next_page)
         .bind(walk_started_at)
         .bind(seen_product_ids)
+        .bind(pending_missing_product_ids)
         .bind(updated_at)
         .bind(new_token)
         .bind(fence.generation)
@@ -1862,6 +2016,18 @@ pub async fn save_catalog_poll_state(
         .rows_affected(),
     };
     if affected == 1 {
+        if let Some(retry_at) = catalog_retry_after {
+            sqlx::query(
+                "UPDATE connector_connections \
+                 SET catalog_retry_after = GREATEST(COALESCE(catalog_retry_after, $2), $2) \
+                 WHERE id = $1 AND catalog_walk_generation = $3",
+            )
+            .bind(connection_id)
+            .bind(retry_at)
+            .bind(fence.generation)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(Some(new_token))
     } else {
@@ -1870,14 +2036,12 @@ pub async fn save_catalog_poll_state(
     }
 }
 
-/// Clears catalog poll state and advances `catalog_walk_generation` strictly
-/// when the connection still matches `fence`. Returns the new generation on
-/// success, or `None` when another replica or mapping refresh already advanced
-/// or replaced the walk.
-pub async fn clear_catalog_poll_state(
+async fn finish_catalog_poll_state(
     pool: &PgPool,
     connection_id: Uuid,
     fence: CatalogWalkFence,
+    clear_prepared_refresh: bool,
+    clear_retry_before: Option<DateTime<Utc>>,
 ) -> Result<Option<i64>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let current_gen: Option<i64> = sqlx::query_scalar(
@@ -1936,16 +2100,72 @@ pub async fn clear_catalog_poll_state(
     }
     let next_gen: i64 = sqlx::query_scalar(
         "UPDATE connector_connections \
-         SET catalog_walk_generation = catalog_walk_generation + 1 \
+         SET catalog_walk_generation = catalog_walk_generation + 1, \
+             stock_refresh_requested_at = CASE \
+                 WHEN $3 \
+                      AND catalog_walk_refresh_prepared_at IS NOT NULL \
+                      AND stock_refresh_requested_at = catalog_walk_refresh_prepared_at \
+                 THEN NULL \
+                 ELSE stock_refresh_requested_at \
+             END, \
+             catalog_walk_refresh_prepared_at = CASE \
+                 WHEN $3 \
+                      AND catalog_walk_refresh_prepared_at IS NOT NULL \
+                      AND stock_refresh_requested_at = catalog_walk_refresh_prepared_at \
+                 THEN NULL \
+                 ELSE catalog_walk_refresh_prepared_at \
+             END, \
+             catalog_retry_after = CASE \
+                 WHEN $4::timestamptz IS NOT NULL AND catalog_retry_after <= $4 THEN NULL \
+                 ELSE catalog_retry_after \
+             END \
          WHERE id = $1 AND catalog_walk_generation = $2 \
          RETURNING catalog_walk_generation",
     )
     .bind(connection_id)
     .bind(fence.generation)
+    .bind(clear_prepared_refresh)
+    .bind(clear_retry_before)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(Some(next_gen))
+}
+
+/// Clears expired catalog poll state and advances `catalog_walk_generation`
+/// strictly when the connection still matches `fence`, without clearing any
+/// pending refresh request.
+pub async fn clear_catalog_poll_state(
+    pool: &PgPool,
+    connection_id: Uuid,
+    fence: CatalogWalkFence,
+) -> Result<Option<i64>, sqlx::Error> {
+    finish_catalog_poll_state(pool, connection_id, fence, false, None).await
+}
+
+/// Retires catalog poll state on a terminal failure (`Unauthorized`,
+/// `InvalidCursor`, or unreadable credentials) strictly under `fence`,
+/// atomically clearing a refresh request prepared for this exact walk
+/// generation before advancing `catalog_walk_generation`.
+pub async fn retire_catalog_poll_state(
+    pool: &PgPool,
+    connection_id: Uuid,
+    fence: CatalogWalkFence,
+) -> Result<Option<i64>, sqlx::Error> {
+    finish_catalog_poll_state(pool, connection_id, fence, true, None).await
+}
+
+/// Completes a catalog walk (and any pending missing-product verification)
+/// strictly under `fence`: deletes `connector_catalog_poll_state`, advances
+/// `catalog_walk_generation`, clears a refresh request that was prepared for
+/// this exact walk generation, and clears any elapsed `catalog_retry_after`.
+pub async fn complete_catalog_poll_state(
+    pool: &PgPool,
+    connection_id: Uuid,
+    fence: CatalogWalkFence,
+    now: DateTime<Utc>,
+) -> Result<Option<i64>, sqlx::Error> {
+    finish_catalog_poll_state(pool, connection_id, fence, true, Some(now)).await
 }
 
 /// Verifies that `requested_at` is still the active `stock_refresh_requested_at`
@@ -2024,7 +2244,7 @@ pub async fn delete_stale_or_orphaned_catalog_poll_states(
 ) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
         "DELETE FROM connector_catalog_poll_state s \
-         WHERE s.next_page IS NULL \
+         WHERE (s.next_page IS NULL AND cardinality(s.pending_missing_product_ids) = 0) \
             OR s.walk_started_at + make_interval(hours => $2) <= $1 \
             OR NOT EXISTS ( \
                 SELECT 1 FROM connector_connections c \
@@ -2046,8 +2266,10 @@ pub async fn delete_stale_or_orphaned_catalog_poll_states(
 
 /// Returns only connections that currently have a due (`updated_at <= now`),
 /// unexpired (`walk_started_at + max_age_hours > now`), active-mapped pending
-/// catalog cursor matching the connection's current `catalog_walk_generation`
-/// so multi-tick continuations never poll unrelated stores or stale generations.
+/// catalog cursor or pending missing-product verification work matching the
+/// connection's current `catalog_walk_generation` and past any stored
+/// `catalog_retry_after` deadline, so multi-tick continuations never poll
+/// unrelated stores, stale generations, or rate-limited providers.
 pub async fn connections_with_due_catalog_cursor(
     pool: &PgPool,
     now: DateTime<Utc>,
@@ -2057,8 +2279,9 @@ pub async fn connections_with_due_catalog_cursor(
         "SELECT c.id FROM connector_connections c \
          JOIN connector_catalog_poll_state s ON s.connection_id = c.id \
          WHERE c.status IN ('connected', 'needs_attention') \
+           AND (c.catalog_retry_after IS NULL OR c.catalog_retry_after <= $1) \
            AND s.walk_generation = c.catalog_walk_generation \
-           AND s.next_page IS NOT NULL \
+           AND (s.next_page IS NOT NULL OR cardinality(s.pending_missing_product_ids) > 0) \
            AND s.updated_at <= $1 \
            AND s.walk_started_at + make_interval(hours => $2) > $1 \
            AND EXISTS (SELECT 1 FROM connector_variant_map m WHERE m.connection_id = c.id) \

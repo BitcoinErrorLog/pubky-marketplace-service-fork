@@ -4,12 +4,11 @@
 
 use axum::http::StatusCode;
 use marketplace_service::connectors::provider::ConnectionContext;
-use marketplace_service::connectors::worker;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::common::connector_provider::{api, as_json, raw};
+use crate::common::connector_provider::{api, as_json, raw, settled_pass};
 use crate::common::{
     create_paid_order, execute, new_actor, order_command, PaidOrder, TestActor, TestApp,
 };
@@ -195,7 +194,7 @@ pub async fn pushed_shop(pool: PgPool, scenario: &str) -> Shop {
     let (connection, secret) = connect_via_routes(&app, &seller, &side).await;
     let order = create_paid_order(&app, &seller, &buyer).await;
     map_test_product(&app, &seller, connection).await;
-    worker::run_pass(&app.state).await.expect("pass");
+    settled_pass(&app).await;
     let (state, external) = push_state(&app, &order.order_id).await;
     assert_eq!(state, "created");
     Shop {
@@ -236,7 +235,7 @@ pub async fn deliver_and_apply(
     delivery: &super::replay::Delivery,
 ) -> (StatusCode, Value) {
     let result = post_delivery(&shop.app, delivery).await;
-    worker::run_pass(&shop.app.state).await.expect("pass");
+    settled_pass(&shop.app).await;
     result
 }
 
