@@ -1271,8 +1271,6 @@ async fn poll_connection_stock(
         }
     };
     let mut applied = 0;
-    let linked = product_sync::linked_products(&state.pool, connection.id).await?;
-    let now = state.clock.now();
     let Some(snapshot) = store::load_catalog_poll_state(&state.pool, connection.id).await? else {
         return Ok(CatalogPollOutcome::default());
     };
@@ -1289,6 +1287,7 @@ async fn poll_connection_stock(
             ..CatalogPollOutcome::default()
         });
     }
+    let now = state.clock.now();
     // Honor any active provider-imposed catalog retry deadline on BOTH the
     // saved-cursor path AND the no-cursor path (periodic poll and requested
     // refresh) before issuing any catalog or single-product request.
@@ -1405,6 +1404,9 @@ async fn poll_connection_stock(
             )
         }
     };
+    // A remap bumps the generation. Capture the fence before reading the IDs so
+    // a concurrent remap invalidates the walk instead of consuming its refresh.
+    let linked = product_sync::linked_products(&state.pool, connection.id).await?;
     let resumed_walk = saved.is_some();
     let (mut page, walk_started, mut seen, resumed_missing): (
         Option<String>,
@@ -1772,17 +1774,18 @@ async fn poll_connection_stock(
                                 message = %message,
                                 "pausing missing-product verification after transient provider error; retaining remaining candidates"
                             );
-                            remaining_from = Some(idx);
+                            // A 5xx or timeout can be specific to this product.
+                            // Honor the backoff, then give the untried IDs their turn.
+                            retry_missing.push(product_id.clone());
+                            remaining_from = Some(idx + 1);
                             verify_error_delay = Some((delay, true));
                             break;
                         }
                     }
                 }
                 if !superseded && !terminal_stop {
-                    // Place the unprocessed tail FIRST and rotate retryable
-                    // stock-conflict items AFTER it so a repeating conflict on
-                    // a prefix item plus a quota boundary cannot starve later
-                    // missing products.
+                    // Process untouched IDs before retrying a stock conflict or
+                    // an individual product lookup that failed.
                     let mut remaining: Vec<String> = Vec::new();
                     let mut queued: std::collections::HashSet<&str> =
                         std::collections::HashSet::new();

@@ -7230,10 +7230,7 @@ async fn missing_product_verification_persists_and_resumes_remaining_ids_after_r
     );
 }
 
-#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
-async fn missing_product_verification_skips_invalid_product_without_livelock_and_verifies_tail(
-    pool: PgPool,
-) {
+async fn two_missing_products(pool: PgPool) -> Scenario {
     use marketplace_service::connectors::provider::{CatalogProduct, CatalogVariant, Price};
 
     let s = scenario(pool).await;
@@ -7302,8 +7299,7 @@ async fn missing_product_verification_skips_invalid_product_without_livelock_and
         .await
         .expect("seed baseline");
 
-    // 2-page walk where neither prod-p nor prod-q appears; prod-p returns
-    // permanent ProviderError::Invalid while prod-q is genuinely deleted.
+    // Neither mapped product appears on the two catalog pages.
     {
         let mut catalog = s.store.catalog.lock().expect("catalog lock");
         *catalog = vec![
@@ -7311,6 +7307,56 @@ async fn missing_product_verification_skips_invalid_product_without_livelock_and
             make_product("other-2", "v-other-2", 1),
         ];
     }
+    s
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn missing_product_verification_retries_a_failing_product_after_the_unchecked_tail(
+    pool: PgPool,
+) {
+    let s = two_missing_products(pool).await;
+    s.store
+        .fetch_product_fault_for_id
+        .lock()
+        .expect("fault map")
+        .insert("prod-p".into(), FetchProductFault::Unknown);
+    worker::poll_stock(&s.app.state).await.expect("first poll");
+    s.after(31);
+    worker::continue_pending_stock_walks(&s.app.state)
+        .await
+        .expect("retry verification");
+
+    let calls = s
+        .store
+        .fetch_product_called_ids
+        .lock()
+        .expect("called ids")
+        .clone();
+    assert_eq!(calls, ["prod-p", "prod-q", "prod-p"]);
+    let removed: Vec<String> = sqlx::query_scalar(
+        "SELECT provider_product_id FROM connector_product_changes \
+         WHERE connection_id = $1 AND field_group = 'status' AND state = 'pending'",
+    )
+    .bind(s.connection)
+    .fetch_all(&s.app.pool)
+    .await
+    .expect("pending removals");
+    assert_eq!(removed, ["prod-q"]);
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT pending_missing_product_ids FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("remaining checks");
+    assert_eq!(pending, ["prod-p"]);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn missing_product_verification_skips_invalid_product_without_livelock_and_verifies_tail(
+    pool: PgPool,
+) {
+    let s = two_missing_products(pool).await;
     s.store
         .fetch_product_fault_for_id
         .lock()
@@ -7553,6 +7599,76 @@ async fn missing_product_verification_rotates_conflicted_product_behind_unproces
     .await
     .expect("boots_01 available");
     assert_eq!(boots_avail, 18, "rotated prod-a stock applied on retry");
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn periodic_poll_preserves_a_remap_while_reading_its_catalog_inputs(pool: PgPool) {
+    struct PollClock {
+        time: chrono::DateTime<chrono::Utc>,
+        reads: std::sync::atomic::AtomicUsize,
+        entered: tokio::sync::Notify,
+        resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Clock for PollClock {
+        fn now(&self) -> chrono::DateTime<chrono::Utc> {
+            // The first read starts periodic cleanup. The second starts the connection walk.
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.entered.notify_one();
+                self.resume
+                    .lock()
+                    .expect("clock gate")
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("resume poll");
+            }
+            self.time
+        }
+    }
+    let s = scenario(pool).await;
+    s.store.set_catalog(vec![]);
+    worker::refresh_requested_stock(&s.app.state)
+        .await
+        .expect("finish original refresh");
+    s.after(1);
+    let (resume, wait) = std::sync::mpsc::channel();
+    let clock = Arc::new(PollClock {
+        time: s.app.clock.now(),
+        reads: 0.into(),
+        entered: Default::default(),
+        resume: wait.into(),
+    });
+    let mut state = s.app.state.clone();
+    state.clock = clock.clone();
+    let poll = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(worker::poll_stock(&state))
+    });
+    tokio::time::timeout(Duration::from_secs(10), clock.entered.notified())
+        .await
+        .expect("poll started");
+    map_listing(
+        &s.app,
+        &s.seller,
+        s.connection,
+        "boots_01",
+        "prod-new",
+        "var-new",
+    )
+    .await;
+    resume.send(()).expect("resume poll");
+    poll.await.expect("poll task").expect("poll result");
+
+    let (pending, observed): (bool, bool) = sqlx::query_as(
+        "SELECT c.stock_refresh_requested_at IS NOT NULL, s.status IS NOT NULL \
+         FROM connector_connections c JOIN connector_product_snapshots s ON s.connection_id = c.id \
+         WHERE c.id = $1 AND s.provider_product_id = 'prod-new'",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("remapped product state");
+    assert!(
+        pending || observed,
+        "a completed refresh must have observed the newly mapped product"
+    );
 }
 
 #[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
