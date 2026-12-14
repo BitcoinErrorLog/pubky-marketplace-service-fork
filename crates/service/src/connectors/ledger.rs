@@ -311,6 +311,124 @@ pub async fn mark_push_attempt_started(
     }
 }
 
+/// Marks a claimed push as having started real remote processing and
+/// monotonically renews `lease_until` to at least `lease_until` only while the
+/// existing lease has not already lapsed (`lease_until > now`), returning
+/// `true` and updating `claim.lease_until` with the persisted deadline when
+/// the claim is still owned. Callers must recheck both the pre-write lease
+/// deadline and `claim.lease_until` against `provider_timeout` after awaiting
+/// this write in case SQL lock contention elapsed past the prior lease or
+/// consumed the renewed window before the remote create begins.
+pub async fn mark_push_attempt_started_with_lease(
+    pool: &PgPool,
+    claim: &mut PushRow,
+    lease_until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let persisted_lease: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "UPDATE connector_order_push \
+         SET unstarted_claim_attempts = NULL, \
+             lease_until = GREATEST(COALESCE(lease_until, $5), $5), \
+             updated_at = $4 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3 \
+           AND lease_until > $4 \
+         RETURNING lease_until",
+    )
+    .bind(claim.id)
+    .bind(claim.claim_generation)
+    .bind(claim.attempts)
+    .bind(now)
+    .bind(lease_until)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(until) = persisted_lease {
+        claim.lease_until = Some(until);
+        claim.updated_at = now;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Releases a push claim that cleared `unstarted_claim_attempts` but yielded
+/// before invoking `provider.push_order` because the post-write lease check
+/// showed the prior lease elapsed or less than `provider_timeout` remained.
+/// Preserves the retry budget without violating migration 0116's monotonic
+/// `attempt_floor` trigger:
+/// - When `lookup_first` is true (`state = 'sending'`), restores
+///   `unstarted_claim_attempts = attempts` and sets `lease_until = retry_at`
+///   so the next claim preserves lookup-first recovery and reuses `attempts`
+///   without incrementing or decrementing it.
+/// - When `lookup_first` is false (`state = 'pending'`), atomically restores
+///   `unstarted_claim_attempts = attempts` and refunds `attempts` back to
+///   `GREATEST(attempts - 1, attempt_floor)` inside one transaction.
+pub async fn yield_started_push_before_send(
+    pool: &PgPool,
+    claim: &PushRow,
+    lookup_first: bool,
+    retry_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    if lookup_first {
+        let changed = sqlx::query(
+            "UPDATE connector_order_push \
+             SET unstarted_claim_attempts = attempts, \
+                 lease_until = $4, updated_at = $5 \
+             WHERE id = $1 AND state = 'sending' \
+               AND claim_generation = $2 AND attempts = $3",
+        )
+        .bind(claim.id)
+        .bind(claim.claim_generation)
+        .bind(claim.attempts)
+        .bind(retry_at)
+        .bind(now)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        return Ok(changed == 1);
+    }
+
+    let mut tx = pool.begin().await?;
+    let restored = sqlx::query(
+        "UPDATE connector_order_push \
+         SET unstarted_claim_attempts = attempts \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
+    )
+    .bind(claim.id)
+    .bind(claim.claim_generation)
+    .bind(claim.attempts)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if restored != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let changed = sqlx::query(
+        "UPDATE connector_order_push \
+         SET state = 'pending', \
+             attempts = GREATEST(attempts - 1, attempt_floor), \
+             unstarted_claim_attempts = NULL, \
+             lease_until = NULL, \
+             next_attempt_at = $4, updated_at = $5 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3 \
+           AND unstarted_claim_attempts = $3",
+    )
+    .bind(claim.id)
+    .bind(claim.claim_generation)
+    .bind(claim.attempts)
+    .bind(retry_at)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(changed == 1)
+}
+
 /// Returns a claimed push back to `pending` while refunding its unstarted
 /// claim attempt when its order's USDT payment finality reverted between claim
 /// and build or when a fresh claim yields before calling `push_order`. Fenced
@@ -1125,6 +1243,121 @@ pub async fn mark_action_attempt_started(
     } else {
         Ok(false)
     }
+}
+
+/// Marks a claimed mirror action as having started real remote processing and
+/// monotonically renews `lease_until` to at least `lease_until` inside a short
+/// transaction that locks the parent `connector_order_push` row first
+/// (matching `claim_due_actions`'s `push -> action` lock order) and guards
+/// against both an already-lapsed lease (`lease_until > now`) and any
+/// concurrent in-flight sibling action on the same `push_id`.
+pub async fn mark_action_attempt_started_with_lease(
+    pool: &PgPool,
+    action: &mut ActionRow,
+    lease_until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let parent_created: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM connector_order_push \
+         WHERE id = $1 AND state = 'created' FOR NO KEY UPDATE",
+    )
+    .bind(action.push_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if parent_created.is_none() {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let persisted_lease: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "UPDATE connector_order_actions \
+         SET unstarted_claim_attempts = NULL, \
+             lease_until = GREATEST(COALESCE(lease_until, $5), $5), \
+             updated_at = $4 \
+         WHERE id = $1 \
+           AND push_id = $6 \
+           AND state = 'sending' \
+           AND claim_generation = $2 \
+           AND attempts = $3 \
+           AND lease_until > $4 \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM connector_order_actions o \
+               WHERE o.push_id = $6 \
+                 AND o.id <> $1 \
+                 AND o.state = 'sending' \
+                 AND o.lease_until > $4 \
+           ) \
+         RETURNING lease_until",
+    )
+    .bind(action.id)
+    .bind(action.claim_generation)
+    .bind(action.attempts)
+    .bind(now)
+    .bind(lease_until)
+    .bind(action.push_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(until) = persisted_lease {
+        tx.commit().await?;
+        action.lease_until = Some(until);
+        action.updated_at = now;
+        Ok(true)
+    } else {
+        tx.rollback().await?;
+        Ok(false)
+    }
+}
+
+/// Releases a mirror action that cleared `unstarted_claim_attempts` but
+/// yielded before executing its remote mutation because the post-write lease
+/// check showed the prior lease elapsed or less than `provider_timeout`
+/// remained. Returns the row to `pending` (`lease_until = NULL`, so sibling
+/// actions are never blocked) and refunds its unstarted attempt inside one
+/// transaction compatible with migration 0116's `attempt_floor` trigger.
+pub async fn yield_started_action_before_send(
+    pool: &PgPool,
+    action: &ActionRow,
+    retry_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let restored = sqlx::query(
+        "UPDATE connector_order_actions \
+         SET unstarted_claim_attempts = attempts \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3",
+    )
+    .bind(action.id)
+    .bind(action.claim_generation)
+    .bind(action.attempts)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if restored != 1 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let changed = sqlx::query(
+        "UPDATE connector_order_actions \
+         SET state = 'pending', \
+             attempts = GREATEST(attempts - 1, attempt_floor), \
+             unstarted_claim_attempts = NULL, \
+             lease_until = NULL, \
+             next_attempt_at = $4, updated_at = $5 \
+         WHERE id = $1 AND state = 'sending' \
+           AND claim_generation = $2 AND attempts = $3 \
+           AND unstarted_claim_attempts = $3",
+    )
+    .bind(action.id)
+    .bind(action.claim_generation)
+    .bind(action.attempts)
+    .bind(retry_at)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(changed == 1)
 }
 
 /// Returns an unstarted mirror action claim back to `pending` while refunding

@@ -6813,34 +6813,124 @@ async fn claim_next_action_skips_locked_action_and_claims_other_store_without_bl
         .await
         .expect("lock Store A action only");
 
+    // Install a test-only AFTER UPDATE trigger on Store B's action that waits
+    // on an advisory lock held by `pause_tx`. That pauses `claim_next_action`'s
+    // transaction AFTER skipping Store A (and rolling back its savepoint) and
+    // AFTER updating Store B, but BEFORE `tx.commit()`, so we can check with
+    // `NOWAIT` whether `push_a`'s row lock was genuinely released before commit.
+    const PAUSE_LOCK_CLASS: i32 = 7237;
+    let pause_lock_obj: i32 =
+        sqlx::query_scalar("SELECT (hashtext(current_database()) & 2147483647)")
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("database-scoped advisory lock id");
+    let trigger_sql = format!(
+        "CREATE OR REPLACE FUNCTION test_pause_claim_action_b() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF NEW.id = '{action_b}'::uuid THEN \
+                 PERFORM pg_advisory_xact_lock({PAUSE_LOCK_CLASS}, {pause_lock_obj}); \
+             END IF; \
+             RETURN NEW; \
+         END; $$; \
+         DROP TRIGGER IF EXISTS test_pause_claim_action_b_trg ON connector_order_actions; \
+         CREATE TRIGGER test_pause_claim_action_b_trg \
+         AFTER UPDATE ON connector_order_actions \
+         FOR EACH ROW EXECUTE FUNCTION test_pause_claim_action_b();"
+    );
+    sqlx::raw_sql(&trigger_sql)
+        .execute(&s.app.pool)
+        .await
+        .expect("install pre-commit pause trigger");
+
+    let mut pause_tx = s.app.pool.begin().await.expect("begin pause tx");
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(PAUSE_LOCK_CLASS)
+        .bind(pause_lock_obj)
+        .execute(&mut *pause_tx)
+        .await
+        .expect("hold advisory lock to pause claiming tx before commit");
+
     // `claim_next_action` MUST skip locked action A immediately (without
-    // waiting) and claim Store B's ready action B instead.
+    // waiting), roll back its savepoint on push A, and move on to claim
+    // Store B's ready action B where our trigger pauses it before commit.
     let providers = vec!["shopify".to_string()];
     let lease = Duration::from_secs(60);
-    let claimed = tokio::time::timeout(
-        Duration::from_secs(2),
-        ledger::claim_next_action(&s.app.pool, now, lease, &providers),
-    )
-    .await
-    .expect("claim_next_action must not block on Store A's locked action")
-    .expect("claim_next_action query ok")
-    .expect("Store B's ready action must be claimed");
+    let claim_pool = s.app.pool.clone();
+    let claim_providers = providers.clone();
+    let claim_task = tokio::spawn(async move {
+        ledger::claim_next_action(&claim_pool, now, lease, &claim_providers).await
+    });
+
+    // Wait deterministically until `claim_next_action`'s transaction is paused
+    // on the advisory lock inside the trigger (still uncommitted).
+    let paused = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_locks \
+                     WHERE locktype = 'advisory' \
+                       AND classid = $1::oid \
+                       AND objid = $2::oid \
+                       AND NOT granted \
+                 )",
+            )
+            .bind(PAUSE_LOCK_CLASS)
+            .bind(pause_lock_obj)
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("query pg_locks");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        paused.is_ok(),
+        "claim_next_action must skip locked action A and reach action B without blocking"
+    );
+
+    // Sanity check: `claim_next_action`'s transaction is genuinely still open
+    // and uncommitted because `push_b` cannot be locked with `NOWAIT` (55P03).
+    let mut probe_tx = s.app.pool.begin().await.expect("begin probe tx");
+    let push_b_err =
+        sqlx::query("SELECT id FROM connector_order_push WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
+            .bind(push_b)
+            .fetch_one(&mut *probe_tx)
+            .await
+            .expect_err("push_b must still be locked by the uncommitted claiming tx");
+    assert_eq!(
+        push_b_err
+            .as_database_error()
+            .and_then(|err| err.code())
+            .as_deref(),
+        Some("55P03"),
+        "expected lock_not_available (55P03) on push_b while claiming tx is uncommitted, got {push_b_err:?}"
+    );
+    probe_tx.rollback().await.expect("rollback probe tx");
+
+    // Pre-commit deadlock-safety proof: while `claim_next_action`'s transaction
+    // is STILL UNCOMMITTED and `reversal_tx` holds `action_a`, locking `push_a`
+    // with `FOR NO KEY UPDATE NOWAIT` from `reversal_tx` succeeds immediately
+    // ONLY because `ROLLBACK TO SAVEPOINT claim_action_try` released `push_a`
+    // before commit (deleting the savepoint rollback fails here with 55P03).
+    sqlx::query("SELECT id FROM connector_order_push WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
+        .bind(push_a)
+        .fetch_one(&mut *reversal_tx)
+        .await
+        .expect("push_a lock must already be released by savepoint rollback before commit");
+
+    // Release the pre-commit pause so `claim_next_action` commits cleanly.
+    pause_tx.commit().await.expect("release pause lock");
+    let claimed = tokio::time::timeout(Duration::from_secs(2), claim_task)
+        .await
+        .expect("claim_next_action finishes after pause release")
+        .expect("claim task joined")
+        .expect("claim_next_action query ok")
+        .expect("Store B's ready action must be claimed");
     assert_eq!(claimed.0.id, action_b);
     assert_eq!(claimed.1.id, push_b);
-
-    // Deadlock-safety proof: while reversal_tx holds action_a, locking push_a
-    // (`FOR NO KEY UPDATE`, as `mirror_current_refund` -> `on_refund_recorded`
-    // does after `on_refund_reversed`) succeeds immediately with zero conflict
-    // because `claim_next_action` rolled back its savepoint and released push_a.
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        sqlx::query("SELECT id FROM connector_order_push WHERE id = $1 FOR NO KEY UPDATE")
-            .bind(push_a)
-            .fetch_one(&mut *reversal_tx),
-    )
-    .await
-    .expect("reversal_tx locks push_a without blocking or deadlocking")
-    .expect("push_a locked");
 
     // Calling `claim_due_actions` while action_a + push_a are locked returns
     // empty immediately without blocking.
@@ -6855,6 +6945,13 @@ async fn claim_next_action_skips_locked_action_and_claims_other_store_without_bl
 
     // Release reversal_tx: now Store A's action A becomes claimable cleanly.
     reversal_tx.commit().await.expect("commit reversal tx");
+    sqlx::raw_sql(
+        "DROP TRIGGER IF EXISTS test_pause_claim_action_b_trg ON connector_order_actions; \
+         DROP FUNCTION IF EXISTS test_pause_claim_action_b();",
+    )
+    .execute(&s.app.pool)
+    .await
+    .expect("drop pre-commit pause trigger");
     let claimed_a = ledger::claim_next_action(&s.app.pool, now, lease, &providers)
         .await
         .expect("claim A ok")
@@ -7955,4 +8052,1734 @@ async fn post_fetch_product_supersession_prevents_stale_observe_removed_on_still
         gen_before + 1,
         "superseded walk must not advance generation beyond replace_mappings"
     );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn process_push_renews_lease_across_mark_attempt_started_row_lock_wait_preventing_duplicate_create(
+    pool: PgPool,
+) {
+    let mut settings = test_settings();
+    settings.lease = Duration::from_secs(61);
+    settings.provider_timeout = Duration::from_secs(30);
+    let s = scenario_with_settings(pool, settings).await;
+    settled_consume(&s.app).await;
+
+    // Seed an initial crashed `sending` claim so Worker 1 reclaims with
+    // `lookup_first = true` and `lease_until = t0 + 61s`.
+    let mut initial = ledger::claim_next_push(
+        &s.app.pool,
+        s.app.clock.now(),
+        Duration::from_secs(61),
+        &["shopify".to_string()],
+    )
+    .await
+    .expect("initial claim")
+    .expect("a due push");
+    assert!(
+        ledger::mark_push_attempt_started(&s.app.pool, &mut initial.row, s.app.clock.now())
+            .await
+            .expect("start initial attempt")
+    );
+    s.after(62);
+
+    let find_gate = s.store.open_find_gate();
+    let push_gate = s.store.open_gate();
+    let state_w1 = s.app.state.clone();
+    let worker_1 = tokio::spawn(async move { worker::drive_pushes(&state_w1, 10).await });
+    find_gate.entered.notified().await;
+
+    // 29 s lookup leaves 32 s (> 30 s provider_timeout), so the pre-write
+    // lease check passes.
+    s.after(29);
+
+    // Hold a row lock on the push row while Worker 1 proceeds from
+    // `find_pushed_order` into `mark_push_attempt_started_with_lease`.
+    let mut lock_tx = s.app.pool.begin().await.expect("begin row lock tx");
+    sqlx::query("SELECT id FROM connector_order_push WHERE id = $1 FOR UPDATE")
+        .bind(initial.row.id)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("hold row lock on connector_order_push");
+    find_gate.release.notify_one();
+
+    // Wait deterministically until Worker 1's UPDATE is blocked on the row lock.
+    let blocked = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND wait_event_type = 'Lock' \
+                       AND query LIKE '%unstarted_claim_attempts = NULL%' \
+                 )",
+            )
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("poll pg_stat_activity");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        blocked.is_ok(),
+        "Worker 1 must block on row lock inside mark_push_attempt_started_with_lease"
+    );
+
+    // 12 s row-lock wait brings elapsed time to 41 s (only 20 s would have
+    // remained on the original 61 s lease).
+    s.after(12);
+    lock_tx.commit().await.expect("release row lock");
+
+    // Worker 1 renews its lease to t0 + 90 s (49 s remaining > 30 s timeout)
+    // and enters `provider.push_order`.
+    push_gate.entered.notified().await;
+
+    // Advance +20 s to t0 + 61 s (when the original 61 s lease would have
+    // expired while Worker 1's create is still in flight) and run Worker 2.
+    s.after(20);
+    assert_eq!(
+        worker::drive_pushes(&s.app.state, 10)
+            .await
+            .expect("worker 2 drive"),
+        0,
+        "Worker 2 must NOT reclaim while Worker 1's renewed lease covers the in-flight create"
+    );
+
+    push_gate.release.notify_one();
+    assert_eq!(
+        worker_1.await.expect("join worker 1").expect("worker 1 ok"),
+        1
+    );
+    let (state, external, _, _) = s.push().await;
+    assert_eq!(state, "created");
+    assert_eq!(external.as_deref(), Some("ext-1"));
+    assert_eq!(s.store.pushes(), 1, "only one remote create must occur");
+    assert_eq!(
+        s.store.remote_orders().len(),
+        1,
+        "must never create duplicate remote orders (ext-1 and ext-2)"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn process_push_yields_without_push_order_when_row_lock_wait_exhausts_renewed_lease(
+    pool: PgPool,
+) {
+    let mut settings = test_settings();
+    settings.lease = Duration::from_secs(61);
+    settings.provider_timeout = Duration::from_secs(30);
+    let tick_secs = i64::try_from(settings.tick.as_secs()).expect("tick secs");
+    let s = scenario_with_settings(pool, settings).await;
+    settled_consume(&s.app).await;
+
+    let mut initial = ledger::claim_next_push(
+        &s.app.pool,
+        s.app.clock.now(),
+        Duration::from_secs(61),
+        &["shopify".to_string()],
+    )
+    .await
+    .expect("initial claim")
+    .expect("a due push");
+    assert!(
+        ledger::mark_push_attempt_started(&s.app.pool, &mut initial.row, s.app.clock.now())
+            .await
+            .expect("start initial attempt")
+    );
+    s.after(62);
+
+    let find_gate = s.store.open_find_gate();
+    let state_w1 = s.app.state.clone();
+    let worker_1 = tokio::spawn(async move { worker::drive_pushes(&state_w1, 10).await });
+    find_gate.entered.notified().await;
+
+    // 29 s lookup -> pre-check passes; renewed lease target is t0 + 90 s.
+    s.after(29);
+    let mut lock_tx = s.app.pool.begin().await.expect("begin row lock tx");
+    sqlx::query("SELECT id FROM connector_order_push WHERE id = $1 FOR UPDATE")
+        .bind(initial.row.id)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("hold row lock");
+    find_gate.release.notify_one();
+
+    let blocked = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND wait_event_type = 'Lock' \
+                       AND query LIKE '%unstarted_claim_attempts = NULL%' \
+                 )",
+            )
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("poll pg_stat_activity");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(blocked.is_ok(), "Worker 1 must block on row lock");
+
+    // 32 s row-lock wait brings time to t0 + 61 s: even the renewed t0 + 90 s
+    // lease has only 29 s (< 30 s provider_timeout) remaining after the await.
+    s.after(32);
+    let yield_now = s.app.clock.now();
+    lock_tx.commit().await.expect("release row lock");
+
+    assert_eq!(
+        worker_1
+            .await
+            .expect("join worker 1")
+            .expect("worker 1 yields cleanly"),
+        1
+    );
+    assert_eq!(
+        s.store.pushes(),
+        0,
+        "post-await lease recheck must yield without calling provider.push_order"
+    );
+    assert_eq!(s.store.remote_orders().len(), 0);
+    assert_eq!(s.push().await.0, "sending");
+    let lease_after: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT lease_until FROM connector_order_push WHERE id = $1")
+            .bind(initial.row.id)
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("lease_until after post-await yield");
+    assert_eq!(
+        lease_after,
+        Some(yield_now + chrono::Duration::seconds(tick_secs)),
+        "yielded sending push must become reclaimable after one tick while preserving lookup_first"
+    );
+
+    // Next tick reclaims with a fresh lease and creates exactly one order.
+    s.after(tick_secs);
+    worker::drive_pushes(&s.app.state, 10)
+        .await
+        .expect("reclaim after post-await yield");
+    let (state, external, _, _) = s.push().await;
+    assert_eq!(state, "created");
+    assert_eq!(external.as_deref(), Some("ext-1"));
+    assert_eq!(s.store.pushes(), 1);
+    assert_eq!(s.store.remote_orders().len(), 1);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn periodic_poll_stock_updates_live_listings_when_one_missing_product_keeps_failing(
+    pool: PgPool,
+) {
+    use marketplace_service::connectors::provider::{CatalogProduct, CatalogVariant, Price};
+
+    let s = scenario(pool).await;
+    let mut cmd_bad = common::register_listing_command(&s.seller.pubky, "item_bad", 5, 9501);
+    cmd_bad["payload"]["listing_id"] = json!("item_bad");
+    let (st, body) = execute(&s.app, &s.seller.token, &cmd_bad).await;
+    assert_eq!(st, StatusCode::OK, "register item_bad: {body}");
+
+    let (st, body) = api(
+        &s.app,
+        "PUT",
+        &format!("/v1/connectors/{}/mappings", s.connection),
+        Some(&s.seller.token),
+        &json!({
+            "mappings": [
+                {
+                    "listing_id": "boots_01",
+                    "variant_id": "",
+                    "provider_product_id": "prod-good",
+                    "provider_variant_id": "var-good"
+                },
+                {
+                    "listing_id": "item_bad",
+                    "variant_id": "",
+                    "provider_product_id": "prod-bad",
+                    "provider_variant_id": "var-bad"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "save mappings: {body}");
+
+    let make_product = |pid: &str, vid: &str, stock: i64| CatalogProduct {
+        provider_product_id: pid.to_string(),
+        handle: None,
+        title: pid.to_string(),
+        description: None,
+        url: None,
+        options: Vec::new(),
+        image_urls: Vec::new(),
+        categories: Vec::new(),
+        attributes: Vec::new(),
+        variants: vec![CatalogVariant {
+            provider_variant_id: vid.to_string(),
+            sku: None,
+            title: Some("Default".to_string()),
+            option_values: Vec::new(),
+            price: Price {
+                amount_minor: 1_000,
+                currency: "USD".to_string(),
+                exponent: 2,
+            },
+            stock: Some(stock),
+            made_to_order: false,
+            image_url: None,
+        }],
+    };
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-good", "var-good", 5),
+            make_product("prod-bad", "var-bad", 5),
+        ];
+    }
+    worker::refresh_requested_stock(&s.app.state)
+        .await
+        .expect("baseline walk");
+
+    // `prod-bad` disappears from the 2-page catalog and persistently fails
+    // single-product verification (`Unknown` / 503).
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-good", "var-good", 5),
+            make_product("other-2", "v-other-2", 1),
+        ];
+    }
+    s.store
+        .fetch_product_fault_for_id
+        .lock()
+        .expect("fault map")
+        .insert("prod-bad".to_string(), FetchProductFault::Unknown);
+
+    worker::poll_stock(&s.app.state)
+        .await
+        .expect("initial poll persists failing prod-bad retry");
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT pending_missing_product_ids FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("pending after poll 1");
+    assert_eq!(pending, vec!["prod-bad".to_string()]);
+
+    // Store stock for `prod-good` drops from 5 to 0.
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-good", "var-good", 0),
+            make_product("other-2", "v-other-2", 1),
+        ];
+    }
+
+    // Provider backoff (10 s from `test_settings().backoff_base`) must still be
+    // respected before it elapses.
+    let cat_before_backoff = s.store.catalog_calls.load(Ordering::SeqCst);
+    let fetch_before_backoff = s.store.fetch_product_calls.load(Ordering::SeqCst);
+    s.after(5);
+    worker::poll_stock(&s.app.state)
+        .await
+        .expect("poll during provider backoff");
+    assert_eq!(
+        s.store.catalog_calls.load(Ordering::SeqCst),
+        cat_before_backoff,
+        "periodic poll must respect active provider backoff"
+    );
+    assert_eq!(
+        s.store.fetch_product_calls.load(Ordering::SeqCst),
+        fetch_before_backoff,
+        "no fetch_product retry while provider backoff is active"
+    );
+
+    // Across four 15-minute periodic polls while `prod-bad` keeps failing,
+    // fresh catalog scans MUST run every time and apply live stock changes on
+    // `prod-good` while retaining `prod-bad` for retries.
+    for expected_stock in [0_i64, 3, 1, 7] {
+        {
+            let mut catalog = s.store.catalog.lock().expect("catalog lock");
+            *catalog = vec![
+                make_product("prod-good", "var-good", expected_stock),
+                make_product("other-2", "v-other-2", 1),
+            ];
+        }
+        let cat_before = s.store.catalog_calls.load(Ordering::SeqCst);
+        let fetch_before = s.store.fetch_product_calls.load(Ordering::SeqCst);
+        s.after(900);
+        worker::poll_stock(&s.app.state)
+            .await
+            .expect("15-minute periodic poll makes catalog progress");
+        assert_eq!(
+            s.store.catalog_calls.load(Ordering::SeqCst),
+            cat_before + 2,
+            "periodic poll must scan catalog pages rather than starving behind prod-bad"
+        );
+        assert_eq!(
+            s.store.fetch_product_calls.load(Ordering::SeqCst),
+            fetch_before + 1,
+            "prod-bad must still be retried after the fresh catalog scan"
+        );
+        let avail: i64 = sqlx::query_scalar(
+            "SELECT available_quantity FROM listings WHERE seller_pubky = $1 AND listing_id = 'boots_01'",
+        )
+        .bind(&s.seller.pubky)
+        .fetch_one(&s.app.pool)
+        .await
+        .expect("boots_01 available_quantity");
+        assert_eq!(
+            avail, expected_stock,
+            "boots_01 stock must reflect store update despite failing prod-bad"
+        );
+        let pending_now: Vec<String> = sqlx::query_scalar(
+            "SELECT pending_missing_product_ids FROM connector_catalog_poll_state WHERE connection_id = $1",
+        )
+        .bind(s.connection)
+        .fetch_one(&s.app.pool)
+        .await
+        .expect("pending_missing_product_ids retained");
+        assert_eq!(pending_now, vec!["prod-bad".to_string()]);
+    }
+
+    // Once `prod-bad` stops failing and confirms removal, poll state clears cleanly.
+    s.store
+        .fetch_product_fault_for_id
+        .lock()
+        .expect("fault map")
+        .clear();
+    s.after(900);
+    worker::poll_stock(&s.app.state)
+        .await
+        .expect("final poll clears resolved prod-bad");
+    let poll_rows_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("poll rows cleared");
+    assert_eq!(poll_rows_left, 0);
+    let removed: Vec<String> = sqlx::query_scalar(
+        "SELECT provider_product_id FROM connector_product_changes \
+         WHERE connection_id = $1 AND field_group = 'status' AND state = 'pending'",
+    )
+    .bind(s.connection)
+    .fetch_all(&s.app.pool)
+    .await
+    .expect("removed products");
+    assert_eq!(removed, vec!["prod-bad".to_string()]);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn deferred_missing_product_removal_records_after_rate_limit_and_intervening_live_observation(
+    pool: PgPool,
+) {
+    use marketplace_service::connectors::product_sync;
+    use marketplace_service::connectors::provider::{CatalogProduct, CatalogVariant, Price};
+
+    let s = two_missing_products(pool).await;
+    s.store
+        .fetch_product_fault_for_id
+        .lock()
+        .expect("fault map")
+        .insert("prod-p".to_string(), FetchProductFault::RateLimited);
+
+    // Poll 1 at t0: hits 429 on `prod-p`, saving `walk_started_at = t0` and
+    // deferring `prod-p` (and `prod-q`) for 30 s.
+    let walk_started = s.app.clock.now();
+    worker::poll_stock(&s.app.state)
+        .await
+        .expect("poll 1 defers on 429");
+
+    // At t0 + 10 s (while verification waits for Retry-After), a live
+    // observation (e.g. delayed webhook) updates `connector_product_snapshots.checked_at`
+    // past `walk_started_at`.
+    s.after(10);
+    let intervening_at = s.app.clock.now();
+    assert!(intervening_at > walk_started);
+    let live_p = CatalogProduct {
+        provider_product_id: "prod-p".to_string(),
+        handle: None,
+        title: "prod-p".to_string(),
+        description: None,
+        url: None,
+        options: Vec::new(),
+        image_urls: Vec::new(),
+        categories: Vec::new(),
+        attributes: Vec::new(),
+        variants: vec![CatalogVariant {
+            provider_variant_id: "var-p".to_string(),
+            sku: None,
+            title: Some("Default".to_string()),
+            option_values: Vec::new(),
+            price: Price {
+                amount_minor: 1_000,
+                currency: "USD".to_string(),
+                exponent: 2,
+            },
+            stock: Some(5),
+            made_to_order: false,
+            image_url: None,
+        }],
+    };
+    product_sync::observe(&s.app.pool, intervening_at, s.connection, &live_p)
+        .await
+        .expect("intervening live observation");
+    let checked_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT checked_at FROM connector_product_snapshots \
+         WHERE connection_id = $1 AND provider_product_id = 'prod-p'",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("snapshot checked_at");
+    assert_eq!(checked_at, intervening_at);
+
+    // Clear 429 and advance past Retry-After to t0 + 31 s (`read_at > checked_at > walk_started`).
+    s.store
+        .fetch_product_fault_for_id
+        .lock()
+        .expect("fault map")
+        .clear();
+    s.after(21);
+    worker::continue_pending_stock_walks(&s.app.state)
+        .await
+        .expect("retry verification returns None and records removal at read_at");
+
+    let removed_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT provider_product_id FROM connector_product_changes \
+         WHERE connection_id = $1 AND field_group = 'status' AND state = 'pending' \
+         ORDER BY provider_product_id",
+    )
+    .bind(s.connection)
+    .fetch_all(&s.app.pool)
+    .await
+    .expect("recorded removals");
+    assert_eq!(
+        removed_ids,
+        vec!["prod-p".to_string(), "prod-q".to_string()],
+        "deferred removal timestamped at read_at must NOT be dropped as stale behind intervening checked_at"
+    );
+    let poll_rows_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("poll rows cleared");
+    assert_eq!(poll_rows_left, 0);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn missing_product_verification_bounds_work_per_pass_and_persists_untouched_tail_with_retries(
+    pool: PgPool,
+) {
+    use marketplace_service::connectors::provider::{CatalogProduct, CatalogVariant, Price};
+    use marketplace_service::connectors::MAX_MISSING_PRODUCT_CHECKS_PER_PASS;
+
+    let total_missing = MAX_MISSING_PRODUCT_CHECKS_PER_PASS + 5;
+    let s = scenario(pool).await;
+    let mut mappings = Vec::with_capacity(total_missing);
+    mappings.push(json!({
+        "listing_id": "boots_01",
+        "variant_id": "",
+        "provider_product_id": "prod-00",
+        "provider_variant_id": "var-00"
+    }));
+    for i in 1..total_missing {
+        let listing_id = format!("item_{i:02}");
+        let mut cmd =
+            common::register_listing_command(&s.seller.pubky, &listing_id, 5, 9600 + i as u64);
+        cmd["payload"]["listing_id"] = json!(listing_id);
+        let (st, body) = execute(&s.app, &s.seller.token, &cmd).await;
+        assert_eq!(st, StatusCode::OK, "register {listing_id}: {body}");
+        mappings.push(json!({
+            "listing_id": listing_id,
+            "variant_id": "",
+            "provider_product_id": format!("prod-{i:02}"),
+            "provider_variant_id": format!("var-{i:02}")
+        }));
+    }
+    let (st, body) = api(
+        &s.app,
+        "PUT",
+        &format!("/v1/connectors/{}/mappings", s.connection),
+        Some(&s.seller.token),
+        &json!({ "mappings": mappings }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "save {total_missing} mappings: {body}");
+
+    let make_product = |pid: &str, vid: &str, stock: i64| CatalogProduct {
+        provider_product_id: pid.to_string(),
+        handle: None,
+        title: pid.to_string(),
+        description: None,
+        url: None,
+        options: Vec::new(),
+        image_urls: Vec::new(),
+        categories: Vec::new(),
+        attributes: Vec::new(),
+        variants: vec![CatalogVariant {
+            provider_variant_id: vid.to_string(),
+            sku: None,
+            title: Some("Default".to_string()),
+            option_values: Vec::new(),
+            price: Price {
+                amount_minor: 1_000,
+                currency: "USD".to_string(),
+                exponent: 2,
+            },
+            stock: Some(stock),
+            made_to_order: false,
+            image_url: None,
+        }],
+    };
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = (0..total_missing)
+            .map(|i| make_product(&format!("prod-{i:02}"), &format!("var-{i:02}"), 4))
+            .collect();
+    }
+    worker::refresh_requested_stock(&s.app.state)
+        .await
+        .expect("baseline walk");
+
+    // 2-page catalog shows none of `prod-00..prod-24`. While page 1 is paused,
+    // place live `prod-00` (stock 19) at index 0 so `fetch_product("prod-00")`
+    // sees it live and hits a stock `revision_conflict` -> queued for retry.
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("other-1", "v-other-1", 1),
+            make_product("other-2", "v-other-2", 1),
+        ];
+    }
+    s.store
+        .fetch_product_called_ids
+        .lock()
+        .expect("called ids")
+        .clear();
+
+    let gate_p1 = s.store.open_catalog_gate(Some(1));
+    let gate_fetch = s.store.open_fetch_product_gate();
+    let state_run = s.app.state.clone();
+    let task = tokio::spawn(async move { worker::poll_stock(&state_run).await });
+
+    gate_p1.entered.notified().await;
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-00", "var-00", 19),
+            make_product("other-2", "v-other-2", 1),
+        ];
+    }
+    gate_p1.release.notify_one();
+
+    gate_fetch.entered.notified().await;
+    sqlx::query(
+        "UPDATE listings SET server_revision = server_revision + 1 \
+         WHERE seller_pubky = $1 AND listing_id = 'boots_01'",
+    )
+    .bind(&s.seller.pubky)
+    .execute(&s.app.pool)
+    .await
+    .expect("bump boots_01 server_revision to trigger retry on prod-00");
+    gate_fetch.release.notify_one();
+
+    task.await.expect("join poll").expect("poll ok");
+
+    // Pass 1 MUST cap work at `MAX_MISSING_PRODUCT_CHECKS_PER_PASS` calls.
+    let pass1_calls = s
+        .store
+        .fetch_product_called_ids
+        .lock()
+        .expect("called ids")
+        .clone();
+    let expected_pass1: Vec<String> = (0..MAX_MISSING_PRODUCT_CHECKS_PER_PASS)
+        .map(|i| format!("prod-{i:02}"))
+        .collect();
+    assert_eq!(
+        pass1_calls, expected_pass1,
+        "pass 1 must bound verification to MAX_MISSING_PRODUCT_CHECKS_PER_PASS"
+    );
+
+    // Persisted queue MUST hold the untouched tail FIRST, followed by retry `prod-00`,
+    // with NO provider backoff (`catalog_retry_after IS NULL`).
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT pending_missing_product_ids FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("persisted pending_missing_product_ids");
+    let mut expected_pending: Vec<String> = (MAX_MISSING_PRODUCT_CHECKS_PER_PASS..total_missing)
+        .map(|i| format!("prod-{i:02}"))
+        .collect();
+    expected_pending.push("prod-00".to_string());
+    assert_eq!(
+        pending, expected_pending,
+        "untouched tail must be persisted ahead of conflicted retry prod-00"
+    );
+    let retry_after: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT catalog_retry_after FROM connector_connections WHERE id = $1")
+            .bind(s.connection)
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("catalog_retry_after");
+    assert_eq!(
+        retry_after, None,
+        "budget-capped verification pause must not impose provider backoff"
+    );
+
+    // Pass 2 (`continue_pending_stock_walks`, immediately due without clock advance)
+    // runs ZERO list_catalog calls, finishes the untouched tail + retry `prod-00`,
+    // applies `prod-00`'s stock = 19, records removals for all 24 absent products,
+    // and clears poll state.
+    let cat_before_p2 = s.store.catalog_calls.load(Ordering::SeqCst);
+    s.store
+        .fetch_product_called_ids
+        .lock()
+        .expect("called ids")
+        .clear();
+    worker::continue_pending_stock_walks(&s.app.state)
+        .await
+        .expect("continuation completes remaining tail and retry");
+    assert_eq!(
+        s.store.catalog_calls.load(Ordering::SeqCst),
+        cat_before_p2,
+        "continuation pass must make ZERO list_catalog calls"
+    );
+    assert_eq!(
+        *s.store.fetch_product_called_ids.lock().expect("called ids"),
+        expected_pending,
+        "continuation must verify untouched tail first then retry prod-00"
+    );
+    let poll_rows_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("poll rows cleared");
+    assert_eq!(poll_rows_left, 0);
+
+    let boots_avail: i64 = sqlx::query_scalar(
+        "SELECT available_quantity FROM listings WHERE seller_pubky = $1 AND listing_id = 'boots_01'",
+    )
+    .bind(&s.seller.pubky)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("boots_01 stock after retry");
+    assert_eq!(boots_avail, 19);
+
+    let removed_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connector_product_changes \
+         WHERE connection_id = $1 AND field_group = 'status' AND state = 'pending'",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("removed count");
+    assert_eq!(
+        removed_count,
+        (total_missing - 1) as i64,
+        "all 24 genuinely absent products must have pending removal changes"
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn action_mark_attempt_started_never_resurrects_expired_lease_or_over_refunds_siblings(
+    pool: PgPool,
+) {
+    // Finding 1 regression:
+    // 1. Direct SQL invariants: `mark_action_attempt_started_with_lease` must
+    //    refuse to extend an already-lapsed lease (`lease_until <= now`) and
+    //    must refuse to run when a sibling action on the same `push_id` has an
+    //    active `sending` lease.
+    // 2. Full worker race: Worker 1 pauses inside `mark_action_attempt_started_with_lease`
+    //    on refund A1 ($10) past A1's original lease deadline while sibling
+    //    refund A2 ($20 cumulative) runs on the same `push_id`. Total mirrored
+    //    refund on the store must be exactly $20 (2_000 minor), never $30.
+    let mut settings = test_settings();
+    settings.lease = Duration::from_secs(65);
+    settings.provider_timeout = Duration::from_secs(30);
+    let tick_secs = i64::try_from(settings.tick.as_secs()).expect("tick secs");
+    let s = scenario_with_settings(pool, settings).await;
+    settled_consume(&s.app).await;
+    worker::drive_pushes(&s.app.state, 10)
+        .await
+        .expect("create external order");
+    assert_eq!(s.push().await.0, "created");
+
+    // Part A: direct SQL invariants on expired lease and active sibling.
+    // Queue A1 first and claim it, then queue sibling A2 with an earlier
+    // `next_attempt_at` (matching an A1 that already went through a retry
+    // backoff) so `claim_next_action` deterministically picks sibling A2 once
+    // A1's lease expires.
+    queue_refund(&s, "rf-sql-a1", 1_000).await;
+    let (mut a1, _push) = ledger::claim_next_action(
+        &s.app.pool,
+        s.app.clock.now(),
+        Duration::from_secs(65),
+        &["shopify".to_string()],
+    )
+    .await
+    .expect("claim a1")
+    .expect("a1 claimed");
+    sqlx::query("UPDATE connector_order_actions SET next_attempt_at = $2 WHERE id = $1")
+        .bind(a1.id)
+        .bind(s.app.clock.now() + chrono::Duration::seconds(5))
+        .execute(&s.app.pool)
+        .await
+        .expect("set a1 next_attempt_at after a2");
+    queue_refund(&s, "rf-sql-a2", 2_000).await;
+    let a1_orig_lease = a1.lease_until.expect("a1 lease_until");
+
+    // Expired lease (`now == a1_orig_lease`) MUST be rejected without extension.
+    let expired_started = ledger::mark_action_attempt_started_with_lease(
+        &s.app.pool,
+        &mut a1,
+        a1_orig_lease + chrono::Duration::seconds(65),
+        a1_orig_lease,
+    )
+    .await
+    .expect("expired lease check");
+    assert!(
+        !expired_started,
+        "mark_action_attempt_started_with_lease must reject an already-expired lease"
+    );
+    let a1_db_lease: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT lease_until FROM connector_order_actions WHERE id = $1")
+            .bind(a1.id)
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("a1 lease after rejected renewal");
+    assert_eq!(
+        a1_db_lease,
+        Some(a1_orig_lease),
+        "rejected expired renewal must not extend lease_until"
+    );
+
+    // Advance past a1's lease so sibling a2 claims the same push_id (`sending`).
+    // Even with a stale `start_now` sampled before expiry, a1 MUST be rejected
+    // because sibling a2 has an active `sending` lease on the same push_id.
+    let stale_start_now = a1_orig_lease - chrono::Duration::seconds(31);
+    s.after(66);
+    let (a2, _) = ledger::claim_next_action(
+        &s.app.pool,
+        s.app.clock.now(),
+        Duration::from_secs(65),
+        &["shopify".to_string()],
+    )
+    .await
+    .expect("claim sibling a2")
+    .expect("a2 claimed while a1 expired");
+    assert_ne!(a1.id, a2.id);
+    assert_eq!(a1.push_id, a2.push_id);
+
+    let sibling_started = ledger::mark_action_attempt_started_with_lease(
+        &s.app.pool,
+        &mut a1,
+        stale_start_now + chrono::Duration::seconds(65),
+        stale_start_now,
+    )
+    .await
+    .expect("sibling guard check");
+    assert!(
+        !sibling_started,
+        "mark_action_attempt_started_with_lease must reject while a sibling action is sending"
+    );
+    // Clean up Part A actions before running Part B end-to-end worker test.
+    sqlx::query("DELETE FROM connector_order_actions WHERE push_id = $1")
+        .bind(a1.push_id)
+        .execute(&s.app.pool)
+        .await
+        .expect("clean part A actions");
+
+    // Part B: lock on action row `a1` inside `mark_action_attempt_started_with_lease`
+    // (matching the exact sibling-claim race): Worker 1 holds `connector_order_push`
+    // `FOR NO KEY UPDATE`, so Worker 2 cannot concurrently claim sibling A2 while
+    // Worker 1's renewal is in flight; once the lock releases past A1's prior lease,
+    // Worker 1 yields cleanly without calling `record_refund`.
+    queue_refund(&s, "rf-race-1", 1_000).await;
+    s.after(1);
+    queue_refund(&s, "rf-race-2", 2_000).await;
+    let a1_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM connector_order_actions WHERE action_key = 'rf-race-1'")
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("a1 id");
+
+    // Worker 1 claims A1 (lease = t0 + 65s) and reads refunded_total = 0.
+    let rt_gate = s.store.open_refunded_total_gate();
+    let state_w1 = s.app.state.clone();
+    let w1 = tokio::spawn(async move { worker::drive_actions(&state_w1, 1).await });
+    rt_gate.entered.notified().await;
+
+    // 34 s elapsed leaves 31 s (> 30 s provider_timeout), so the pre-write
+    // guard passes and Worker 1 enters `mark_action_attempt_started_with_lease`.
+    s.after(34);
+
+    // Hold a row lock on action row `a1` while Worker 1 proceeds from
+    // `refunded_total` into `mark_action_attempt_started_with_lease`.
+    let mut lock_tx = s.app.pool.begin().await.expect("begin a1 lock tx");
+    sqlx::query("SELECT id FROM connector_order_actions WHERE id = $1 FOR UPDATE")
+        .bind(a1_id)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("lock a1 row");
+    rt_gate.release.notify_one();
+
+    let blocked = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND wait_event_type = 'Lock' \
+                       AND query LIKE '%UPDATE connector_order_actions%' \
+                       AND query LIKE '%unstarted_claim_attempts = NULL%' \
+                 )",
+            )
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("poll pg_stat_activity");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        blocked.is_ok(),
+        "Worker 1 must block on a1 row lock inside mark_action_attempt_started_with_lease"
+    );
+
+    // Advance +32 s (t0 + 66 s > t0 + 65 s original lease): Worker 2 MUST NOT
+    // be able to claim sibling A2 while Worker 1's renewal transaction holds
+    // the parent push lock (`FOR NO KEY UPDATE`).
+    s.after(32);
+    assert_eq!(
+        worker::drive_actions(&s.app.state, 10)
+            .await
+            .expect("worker 2 skipped locked push"),
+        0,
+        "Worker 2 must not claim sibling A2 while Worker 1 holds parent push lock"
+    );
+
+    // Release a1 lock: Worker 1's post-await `post_now >= previous_lease` check
+    // MUST yield without calling `record_refund` using stale `refunded_total = 0`.
+    lock_tx.commit().await.expect("release a1 lock");
+    w1.await.expect("join w1").expect("w1 yields cleanly");
+
+    assert_eq!(
+        s.store.refund_calls.load(Ordering::SeqCst),
+        0,
+        "Worker 1 must NOT call record_refund after its prior lease elapsed during SQL wait"
+    );
+    let (a1_state, a1_lease_after): (String, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT state, lease_until FROM connector_order_actions WHERE id = $1")
+            .bind(a1_id)
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("a1 row after yield");
+    assert_eq!(a1_state, "pending");
+    assert_eq!(
+        a1_lease_after, None,
+        "yielded action must clear lease_until so siblings are unblocked"
+    );
+
+    // Worker 2 immediately runs sibling A2 ($20) to completion (A1 is delayed
+    // by one tick), then after one tick A1 re-reads `refunded_total = 2_000`
+    // and marks itself done with zero additional refund.
+    worker::drive_actions(&s.app.state, 10)
+        .await
+        .expect("worker 2 mirrors A2 ($20)");
+    assert_eq!(s.store.remote_orders()[0].refunded_minor, 2_000);
+
+    s.after(tick_secs);
+    worker::drive_actions(&s.app.state, 10)
+        .await
+        .expect("A1 reconciles against updated refunded_total");
+    assert_eq!(
+        s.store.remote_orders()[0].refunded_minor,
+        2_000,
+        "total refunded amount must be exactly $20 (2_000 minor), never $30"
+    );
+    let pending_left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connector_order_actions WHERE push_id = $1 AND state <> 'done'",
+    )
+    .bind(a1.push_id)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("remaining unfinished actions");
+    assert_eq!(pending_left, 0);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn periodic_poll_page_1_stock_retry_with_carried_missing_retries_full_catalog_instead_of_dropping_pages(
+    pool: PgPool,
+) {
+    // Finding 2 regression: when a Periodic poll starts with `carried_missing`
+    // and page 1 hits `StockOutcome::Retry` (`revision_conflict`), it must
+    // schedule a full-scan retry (`stock_refresh_requested_at`) rather than
+    // setting `cursor_saved = true` and dropping page 1 and pages 2..N to a
+    // missing-ID-only continuation.
+    use marketplace_service::connectors::provider::{CatalogProduct, CatalogVariant, Price};
+
+    let s = scenario(pool).await;
+
+    for (listing_id, seq) in [("item_p2", 9701), ("item_bad", 9702)] {
+        let mut cmd = common::register_listing_command(&s.seller.pubky, listing_id, 5, seq);
+        cmd["payload"]["listing_id"] = json!(listing_id);
+        let (st, body) = execute(&s.app, &s.seller.token, &cmd).await;
+        assert_eq!(st, StatusCode::OK, "register {listing_id}: {body}");
+    }
+    let (st, body) = api(
+        &s.app,
+        "PUT",
+        &format!("/v1/connectors/{}/mappings", s.connection),
+        Some(&s.seller.token),
+        &json!({
+            "mappings": [
+                {
+                    "listing_id": "boots_01",
+                    "variant_id": "",
+                    "provider_product_id": "prod-p1",
+                    "provider_variant_id": "var-p1"
+                },
+                {
+                    "listing_id": "item_p2",
+                    "variant_id": "",
+                    "provider_product_id": "prod-p2",
+                    "provider_variant_id": "var-p2"
+                },
+                {
+                    "listing_id": "item_bad",
+                    "variant_id": "",
+                    "provider_product_id": "prod-bad",
+                    "provider_variant_id": "var-bad"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "save 3 mappings: {body}");
+
+    let make_product = |pid: &str, vid: &str, stock: i64| CatalogProduct {
+        provider_product_id: pid.to_string(),
+        handle: None,
+        title: pid.to_string(),
+        description: None,
+        url: None,
+        options: Vec::new(),
+        image_urls: Vec::new(),
+        categories: Vec::new(),
+        attributes: Vec::new(),
+        variants: vec![CatalogVariant {
+            provider_variant_id: vid.to_string(),
+            sku: None,
+            title: Some("Default".to_string()),
+            option_values: Vec::new(),
+            price: Price {
+                amount_minor: 1_000,
+                currency: "USD".to_string(),
+                exponent: 2,
+            },
+            stock: Some(stock),
+            made_to_order: false,
+            image_url: None,
+        }],
+    };
+
+    // Baseline walk sets all 3 listings to stock 5.
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-p1", "var-p1", 5),
+            make_product("prod-p2", "var-p2", 5),
+            make_product("prod-bad", "var-bad", 5),
+        ];
+    }
+    worker::refresh_requested_stock(&s.app.state)
+        .await
+        .expect("baseline walk");
+
+    // `prod-bad` disappears and fails `fetch_product` -> persisted in
+    // `pending_missing_product_ids`.
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-p1", "var-p1", 5),
+            make_product("prod-p2", "var-p2", 5),
+        ];
+    }
+    s.store
+        .fetch_product_fault_for_id
+        .lock()
+        .expect("fault map")
+        .insert("prod-bad".to_string(), FetchProductFault::Unknown);
+    worker::poll_stock(&s.app.state)
+        .await
+        .expect("initial poll persists prod-bad");
+
+    let orig_walk_started: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT walk_started_at FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("orig walk_started_at");
+
+    // Advance past backoff; live stock changes on BOTH page 1 (5 -> 0) and
+    // page 2 (5 -> 2), and `prod-bad` transient fault clears.
+    s.after(60);
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-p1", "var-p1", 0),
+            make_product("prod-p2", "var-p2", 2),
+        ];
+    }
+    s.store
+        .fetch_product_fault_for_id
+        .lock()
+        .expect("fault map")
+        .clear();
+
+    // Periodic poll starts with `carried_missing = ["prod-bad"]` and hits a
+    // `revision_conflict` on page 1 (`boots_01`).
+    let gate_p1 = s.store.open_catalog_gate(Some(0));
+    let state_poll = s.app.state.clone();
+    let poll_task = tokio::spawn(async move { worker::poll_stock(&state_poll).await });
+    gate_p1.entered.notified().await;
+    sqlx::query(
+        "UPDATE listings SET server_revision = server_revision + 1 \
+         WHERE seller_pubky = $1 AND listing_id = 'boots_01'",
+    )
+    .bind(&s.seller.pubky)
+    .execute(&s.app.pool)
+    .await
+    .expect("bump boots_01 server_revision during page-1 poll");
+    gate_p1.release.notify_one();
+    poll_task
+        .await
+        .expect("join periodic poll")
+        .expect("periodic poll handles page-1 StockRetry");
+
+    // Must schedule a full-scan retry (`stock_refresh_requested_at`) AND
+    // preserve `orig_walk_started` + `prod-bad` in poll state.
+    let refresh_req: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT stock_refresh_requested_at FROM connector_connections WHERE id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("stock_refresh_requested_at");
+    assert!(
+        refresh_req.is_some_and(|at| at > s.app.clock.now()),
+        "page-1 StockRetry with carried_missing must schedule stock_refresh_requested_at"
+    );
+    let saved_walk_started: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT walk_started_at FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("preserved walk_started_at");
+    assert_eq!(
+        saved_walk_started, orig_walk_started,
+        "failed page-1 scan must not advance walk_started_at"
+    );
+
+    // Next tick runs `continue_pending_stock_walks` and `refresh_requested_stock`
+    // (mirroring `run_forever`). BOTH page 1 (`boots_01 = 0`) and page 2
+    // (`item_p2 = 2`) MUST be updated, and poll state must clear cleanly.
+    s.after(10);
+    worker::continue_pending_stock_walks(&s.app.state)
+        .await
+        .expect("continuation tick");
+    worker::refresh_requested_stock(&s.app.state)
+        .await
+        .expect("refresh retry scans page 1..N");
+
+    let boots_avail: i64 = sqlx::query_scalar(
+        "SELECT available_quantity FROM listings WHERE seller_pubky = $1 AND listing_id = 'boots_01'",
+    )
+    .bind(&s.seller.pubky)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("boots_01 stock");
+    let p2_avail: i64 = sqlx::query_scalar(
+        "SELECT available_quantity FROM listings WHERE seller_pubky = $1 AND listing_id = 'item_p2'",
+    )
+    .bind(&s.seller.pubky)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("item_p2 stock");
+    assert_eq!(
+        boots_avail, 0,
+        "page-1 listing stock must be updated on retry"
+    );
+    assert_eq!(p2_avail, 2, "page-2 listing stock must NOT be dropped");
+
+    let poll_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM connector_catalog_poll_state WHERE connection_id = $1",
+    )
+    .bind(s.connection)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("poll rows cleared");
+    assert_eq!(poll_rows, 0);
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn run_forever_interleaved_continuations_do_not_starve_periodic_catalog_polls(pool: PgPool) {
+    // Finding 3 regression: under production `run_forever` cadence
+    // (`tick = 2s, backoff_base = 30s, stock_poll_interval = 900s`), fast-tick
+    // `continue_pending_stock_walks` retrying a single persistently failing
+    // missing product (`prod-bad`) every ~30s keeps `catalog_retry_after > now`
+    // when 15-minute `poll_stock` fires. Provider backoff must still be honored
+    // on both `poll_stock` and `continue_pending_stock_walks`, mid-interval
+    // continuations (< 900s) must stay retry-only (0 `list_catalog` calls),
+    // and as soon as backoff expires after `stock_poll_interval` has elapsed,
+    // `continue_pending_stock_walks` must promote to a fresh catalog scan so
+    // live listings stay up to date across every interval.
+    use marketplace_service::connectors::provider::{CatalogProduct, CatalogVariant, Price};
+
+    let mut settings = test_settings();
+    settings.tick = Duration::from_secs(2);
+    settings.backoff_base = Duration::from_secs(30);
+    settings.stock_poll_interval = Duration::from_secs(900);
+    let s = scenario_with_settings(pool, settings).await;
+
+    let mut cmd_bad = common::register_listing_command(&s.seller.pubky, "item_bad", 5, 9801);
+    cmd_bad["payload"]["listing_id"] = json!("item_bad");
+    let (st, body) = execute(&s.app, &s.seller.token, &cmd_bad).await;
+    assert_eq!(st, StatusCode::OK, "register item_bad: {body}");
+
+    let (st, body) = api(
+        &s.app,
+        "PUT",
+        &format!("/v1/connectors/{}/mappings", s.connection),
+        Some(&s.seller.token),
+        &json!({
+            "mappings": [
+                {
+                    "listing_id": "boots_01",
+                    "variant_id": "",
+                    "provider_product_id": "prod-good",
+                    "provider_variant_id": "var-good"
+                },
+                {
+                    "listing_id": "item_bad",
+                    "variant_id": "",
+                    "provider_product_id": "prod-bad",
+                    "provider_variant_id": "var-bad"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "save mappings: {body}");
+
+    let make_product = |pid: &str, vid: &str, stock: i64| CatalogProduct {
+        provider_product_id: pid.to_string(),
+        handle: None,
+        title: pid.to_string(),
+        description: None,
+        url: None,
+        options: Vec::new(),
+        image_urls: Vec::new(),
+        categories: Vec::new(),
+        attributes: Vec::new(),
+        variants: vec![CatalogVariant {
+            provider_variant_id: vid.to_string(),
+            sku: None,
+            title: Some("Default".to_string()),
+            option_values: Vec::new(),
+            price: Price {
+                amount_minor: 1_000,
+                currency: "USD".to_string(),
+                exponent: 2,
+            },
+            stock: Some(stock),
+            made_to_order: false,
+            image_url: None,
+        }],
+    };
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-good", "var-good", 5),
+            make_product("prod-bad", "var-bad", 5),
+        ];
+    }
+    worker::refresh_requested_stock(&s.app.state)
+        .await
+        .expect("baseline walk");
+
+    // `prod-bad` disappears and permanently fails with `Unknown` (503).
+    {
+        let mut catalog = s.store.catalog.lock().expect("catalog lock");
+        *catalog = vec![
+            make_product("prod-good", "var-good", 5),
+            make_product("other-2", "v-other-2", 1),
+        ];
+    }
+    s.store
+        .fetch_product_fault_for_id
+        .lock()
+        .expect("fault map")
+        .insert("prod-bad".to_string(), FetchProductFault::Unknown);
+
+    worker::poll_stock(&s.app.state)
+        .await
+        .expect("initial poll persists prod-bad");
+
+    // Mid-interval (< 900s): continuation stays strictly retry-only (0 catalog
+    // calls) and honors active provider backoff.
+    s.after(30);
+    let cat_mid = s.store.catalog_calls.load(Ordering::SeqCst);
+    worker::continue_pending_stock_walks(&s.app.state)
+        .await
+        .expect("mid-interval continuation at +30s");
+    assert_eq!(
+        s.store.catalog_calls.load(Ordering::SeqCst),
+        cat_mid,
+        "mid-interval continuation before stock_poll_interval must make 0 list_catalog calls"
+    );
+
+    // Simulate 4 consecutive 15-minute intervals where a continuation fires 5s
+    // before `poll_stock` (stamping `catalog_retry_after = T + 25s`), causing
+    // `poll_stock` at T to back off. Once the 30s backoff expires at T + 25s,
+    // the next `continue_pending_stock_walks` tick MUST promote to a fresh
+    // catalog scan and apply the live stock change on every interval.
+    for (idx, expected_stock) in [0_i64, 3, 1, 7].into_iter().enumerate() {
+        {
+            let mut catalog = s.store.catalog.lock().expect("catalog lock");
+            *catalog = vec![
+                make_product("prod-good", "var-good", expected_stock),
+                make_product("other-2", "v-other-2", 1),
+            ];
+        }
+
+        // Advance to T - 5s (< 900s since last walk_started_at): continuation
+        // retries `prod-bad` (0 catalog calls) and sets `catalog_retry_after = T + 25s`.
+        let step_to_pre_poll = if idx == 0 { 865 } else { 895 };
+        s.after(step_to_pre_poll);
+        let cat_pre = s.store.catalog_calls.load(Ordering::SeqCst);
+        worker::continue_pending_stock_walks(&s.app.state)
+            .await
+            .expect("pre-poll continuation");
+        assert_eq!(
+            s.store.catalog_calls.load(Ordering::SeqCst),
+            cat_pre,
+            "interval {idx}: pre-poll continuation before 900s must stay retry-only"
+        );
+
+        // At T: `poll_stock` honors `catalog_retry_after = T + 25s`.
+        s.after(5);
+        worker::poll_stock(&s.app.state)
+            .await
+            .expect("periodic poll honors active provider backoff");
+        assert_eq!(
+            s.store.catalog_calls.load(Ordering::SeqCst),
+            cat_pre,
+            "interval {idx}: poll_stock must still honor active catalog_retry_after"
+        );
+
+        // At T + 10s: continuation STILL honors `catalog_retry_after = T + 25s`.
+        s.after(10);
+        worker::continue_pending_stock_walks(&s.app.state)
+            .await
+            .expect("mid-backoff continuation");
+        assert_eq!(
+            s.store.catalog_calls.load(Ordering::SeqCst),
+            cat_pre,
+            "interval {idx}: continuation must still honor active catalog_retry_after"
+        );
+
+        // At T + 25s: provider backoff expires and `walk_started_at + 900s <= now`,
+        // so `continue_pending_stock_walks` promotes to a fresh catalog scan.
+        s.after(15);
+        worker::continue_pending_stock_walks(&s.app.state)
+            .await
+            .expect("post-backoff overdue continuation promotes to fresh catalog scan");
+        assert!(
+            s.store.catalog_calls.load(Ordering::SeqCst) > cat_pre,
+            "interval {idx}: overdue continuation must scan catalog once backoff expires"
+        );
+
+        let boots_avail: i64 = sqlx::query_scalar(
+            "SELECT available_quantity FROM listings WHERE seller_pubky = $1 AND listing_id = 'boots_01'",
+        )
+        .bind(&s.seller.pubky)
+        .fetch_one(&s.app.pool)
+        .await
+        .expect("boots_01 stock");
+        assert_eq!(
+            boots_avail, expected_stock,
+            "interval {idx}: live listing stock must not starve across interleaved run_forever ticks"
+        );
+
+        let pending: Vec<String> = sqlx::query_scalar(
+            "SELECT pending_missing_product_ids FROM connector_catalog_poll_state WHERE connection_id = $1",
+        )
+        .bind(s.connection)
+        .fetch_one(&s.app.pool)
+        .await
+        .expect("pending missing retained");
+        assert_eq!(
+            pending,
+            vec!["prod-bad".to_string()],
+            "interval {idx}: prod-bad must stay queued for retry"
+        );
+    }
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn post_await_lease_yield_preserves_retry_budget_at_max_attempts_one(pool: PgPool) {
+    // Finding 4 regression: with `CONNECTOR_MAX_ATTEMPTS = 1`, yielding after
+    // `mark_*_attempt_started_with_lease` (before invoking any provider write)
+    // must NOT permanently consume the sole attempt or quarantine the row as
+    // `max_attempts_exceeded` with 0 remote calls — for fresh pushes
+    // (`lookup_first = false`), `lookup_first = true` pushes, and mirror actions.
+    let mut settings = test_settings();
+    settings.max_attempts = 1;
+    settings.lease = Duration::from_secs(61);
+    settings.provider_timeout = Duration::from_secs(30);
+    let tick_secs = i64::try_from(settings.tick.as_secs()).expect("tick secs");
+    let s = scenario_with_settings(pool, settings).await;
+    settled_consume(&s.app).await;
+
+    let push_id: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM connector_order_push WHERE pubky_order_id = $1::uuid")
+            .bind(&s.order.order_id)
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("push id");
+
+    // Part A: fresh push (`lookup_first = false`) stalls inside
+    // `mark_push_attempt_started_with_lease` past the renewed-lease margin via
+    // an advisory-locked BEFORE UPDATE trigger that fires only when clearing
+    // `unstarted_claim_attempts` (not during `claim_due_pushes`).
+    let lock_key: i64 = 73_237_004;
+    sqlx::query(&format!(
+        "CREATE FUNCTION pause_push_mark_started() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+             IF OLD.unstarted_claim_attempts IS NOT NULL \
+                AND NEW.unstarted_claim_attempts IS NULL THEN \
+                 PERFORM pg_advisory_xact_lock({lock_key}); \
+             END IF; \
+             RETURN NEW; \
+         END; \
+         $$"
+    ))
+    .execute(&s.app.pool)
+    .await
+    .expect("create pause_push_mark_started function");
+    sqlx::query(
+        "CREATE TRIGGER pause_push_mark_started_trg \
+         BEFORE UPDATE OF unstarted_claim_attempts ON connector_order_push \
+         FOR EACH ROW EXECUTE FUNCTION pause_push_mark_started()",
+    )
+    .execute(&s.app.pool)
+    .await
+    .expect("attach pause_push_mark_started_trg");
+
+    let mut hold_tx = s.app.pool.begin().await.expect("begin advisory lock tx");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_key)
+        .execute(&mut *hold_tx)
+        .await
+        .expect("acquire advisory lock");
+
+    let state_a = s.app.state.clone();
+    let task_a = tokio::spawn(async move { worker::drive_pushes(&state_a, 10).await });
+
+    let blocked_a = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_locks \
+                     WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                       AND locktype = 'advisory' \
+                       AND NOT granted \
+                 )",
+            )
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("poll pg_locks for fresh push");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        blocked_a.is_ok(),
+        "fresh push must block inside mark_push_attempt_started_with_lease"
+    );
+
+    // Advance +32 s: renewed lease (t0 + 61s) now has 29s (< 30s timeout).
+    s.after(32);
+    hold_tx.commit().await.expect("release advisory lock");
+    task_a
+        .await
+        .expect("join fresh push yield")
+        .expect("fresh push yields cleanly");
+
+    // Drop the one-shot test trigger now that Part A's wait completed.
+    sqlx::query("DROP TRIGGER pause_push_mark_started_trg ON connector_order_push")
+        .execute(&s.app.pool)
+        .await
+        .expect("drop trigger");
+    sqlx::query("DROP FUNCTION pause_push_mark_started()")
+        .execute(&s.app.pool)
+        .await
+        .expect("drop function");
+
+    assert_eq!(
+        s.store.pushes(),
+        0,
+        "fresh push must yield without calling push_order"
+    );
+    let (state_a, attempts_a, floor_a, reason_a): (String, i32, i32, Option<String>) =
+        sqlx::query_as(
+            "SELECT state, attempts, attempt_floor, quarantine_reason \
+             FROM connector_order_push WHERE id = $1",
+        )
+        .bind(push_id)
+        .fetch_one(&s.app.pool)
+        .await
+        .expect("fresh push row after post-await yield");
+    assert_eq!(state_a, "pending");
+    assert_eq!(
+        attempts_a, 0,
+        "post-await yield on fresh push must refund its unstarted attempt"
+    );
+    assert_eq!(
+        floor_a, 0,
+        "valid unstarted refund must not bump attempt_floor"
+    );
+    assert_eq!(reason_a, None);
+
+    // Part B: `lookup_first = true` push at `max_attempts = 1` (simulating a
+    // reclaimed unstarted sending claim at attempts = 1) stalls inside
+    // `mark_push_attempt_started_with_lease`, yields, and MUST still succeed
+    // on the next tick rather than quarantining as `max_attempts_exceeded`.
+    let mut claim_b = ledger::claim_next_push(
+        &s.app.pool,
+        s.app.clock.now() + chrono::Duration::seconds(tick_secs),
+        Duration::from_secs(61),
+        &["shopify".to_string()],
+    )
+    .await
+    .expect("seed unstarted sending claim")
+    .expect("push claimed");
+    assert_eq!(claim_b.row.attempts, 1);
+
+    // Direct SQL guard: `mark_push_attempt_started_with_lease` MUST reject an
+    // already-lapsed lease (`now >= lease_until`) without extending it.
+    let orig_push_lease = claim_b.row.lease_until.expect("push lease_until");
+    let expired_push_started = ledger::mark_push_attempt_started_with_lease(
+        &s.app.pool,
+        &mut claim_b.row,
+        orig_push_lease + chrono::Duration::seconds(61),
+        orig_push_lease,
+    )
+    .await
+    .expect("expired push lease check");
+    assert!(
+        !expired_push_started,
+        "mark_push_attempt_started_with_lease must reject an already-expired lease"
+    );
+    let db_push_lease: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT lease_until FROM connector_order_push WHERE id = $1")
+            .bind(push_id)
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("push lease after rejected renewal");
+    assert_eq!(
+        db_push_lease,
+        Some(orig_push_lease),
+        "rejected expired push renewal must not extend lease_until"
+    );
+
+    // Expire its unstarted sending lease so Worker B reclaims with `lookup_first = true`
+    // and reuses `attempts = 1`.
+    s.after(tick_secs + 62);
+
+    let find_gate = s.store.open_find_gate();
+    let state_b = s.app.state.clone();
+    let task_b = tokio::spawn(async move { worker::drive_pushes(&state_b, 10).await });
+    find_gate.entered.notified().await;
+    s.after(29);
+    let mut lock_b = s.app.pool.begin().await.expect("begin lock_b");
+    sqlx::query("SELECT id FROM connector_order_push WHERE id = $1 FOR UPDATE")
+        .bind(push_id)
+        .fetch_one(&mut *lock_b)
+        .await
+        .expect("lock push row for Part B");
+    find_gate.release.notify_one();
+
+    let blocked_b = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND wait_event_type = 'Lock' \
+                       AND query LIKE '%unstarted_claim_attempts = NULL%' \
+                 )",
+            )
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("poll pg_stat_activity Part B");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(blocked_b.is_ok(), "Part B must block on push row lock");
+
+    s.after(32);
+    lock_b.commit().await.expect("release lock_b");
+    task_b
+        .await
+        .expect("join Part B")
+        .expect("Part B yields cleanly");
+
+    assert_eq!(s.store.pushes(), 0);
+    let (state_b, attempts_b, unstarted_b): (String, i32, Option<i32>) = sqlx::query_as(
+        "SELECT state, attempts, unstarted_claim_attempts \
+         FROM connector_order_push WHERE id = $1",
+    )
+    .bind(push_id)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("push row after lookup_first yield");
+    assert_eq!(state_b, "sending");
+    assert_eq!(attempts_b, 1);
+    assert_eq!(
+        unstarted_b,
+        Some(1),
+        "lookup_first yield must restore unstarted_claim_attempts = attempts"
+    );
+
+    // Next tick reclaims with `attempts = 1` (<= max_attempts = 1) and creates
+    // the remote order instead of quarantining as `max_attempts_exceeded`.
+    s.after(tick_secs);
+    worker::drive_pushes(&s.app.state, 10)
+        .await
+        .expect("next tick creates remote order at max_attempts = 1");
+    let (final_push_state, final_ext, final_reason, final_attempts) = s.push().await;
+    assert_eq!(final_push_state, "created");
+    assert_eq!(final_ext.as_deref(), Some("ext-1"));
+    assert_eq!(final_reason, None);
+    assert_eq!(final_attempts, 1);
+    assert_eq!(s.store.pushes(), 1);
+
+    // Part C: refund mirror action at `max_attempts = 1` stalls inside
+    // `mark_action_attempt_started_with_lease`, yields, refunds its attempt,
+    // and mirrors cleanly on the next tick.
+    queue_refund(&s, "rf-max1-yield", 1_500).await;
+    let action_id: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM connector_order_actions WHERE action_key = 'rf-max1-yield'",
+    )
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("refund action id");
+
+    let rt_gate = s.store.open_refunded_total_gate();
+    let state_c = s.app.state.clone();
+    let task_c = tokio::spawn(async move { worker::drive_actions(&state_c, 10).await });
+    rt_gate.entered.notified().await;
+    s.after(29);
+
+    let mut lock_c = s.app.pool.begin().await.expect("begin lock_c");
+    sqlx::query("SELECT id FROM connector_order_push WHERE id = $1 FOR UPDATE")
+        .bind(push_id)
+        .fetch_one(&mut *lock_c)
+        .await
+        .expect("lock push row for Part C");
+    rt_gate.release.notify_one();
+
+    let blocked_c = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND wait_event_type = 'Lock' \
+                       AND query LIKE '%FROM connector_order_push%' \
+                       AND query LIKE '%FOR NO KEY UPDATE%' \
+                 )",
+            )
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("poll pg_stat_activity Part C");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(blocked_c.is_ok(), "Part C must block on parent push lock");
+
+    s.after(32);
+    lock_c.commit().await.expect("release lock_c");
+    task_c
+        .await
+        .expect("join Part C")
+        .expect("Part C yields cleanly");
+
+    assert_eq!(s.store.refund_calls.load(Ordering::SeqCst), 0);
+    let (act_state, act_attempts, act_floor, act_lease): (
+        String,
+        i32,
+        i32,
+        Option<chrono::DateTime<chrono::Utc>>,
+    ) = sqlx::query_as(
+        "SELECT state, attempts, attempt_floor, lease_until \
+         FROM connector_order_actions WHERE id = $1",
+    )
+    .bind(action_id)
+    .fetch_one(&s.app.pool)
+    .await
+    .expect("action row after post-await yield");
+    assert_eq!(act_state, "pending");
+    assert_eq!(
+        act_attempts, 0,
+        "post-await action yield must refund its unstarted attempt"
+    );
+    assert_eq!(act_floor, 0);
+    assert_eq!(act_lease, None);
+
+    s.after(tick_secs);
+    worker::drive_actions(&s.app.state, 10)
+        .await
+        .expect("next tick mirrors refund cleanly at max_attempts = 1");
+    assert_eq!(s.store.refund_calls.load(Ordering::SeqCst), 1);
+    let final_act_state: String =
+        sqlx::query_scalar("SELECT state FROM connector_order_actions WHERE id = $1")
+            .bind(action_id)
+            .fetch_one(&s.app.pool)
+            .await
+            .expect("final action state");
+    assert_eq!(final_act_state, "done");
 }

@@ -45,7 +45,9 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-pub use config::{ConnectorSettings, MAX_CATALOG_PAGES_PER_POLL};
+pub use config::{
+    ConnectorSettings, MAX_CATALOG_PAGES_PER_POLL, MAX_MISSING_PRODUCT_CHECKS_PER_PASS,
+};
 pub use keys::ConnectorKeys;
 pub use provider::{ConnectorProvider, ProviderKind, ProviderRegistry};
 

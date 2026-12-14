@@ -1298,35 +1298,6 @@ pub async fn schedule_stock_refresh_retry(
     Ok(updated == 1)
 }
 
-/// Atomically replaces a completed refresh request (`expected_requested_at`)
-/// with a deferred retry timestamp (`retry_at`), or preserves any earlier
-/// concurrent refresh request when a newer one arrived in the meantime.
-pub async fn replace_stock_refresh_with_retry(
-    pool: &PgPool,
-    connection_id: Uuid,
-    expected_requested_at: DateTime<Utc>,
-    retry_at: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(&format!(
-        "UPDATE connector_connections \
-         SET stock_refresh_requested_at = CASE \
-                 WHEN stock_refresh_requested_at = $2 THEN $3 \
-                 ELSE COALESCE(LEAST(stock_refresh_requested_at, $3), $3) \
-             END, \
-             catalog_walk_refresh_prepared_at = CASE \
-                 WHEN stock_refresh_requested_at = $2 THEN NULL \
-                 ELSE catalog_walk_refresh_prepared_at \
-             END \
-         WHERE id = $1 AND status IN ({LIVE_STATES})"
-    ))
-    .bind(connection_id)
-    .bind(expected_requested_at)
-    .bind(retry_at)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// Clears a connection's stock refresh request only when both `requested_at`
 /// and `expected_generation` still match, preventing a completed or superseded
 /// refresh from clearing a newer mapping-save refresh stamped at the exact same

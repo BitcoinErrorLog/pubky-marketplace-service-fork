@@ -38,6 +38,10 @@ pub const APP_SECRET_RETENTION_SECONDS: i64 = 30 * 24 * 3600;
 pub const WEBHOOK_BODY_LIMIT: usize = 256 * 1024;
 pub const CALLBACK_BODY_LIMIT: usize = 64 * 1024;
 pub const MAX_CATALOG_PAGES_PER_POLL: usize = 50;
+/// Maximum sequential missing-product `fetch_product` verifications performed
+/// for one connection in a single poll or continuation pass so one store with
+/// many missing products cannot starve other stores.
+pub const MAX_MISSING_PRODUCT_CHECKS_PER_PASS: usize = 20;
 /// The longest `CONNECTOR_PROVIDER_TIMEOUT_SECONDS` accepted.
 pub const MAX_PROVIDER_TIMEOUT_SECONDS: u64 = 120;
 /// The longest `CONNECTOR_BACKOFF_MAX_SECONDS` accepted: one day.

@@ -33,7 +33,7 @@ use super::provider::{
 use super::refund;
 use super::stock::{self, StockOutcome};
 use super::store::{self, AlertKind, ConnectionRow, OpenError};
-use super::{ConnectorRuntime, MAX_CATALOG_PAGES_PER_POLL};
+use super::{ConnectorRuntime, MAX_CATALOG_PAGES_PER_POLL, MAX_MISSING_PRODUCT_CHECKS_PER_PASS};
 
 const MAX_BATCHES_PER_PASS: usize = 20;
 const MAX_ITEMS_PER_PASS: usize = 100;
@@ -387,7 +387,40 @@ async fn process_push(
         }
         return Ok(());
     }
-    if !ledger::mark_push_attempt_started(pool, &mut claim.row, state.clock.now()).await? {
+    let previous_lease = claim.row.lease_until;
+    let start_now = state.clock.now();
+    if !ledger::mark_push_attempt_started_with_lease(
+        pool,
+        &mut claim.row,
+        after(start_now, runtime.settings.lease),
+        start_now,
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let post_now = state.clock.now();
+    if previous_lease.is_some_and(|prev| post_now >= prev)
+        || claim
+            .row
+            .lease_until
+            .is_some_and(|until| after(post_now, runtime.settings.provider_timeout) >= until)
+    {
+        tracing::warn!(
+            push_id = %claim.row.id,
+            lookup_first = claim.lookup_first,
+            "push lease elapsed or is shorter than provider_timeout after marking attempt started; yielding before remote create"
+        );
+        let yield_now = state.clock.now();
+        let next_at = after(yield_now, runtime.settings.tick);
+        ledger::yield_started_push_before_send(
+            pool,
+            &claim.row,
+            claim.lookup_first,
+            next_at,
+            yield_now,
+        )
+        .await?;
         return Ok(());
     }
     match with_timeout(
@@ -674,6 +707,17 @@ async fn process_action(
             .await?;
             return Ok(());
         }
+        Ok(ActionOutcome::LeaseExpiredAfterStart) => {
+            let yield_now = state.clock.now();
+            ledger::yield_started_action_before_send(
+                pool,
+                &action,
+                after(yield_now, runtime.settings.tick),
+                yield_now,
+            )
+            .await?;
+            return Ok(());
+        }
         Ok(ActionOutcome::ClaimLost) => {
             return Ok(());
         }
@@ -750,6 +794,7 @@ async fn process_action(
 enum ActionOutcome {
     Done,
     LeaseExpired,
+    LeaseExpiredAfterStart,
     ClaimLost,
 }
 
@@ -777,8 +822,29 @@ async fn run_action(
                 pubky_order_id: push.pubky_order_id,
                 reason,
             };
-            if !ledger::mark_action_attempt_started(pool, action, clock.now()).await? {
+            let previous_lease = action.lease_until;
+            let start_now = clock.now();
+            if !ledger::mark_action_attempt_started_with_lease(
+                pool,
+                action,
+                after(start_now, runtime.settings.lease),
+                start_now,
+            )
+            .await?
+            {
                 return Ok(Ok(ActionOutcome::ClaimLost));
+            }
+            let post_now = clock.now();
+            if previous_lease.is_some_and(|prev| post_now >= prev)
+                || action
+                    .lease_until
+                    .is_some_and(|until| after(post_now, timeout) >= until)
+            {
+                tracing::warn!(
+                    action_id = %action.id,
+                    "cancel action lease elapsed or is shorter than provider_timeout after marking attempt started; yielding before cancel_order"
+                );
+                return Ok(Ok(ActionOutcome::LeaseExpiredAfterStart));
             }
             Ok(
                 with_timeout(timeout, provider.cancel_order(context, order, &cancel))
@@ -870,8 +936,29 @@ async fn run_action(
                 );
                 return Ok(Ok(ActionOutcome::LeaseExpired));
             }
-            if !ledger::mark_action_attempt_started(pool, action, clock.now()).await? {
+            let previous_lease = action.lease_until;
+            let start_now = clock.now();
+            if !ledger::mark_action_attempt_started_with_lease(
+                pool,
+                action,
+                after(start_now, runtime.settings.lease),
+                start_now,
+            )
+            .await?
+            {
                 return Ok(Ok(ActionOutcome::ClaimLost));
+            }
+            let post_now = clock.now();
+            if previous_lease.is_some_and(|prev| post_now >= prev)
+                || action
+                    .lease_until
+                    .is_some_and(|until| after(post_now, timeout) >= until)
+            {
+                tracing::warn!(
+                    action_id = %action.id,
+                    "refund action lease elapsed or is shorter than provider_timeout after marking attempt started; yielding before record_refund"
+                );
+                return Ok(Ok(ActionOutcome::LeaseExpiredAfterStart));
             }
             Ok(
                 with_timeout(timeout, provider.record_refund(context, order, &refund))
@@ -909,7 +996,7 @@ pub async fn poll_stock(state: &AppState) -> Result<u64, sqlx::Error> {
             runtime,
             &connection,
             MAX_CATALOG_PAGES_PER_POLL,
-            None,
+            CatalogPollMode::Periodic,
         )
         .await?;
         applied += outcome.applied;
@@ -958,7 +1045,7 @@ pub async fn continue_pending_stock_walks(state: &AppState) -> Result<u64, sqlx:
             runtime,
             &connection,
             MAX_CATALOG_PAGES_PER_CONTINUATION,
-            None,
+            CatalogPollMode::Continuation,
         )
         .await?;
         applied += outcome.applied;
@@ -989,7 +1076,9 @@ pub async fn refresh_requested_stock(state: &AppState) -> Result<u64, sqlx::Erro
             runtime,
             &connection,
             MAX_CATALOG_PAGES_PER_POLL,
-            Some(prepared_generation),
+            CatalogPollMode::RequestedRefresh {
+                expected_generation: prepared_generation,
+            },
         )
         .await?;
         applied += outcome.applied;
@@ -1231,13 +1320,40 @@ async fn clear_catalog_cursor_on_terminal_open_failure(
     Ok(false)
 }
 
+#[derive(Clone, Copy)]
+enum CatalogPollMode {
+    /// Periodic scheduled scan (`poll_stock`): starts a fresh catalog scan even
+    /// when only missing-product retries remain so a single persistently
+    /// failing product cannot starve catalog reads for other listings.
+    Periodic,
+    /// Bounded fast continuation (`continue_pending_stock_walks`): resumes
+    /// saved cursors or pending missing-product checks without restarting from
+    /// page 1.
+    Continuation,
+    /// Mapping-save or explicit stock refresh (`refresh_requested_stock`),
+    /// fenced to its prepared walk generation.
+    RequestedRefresh { expected_generation: i64 },
+}
+
+impl CatalogPollMode {
+    fn expected_generation(self) -> Option<i64> {
+        match self {
+            Self::RequestedRefresh {
+                expected_generation,
+            } => Some(expected_generation),
+            Self::Periodic | Self::Continuation => None,
+        }
+    }
+}
+
 async fn poll_connection_stock(
     state: &AppState,
     runtime: &ConnectorRuntime,
     connection: &store::ConnectionRow,
     max_pages: usize,
-    expected_generation: Option<i64>,
+    mode: CatalogPollMode,
 ) -> Result<CatalogPollOutcome, sqlx::Error> {
+    let expected_generation = mode.expected_generation();
     let Some(provider) = connection
         .provider_kind()
         .and_then(|kind| runtime.providers.get(kind))
@@ -1407,30 +1523,73 @@ async fn poll_connection_stock(
     // A remap bumps the generation. Capture the fence before reading the IDs so
     // a concurrent remap invalidates the walk instead of consuming its refresh.
     let linked = product_sync::linked_products(&state.pool, connection.id).await?;
+    struct InitialWalkState {
+        page: Option<String>,
+        walk_started: DateTime<Utc>,
+        prior_walk_started: Option<DateTime<Utc>>,
+        seen: std::collections::BTreeSet<String>,
+        resumed_missing: Option<Vec<String>>,
+        carried_missing: Vec<String>,
+    }
+
     let resumed_walk = saved.is_some();
-    let (mut page, walk_started, mut seen, resumed_missing): (
-        Option<String>,
-        chrono::DateTime<chrono::Utc>,
-        std::collections::BTreeSet<String>,
-        Option<Vec<String>>,
-    ) = match saved {
+    let InitialWalkState {
+        mut page,
+        walk_started,
+        prior_walk_started,
+        mut seen,
+        resumed_missing,
+        carried_missing,
+    } = match saved {
         Some(saved)
             if saved.next_page.is_none() && !saved.pending_missing_product_ids.is_empty() =>
         {
-            (
-                None,
-                saved.walk_started_at,
-                std::collections::BTreeSet::new(),
-                Some(saved.pending_missing_product_ids),
-            )
+            let poll_overdue = matches!(mode, CatalogPollMode::Continuation)
+                && chrono::Duration::from_std(runtime.settings.stock_poll_interval)
+                    .ok()
+                    .and_then(|interval| saved.walk_started_at.checked_add_signed(interval))
+                    .is_some_and(|due_at| due_at <= now);
+            if matches!(mode, CatalogPollMode::Periodic) || poll_overdue {
+                // Periodic polls — and continuations once `stock_poll_interval`
+                // has elapsed after `poll_stock` hit a transient retry backoff —
+                // must scan the catalog from page 1 so a single persistently
+                // failing missing product cannot starve live stock updates,
+                // while retaining pending retries across passes.
+                InitialWalkState {
+                    page: None,
+                    walk_started: now,
+                    prior_walk_started: Some(saved.walk_started_at),
+                    seen: std::collections::BTreeSet::new(),
+                    resumed_missing: None,
+                    carried_missing: saved.pending_missing_product_ids,
+                }
+            } else {
+                InitialWalkState {
+                    page: None,
+                    walk_started: saved.walk_started_at,
+                    prior_walk_started: Some(saved.walk_started_at),
+                    seen: std::collections::BTreeSet::new(),
+                    resumed_missing: Some(saved.pending_missing_product_ids),
+                    carried_missing: Vec::new(),
+                }
+            }
         }
-        Some(saved) => (
-            saved.next_page,
-            saved.walk_started_at,
-            saved.seen_product_ids.into_iter().collect(),
-            None,
-        ),
-        None => (None, now, std::collections::BTreeSet::new(), None),
+        Some(saved) => InitialWalkState {
+            page: saved.next_page,
+            walk_started: saved.walk_started_at,
+            prior_walk_started: None,
+            seen: saved.seen_product_ids.into_iter().collect(),
+            resumed_missing: None,
+            carried_missing: saved.pending_missing_product_ids,
+        },
+        None => InitialWalkState {
+            page: None,
+            walk_started: now,
+            prior_walk_started: None,
+            seen: std::collections::BTreeSet::new(),
+            resumed_missing: None,
+            carried_missing: Vec::new(),
+        },
     };
     let mut pages_fetched = 0usize;
     let mut stop = if resumed_missing.is_some() {
@@ -1564,9 +1723,32 @@ async fn poll_connection_stock(
     let mut provider_backoff = false;
     match stop {
         CatalogWalkStop::Complete => {
-            let verify_missing = resumed_missing.is_some() || resumed_walk || pages_fetched > 1;
+            let verify_missing = resumed_missing.is_some()
+                || !carried_missing.is_empty()
+                || resumed_walk
+                || pages_fetched > 1;
             let missing: Vec<String> = match resumed_missing {
                 Some(pending) => pending,
+                None if !carried_missing.is_empty() => {
+                    // Retain previously pending missing-product retries (still
+                    // linked and still absent from the fresh scan) ahead of
+                    // the rest of `linked - seen` so round-robin verification
+                    // never starves the tail across bounded passes.
+                    let mut combined: Vec<String> = Vec::new();
+                    let mut queued: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    for id in &carried_missing {
+                        if linked.contains(id) && !seen.contains(id) && queued.insert(id.as_str()) {
+                            combined.push(id.clone());
+                        }
+                    }
+                    for id in linked.difference(&seen) {
+                        if queued.insert(id.as_str()) {
+                            combined.push(id.clone());
+                        }
+                    }
+                    combined
+                }
                 None => linked.difference(&seen).cloned().collect(),
             };
             if !verify_missing || missing.is_empty() {
@@ -1617,10 +1799,18 @@ async fn poll_connection_stock(
                 let mut retry_missing: Vec<String> = Vec::new();
                 let mut remaining_from: Option<usize> = None;
                 let mut verify_error_delay: Option<(Duration, bool)> = None;
+                let mut checked = 0usize;
+                let mut budget_capped = false;
                 for (idx, product_id) in missing.iter().enumerate() {
                     if !linked.contains(product_id) {
                         continue;
                     }
+                    if checked >= MAX_MISSING_PRODUCT_CHECKS_PER_PASS {
+                        remaining_from = Some(idx);
+                        budget_capped = true;
+                        break;
+                    }
+                    checked += 1;
                     let mut stock_fences = store::snapshot_product_stock_fences(
                         &state.pool,
                         connection.id,
@@ -1686,7 +1876,7 @@ async fn poll_connection_stock(
                         Ok(None) => {
                             let observed = product_sync::observe_removed_fenced(
                                 &state.pool,
-                                walk_started,
+                                read_at,
                                 connection.id,
                                 product_id,
                                 fence.generation,
@@ -1791,13 +1981,13 @@ async fn poll_connection_stock(
                         std::collections::HashSet::new();
                     if let Some(start_idx) = remaining_from {
                         for id in &missing[start_idx..] {
-                            if queued.insert(id.as_str()) {
+                            if linked.contains(id) && queued.insert(id.as_str()) {
                                 remaining.push(id.clone());
                             }
                         }
                     }
                     for id in &retry_missing {
-                        if queued.insert(id.as_str()) {
+                        if linked.contains(id) && queued.insert(id.as_str()) {
                             remaining.push(id.clone());
                         }
                     }
@@ -1819,6 +2009,34 @@ async fn poll_connection_stock(
                             superseded = true;
                         } else {
                             completed = true;
+                        }
+                    } else if budget_capped && verify_error_delay.is_none() {
+                        // Stopped solely due to the per-pass verification cap:
+                        // persist the untouched tail (plus any conflicted
+                        // retries) as immediately due for the next continuation
+                        // pass without imposing provider backoff.
+                        if store::save_catalog_poll_state(
+                            &state.pool,
+                            connection.id,
+                            fence,
+                            None,
+                            walk_started,
+                            &[],
+                            &remaining,
+                            state.clock.now(),
+                            None,
+                        )
+                        .await?
+                        .is_none()
+                        {
+                            tracing::info!(
+                                connection_id = %connection.id,
+                                generation = fence.generation,
+                                "catalog walk superseded before saving budgeted missing-product checks; preserving newer walk state"
+                            );
+                            superseded = true;
+                        } else {
+                            cursor_saved = true;
                         }
                     } else {
                         let (delay, is_provider_backoff) = verify_error_delay.unwrap_or((
@@ -1873,6 +2091,10 @@ async fn poll_connection_stock(
         }
         CatalogWalkStop::PageCapPaused => {
             if let Some(next_page) = page.as_deref() {
+                let remaining_carried: Vec<String> = carried_missing
+                    .into_iter()
+                    .filter(|id| linked.contains(id) && !seen.contains(id))
+                    .collect();
                 let seen_vec: Vec<String> = seen.into_iter().collect();
                 if store::save_catalog_poll_state(
                     &state.pool,
@@ -1881,7 +2103,7 @@ async fn poll_connection_stock(
                     Some(next_page),
                     walk_started,
                     &seen_vec,
-                    &[],
+                    &remaining_carried,
                     state.clock.now(),
                     None,
                 )
@@ -1901,6 +2123,10 @@ async fn poll_connection_stock(
         }
         CatalogWalkStop::StockRetry => {
             let delay = runtime.settings.tick.min(super::config::MAX_RETRY_DELAY);
+            let remaining_carried: Vec<String> = carried_missing
+                .into_iter()
+                .filter(|id| linked.contains(id) && !seen.contains(id))
+                .collect();
             if let Some(retry_page) = page.as_deref() {
                 let seen_vec: Vec<String> = seen.into_iter().collect();
                 if store::save_catalog_poll_state(
@@ -1910,7 +2136,7 @@ async fn poll_connection_stock(
                     Some(retry_page),
                     walk_started,
                     &seen_vec,
-                    &[],
+                    &remaining_carried,
                     after(state.clock.now(), delay),
                     None,
                 )
@@ -1926,6 +2152,35 @@ async fn poll_connection_stock(
                 } else {
                     cursor_saved = true;
                 }
+            } else if !remaining_carried.is_empty() {
+                // Keep `cursor_saved = false` so callers like `poll_stock`
+                // still schedule a full-scan retry (`stock_refresh_requested_at`)
+                // instead of dropping page 1 and pages 2..N to a missing-only
+                // continuation, and preserve `prior_walk_started` so an overdue
+                // continuation also promotes back to page 1.
+                if store::save_catalog_poll_state(
+                    &state.pool,
+                    connection.id,
+                    fence,
+                    None,
+                    prior_walk_started.unwrap_or(walk_started),
+                    &[],
+                    &remaining_carried,
+                    after(state.clock.now(), delay),
+                    None,
+                )
+                .await?
+                .is_none()
+                {
+                    tracing::info!(
+                        connection_id = %connection.id,
+                        generation = fence.generation,
+                        "catalog walk superseded before page-1 stock-retry deferral; preserving newer walk state"
+                    );
+                    superseded = true;
+                } else {
+                    deferred_retry = Some(delay);
+                }
             } else {
                 deferred_retry = Some(delay);
             }
@@ -1940,6 +2195,10 @@ async fn poll_connection_stock(
                     .max(runtime.settings.tick)
                     .min(super::config::MAX_RETRY_DELAY);
                 let retry_at = after(state.clock.now(), delay);
+                let remaining_carried: Vec<String> = carried_missing
+                    .into_iter()
+                    .filter(|id| linked.contains(id) && !seen.contains(id))
+                    .collect();
                 let seen_vec: Vec<String> = seen.into_iter().collect();
                 if store::save_catalog_poll_state(
                     &state.pool,
@@ -1948,7 +2207,7 @@ async fn poll_connection_stock(
                     Some(next_page),
                     walk_started,
                     &seen_vec,
-                    &[],
+                    &remaining_carried,
                     retry_at,
                     Some(retry_at),
                 )
