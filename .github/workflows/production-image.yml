@@ -17,11 +17,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: production-image-${{ github.ref }}-${{ github.event.inputs.source_sha || github.sha }}
+  group: production-image-${{ github.event_name }}-${{ github.ref }}-${{ github.event.inputs.source_sha || github.sha }}
   cancel-in-progress: false
 
 env:
-  IMAGE_NAME: pubky-market-service
+  RELEASE_IMAGE_NAME: pubky-market-service
+  SHA_IMAGE_NAME: pubky-marketplace-service
   SOURCE_SHA: ${{ github.event.inputs.source_sha || github.sha }}
 
 jobs:
@@ -50,17 +51,44 @@ jobs:
         id: meta
         env:
           RAW_SOURCE_SHA: ${{ env.SOURCE_SHA }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           set -eu
           owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
           sha="$(printf '%s' "$RAW_SOURCE_SHA" | tr '[:upper:]' '[:lower:]')"
+          github_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]')"
           case "$sha" in
             *[!0-9a-f]*|'') echo "SOURCE_SHA must be 40-character hex" >&2; exit 1 ;;
           esac
           test "${#sha}" -eq 40
+          # Release promotion is strictly bound to pushed v*.*.* tags; manual
+          # workflow_dispatch and branch builds remain SHA-only on the existing
+          # pubky-marketplace-service package.
+          is_release=false
+          image_name="$SHA_IMAGE_NAME"
+          version="$sha"
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            if ! printf '%s\n' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "unexpected release tag format: $REF_NAME" >&2
+              exit 1
+            fi
+            if [ "$sha" != "$github_sha" ]; then
+              echo "release tag build SOURCE_SHA ($sha) must match GITHUB_SHA ($github_sha)" >&2
+              exit 1
+            fi
+            is_release=true
+            image_name="$RELEASE_IMAGE_NAME"
+            version="$REF_NAME"
+          fi
           echo "owner=$owner" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/$owner/$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "image_name=$image_name" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/$owner/$image_name" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "is_release=$is_release" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Check out exact source SHA
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -71,21 +99,29 @@ jobs:
       - name: Validate source SHA
         env:
           SOURCE_SHA: ${{ steps.meta.outputs.sha }}
+          IS_RELEASE: ${{ steps.meta.outputs.is_release }}
+          REF_NAME: ${{ github.ref_name }}
           GITHUB_SHA: ${{ github.sha }}
-          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -eu
+          github_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]')"
           test "$SOURCE_SHA" = "$(git rev-parse HEAD)"
           git fetch -q origin main
-          # Release tag pushes must always point to a commit on origin/main.
-          # Candidate staging builds dispatch from a branch (`gh workflow run --ref`)
-          # or push a `cursor/marketplace-image-*` branch and publish `:sha-<sha>` only.
-          if [ "$REF_TYPE" = "tag" ]; then
+          # Release tag pushes must always point to a commit on origin/main and
+          # match the commit resolved by the pushed tag.
+          # Candidate staging builds dispatch via workflow_dispatch or push a
+          # `cursor/marketplace-image-*` branch and publish `:sha-<sha>` only to
+          # `pubky-marketplace-service`.
+          if [ "$IS_RELEASE" = "true" ]; then
+            test "$SOURCE_SHA" = "$github_sha"
+            git fetch -q origin "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
+            tag_commit="$(git rev-parse "refs/tags/$REF_NAME^{commit}")"
+            test "$tag_commit" = "$SOURCE_SHA"
             git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main
           elif ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main; then
-            if [ "$SOURCE_SHA" != "$GITHUB_SHA" ]; then
-              git fetch -q origin "$GITHUB_SHA"
-              git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
+            if [ "$SOURCE_SHA" != "$github_sha" ]; then
+              git fetch -q origin "$github_sha"
+              git merge-base --is-ancestor "$SOURCE_SHA" "$github_sha"
             fi
           fi
           test -f Dockerfile
@@ -118,7 +154,7 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ steps.meta.outputs.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ github.ref_type == 'tag' && github.ref_name || steps.meta.outputs.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
           outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Export platform digest
@@ -144,28 +180,60 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    concurrency:
-      group: pubky-market-service-ghcr-publish
-      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
+    outputs:
+      owner: ${{ steps.meta.outputs.owner }}
+      image_name: ${{ steps.meta.outputs.image_name }}
+      image: ${{ steps.meta.outputs.image }}
+      sha: ${{ steps.meta.outputs.sha }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+      promote_latest_candidate: ${{ steps.meta.outputs.promote_latest_candidate }}
+      index_digest: ${{ steps.publish.outputs.index_digest }}
 
     steps:
-      - name: Normalize source SHA
+      - name: Resolve image name and normalized source SHA
         id: meta
         env:
           RAW_SOURCE_SHA: ${{ env.SOURCE_SHA }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           set -eu
           owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
           sha="$(printf '%s' "$RAW_SOURCE_SHA" | tr '[:upper:]' '[:lower:]')"
+          github_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]')"
           case "$sha" in
             *[!0-9a-f]*|'') echo "SOURCE_SHA must be 40-character hex" >&2; exit 1 ;;
           esac
           test "${#sha}" -eq 40
+          is_release=false
+          promote_latest_candidate=false
+          image_name="$SHA_IMAGE_NAME"
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            if ! printf '%s\n' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "unexpected release tag format: $REF_NAME" >&2
+              exit 1
+            fi
+            if [ "$sha" != "$github_sha" ]; then
+              echo "release tag build SOURCE_SHA ($sha) must match GITHUB_SHA ($github_sha)" >&2
+              exit 1
+            fi
+            is_release=true
+            image_name="$RELEASE_IMAGE_NAME"
+            if printf '%s\n' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              promote_latest_candidate=true
+            fi
+          fi
           echo "owner=$owner" >> "$GITHUB_OUTPUT"
+          echo "image_name=$image_name" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/$owner/$image_name" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "is_release=$is_release" >> "$GITHUB_OUTPUT"
+          echo "promote_latest_candidate=$promote_latest_candidate" >> "$GITHUB_OUTPUT"
 
       - name: Check out exact source SHA
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -192,13 +260,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Verify platform artifacts, publish multi-arch index, and promote tags
+      - name: Verify platform artifacts, publish multi-arch index, and promote release tag
+        id: publish
         shell: bash
         env:
           OWNER: ${{ steps.meta.outputs.owner }}
+          IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
           SOURCE_SHA: ${{ steps.meta.outputs.sha }}
+          IS_RELEASE: ${{ steps.meta.outputs.is_release }}
+          EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -264,7 +337,7 @@ jobs:
           case "$arm64_img_digest" in sha256:*) ;; *) echo "missing arm64 image digest" >&2; exit 1 ;; esac
 
           # Stage B: Assemble immutable sha-<SOURCE_SHA> index and verify per-subject
-          # attestations + end-to-end pull BEFORE moving any release or mutable tag.
+          # attestations + end-to-end pull BEFORE moving any release tag.
           docker buildx imagetools create \
             --tag "$image:sha-$SOURCE_SHA" \
             "$image@$amd64_digest" \
@@ -293,36 +366,24 @@ jobs:
           test "$arch" = amd64
           test "$img_user" = market:market
 
-          # Stage C: Promote release / mutable tags only after all verification passed.
+          # Stage C: Promote immutable release tag only for verified v*.*.* tag
+          # pushes bound to SOURCE_SHA. Manual workflow_dispatch and branch builds
+          # remain SHA-only; mutable :latest updates run in promote-latest.
           tags_json=("$image:sha-$SOURCE_SHA")
           primary_tag="sha-$SOURCE_SHA"
-          release_tag_args=()
 
-          if [ "$REF_TYPE" = "tag" ] && [ -n "$REF_NAME" ]; then
-            release_tag_args+=(--tag "$image:$REF_NAME")
+          if [ "$IS_RELEASE" = "true" ] && [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ] && [ -n "$REF_NAME" ]; then
+            github_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]')"
+            test "$SOURCE_SHA" = "$github_sha"
+            printf '%s\n' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+            git fetch -q origin "+refs/tags/$REF_NAME:refs/tags/$REF_NAME"
+            tag_commit="$(git rev-parse "refs/tags/$REF_NAME^{commit}")"
+            test "$tag_commit" = "$SOURCE_SHA"
+            docker buildx imagetools create --tag "$image:$REF_NAME" "$image@$index_digest"
+            promoted_digest="$(docker buildx imagetools inspect "$image:$REF_NAME" --format '{{.Manifest.Digest}}')"
+            test "$promoted_digest" = "$index_digest"
             tags_json+=("$image:$REF_NAME")
             primary_tag="$REF_NAME"
-            # Refresh tags inside the serialized merge job so an older tag finishing
-            # after a newer tag cannot move :latest backward.
-            # Only move :latest for the newest stable vX.Y.Z semver tag.
-            stable_pattern='^v[0-9]+\.[0-9]+\.[0-9]+$'
-            if printf '%s\n' "$REF_NAME" | grep -Eq "$stable_pattern"; then
-              git fetch -q --tags --force origin
-              newest="$(git tag -l --sort=-v:refname 'v*' |
-                STABLE="$stable_pattern" awk '$0 ~ ENVIRON["STABLE"] && !found { print; found = 1 }')"
-              if [ "$REF_NAME" = "$newest" ]; then
-                release_tag_args+=(--tag "$image:latest")
-                tags_json+=("$image:latest")
-              else
-                echo "::warning::$REF_NAME is not the newest stable tag ('${newest:-none}'), leaving :latest unchanged"
-              fi
-            fi
-          fi
-
-          if [ "${#release_tag_args[@]}" -gt 0 ]; then
-            docker buildx imagetools create "${release_tag_args[@]}" "$image@$index_digest"
-            promoted_digest="$(docker buildx imagetools inspect "$image:$primary_tag" --format '{{.Manifest.Digest}}')"
-            test "$promoted_digest" = "$index_digest"
           fi
 
           # Stage D: Verify anonymous public pullability (zero GITHUB_TOKEN auth).
@@ -348,6 +409,8 @@ jobs:
             echo "::error::${image}@${index_digest} failed anonymous GHCR manifest verification (HTTP ${anon_manifest_code}, digest '${anon_digest}'). Ensure https://github.com/orgs/${OWNER}/packages/container/${IMAGE_NAME}/settings is Public." >&2
             exit 1
           fi
+
+          echo "index_digest=$index_digest" >> "$GITHUB_OUTPUT"
 
           {
             echo "### Published multi-arch production image"
@@ -393,3 +456,84 @@ jobs:
           name: marketplace-service-production-image-publish-${{ steps.meta.outputs.sha }}
           path: ${{ runner.temp }}/production-image/publish-evidence.json
           retention-days: 14
+
+  promote-latest:
+    name: Promote :latest tag
+    needs: merge
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' && needs.merge.outputs.is_release == 'true' && needs.merge.outputs.promote_latest_candidate == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: pubky-market-service-ghcr-latest
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Check out exact source SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.merge.outputs.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          version: v0.39.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote :latest if newest stable release
+        shell: bash
+        env:
+          IMAGE: ${{ needs.merge.outputs.image }}
+          SOURCE_SHA: ${{ needs.merge.outputs.sha }}
+          INDEX_DIGEST: ${{ needs.merge.outputs.index_digest }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+          test "$EVENT_NAME" = "push"
+          test "$REF_TYPE" = "tag"
+          stable_pattern='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          printf '%s\n' "$REF_NAME" | grep -Eq "$stable_pattern"
+          github_sha="$(printf '%s' "$GITHUB_SHA" | tr '[:upper:]' '[:lower:]')"
+          test "$SOURCE_SHA" = "$github_sha"
+          case "$INDEX_DIGEST" in sha256:*) ;; *) echo "missing multi-arch index digest" >&2; exit 1 ;; esac
+
+          # Refresh tags inside the serialized :latest job so an older tag
+          # finishing after a newer tag cannot move :latest backward.
+          git fetch -q --tags --force origin
+          git fetch -q origin main
+          tag_commit="$(git rev-parse "refs/tags/$REF_NAME^{commit}")"
+          test "$tag_commit" = "$SOURCE_SHA"
+          git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main
+
+          newest="$(git tag -l --sort=-v:refname 'v*' |
+            STABLE="$stable_pattern" awk '$0 ~ ENVIRON["STABLE"] && !found { print; found = 1 }')"
+          if [ "$REF_NAME" = "$newest" ]; then
+            docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$INDEX_DIGEST"
+            promoted_digest="$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{.Manifest.Digest}}')"
+            test "$promoted_digest" = "$INDEX_DIGEST"
+            {
+              echo "### Promoted mutable :latest tag"
+              echo "- release tag: \`$REF_NAME\`"
+              echo "- immutable index: \`$IMAGE:latest@$INDEX_DIGEST\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::$REF_NAME is not the newest stable tag ('${newest:-none}'), leaving :latest unchanged"
+            {
+              echo "### Skipped :latest update"
+              echo "- release tag: \`$REF_NAME\` (newest stable: \`${newest:-none}\`)"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
