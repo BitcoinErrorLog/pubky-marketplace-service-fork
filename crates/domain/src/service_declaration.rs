@@ -19,7 +19,51 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use url::{Origin, Url};
 
-use crate::pubky::is_valid_pubky;
+use crate::pubky::{encode_pubky, is_valid_pubky, Z_BASE_32_ALPHABET};
+
+/// Decodes a 52-character z-base-32 pubky into its 32 raw bytes without
+/// validating the 4 unused trailing padding bits in the final character.
+fn decode_z32_pubky_bytes(value: &str) -> Option<[u8; 32]> {
+    if !is_valid_pubky(value) {
+        return None;
+    }
+    let alphabet = Z_BASE_32_ALPHABET.as_bytes();
+    let mut accumulator: u32 = 0;
+    let mut bit_count: u32 = 0;
+    let mut out = [0u8; 32];
+    let mut out_idx: usize = 0;
+    for &byte in value.as_bytes() {
+        let digit = alphabet.iter().position(|&c| c == byte)?;
+        let digit = u32::try_from(digit).ok()?;
+        accumulator = (accumulator << 5) | digit;
+        bit_count += 5;
+        if bit_count >= 8 {
+            bit_count -= 8;
+            let slot = out.get_mut(out_idx)?;
+            *slot = ((accumulator >> bit_count) & 0xff) as u8;
+            out_idx += 1;
+            accumulator &= (1_u32 << bit_count) - 1;
+        }
+    }
+    if out_idx != 32 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Decodes a canonical 52-character z-base-32 pubky into its 32 raw key bytes.
+///
+/// 52 z-base-32 characters carry 260 bits for a 256-bit Ed25519 public key, so
+/// the 4 low bits of the final character are unused padding and must be zero.
+/// Re-encoding the decoded 32 bytes and requiring exact equality with `value`
+/// rejects every non-canonical spelling (such as changing a trailing `y` to `b`).
+fn decode_canonical_pubky(value: &str) -> Option<[u8; 32]> {
+    let bytes = decode_z32_pubky_bytes(value)?;
+    if encode_pubky(&bytes) != value {
+        return None;
+    }
+    Some(bytes)
+}
 
 /// Seller-owned homeserver path for the service declaration record.
 pub const SERVICES_RECORD_PATH: &str = "/pub/pubky.app/marketplace/v1/services.json";
@@ -117,7 +161,8 @@ impl CanonicalOrigin {
     ///
     /// Appropriate for `PUBLIC_SERVICE_ORIGIN` (which may use `http://localhost`
     /// in local deployments or tests). Rejects credentials, query strings,
-    /// fragments, control characters, port 0, and oversized inputs.
+    /// fragments, control characters, port 0, and inputs whose raw form or
+    /// canonical ASCII origin exceeds 300 characters.
     pub fn parse(raw: &str) -> Result<Self, OriginError> {
         parse_origin_inner(raw, false)
     }
@@ -125,7 +170,8 @@ impl CanonicalOrigin {
     /// Parses and normalizes an `https`-only URL to its WHATWG ASCII origin.
     ///
     /// Mirrors `shop.json`'s `transactionService` constraint: plain `https` URL
-    /// of at most 300 characters, with no credentials, query, or fragment.
+    /// whose raw input and canonical ASCII origin are each at most 300
+    /// characters, with no credentials, query, or fragment.
     pub fn parse_https(raw: &str) -> Result<Self, OriginError> {
         parse_origin_inner(raw, true)
     }
@@ -206,8 +252,19 @@ fn parse_origin_inner(raw: &str, require_https: bool) -> Result<CanonicalOrigin,
     if parsed.port() == Some(0) {
         return Err(OriginError::InvalidPort);
     }
-    match parsed.origin() {
-        Origin::Tuple(_, _, _) => Ok(CanonicalOrigin(parsed.origin().ascii_serialization())),
+    let origin = parsed.origin();
+    match origin {
+        Origin::Tuple(_, _, _) => {
+            let serialized = origin.ascii_serialization();
+            let canonical_len = serialized.chars().count();
+            if canonical_len > MAX_TRANSACTION_SERVICE_URL_CHARS {
+                return Err(OriginError::TooLong {
+                    length: canonical_len,
+                    max: MAX_TRANSACTION_SERVICE_URL_CHARS,
+                });
+            }
+            Ok(CanonicalOrigin(serialized))
+        }
         Origin::Opaque(_) => Err(OriginError::OpaqueOrigin),
     }
 }
@@ -463,9 +520,9 @@ pub enum ParseDeclarationError {
 impl fmt::Display for ParseDeclarationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidExpectedOwnerPubky => {
-                f.write_str("expected seller pubky must be a 52-character z-base-32 pubky")
-            }
+            Self::InvalidExpectedOwnerPubky => f.write_str(
+                "expected seller pubky must be a canonical 52-character z-base-32 pubky",
+            ),
             Self::PayloadTooLarge { size, max } => {
                 write!(
                     f,
@@ -486,7 +543,10 @@ impl fmt::Display for ParseDeclarationError {
                 write!(f, "unsupported recordType `{record_type}`")
             }
             Self::InvalidPubky { field } => {
-                write!(f, "`{field}` must be a 52-character z-base-32 pubky")
+                write!(
+                    f,
+                    "`{field}` must be a canonical 52-character z-base-32 pubky"
+                )
             }
             Self::OwnerPubkyMismatch => {
                 f.write_str("`ownerPubky` does not match the path owner pubky")
@@ -669,9 +729,9 @@ pub fn parse_services_record(
     raw_bytes: &[u8],
     expected_owner_pubky: &str,
 ) -> Result<VerifiedDeclaration, ParseDeclarationError> {
-    if !is_valid_pubky(expected_owner_pubky) {
+    let Some(expected_owner_bytes) = decode_canonical_pubky(expected_owner_pubky) else {
         return Err(ParseDeclarationError::InvalidExpectedOwnerPubky);
-    }
+    };
     if raw_bytes.len() > MAX_SERVICES_RECORD_BYTES {
         return Err(ParseDeclarationError::PayloadTooLarge {
             size: raw_bytes.len(),
@@ -701,12 +761,12 @@ pub fn parse_services_record(
     }
 
     let owner_pubky = required_str(obj, "ownerPubky")?;
-    if !is_valid_pubky(owner_pubky) {
+    let Some(owner_bytes) = decode_canonical_pubky(owner_pubky) else {
         return Err(ParseDeclarationError::InvalidPubky {
             field: Cow::Borrowed("ownerPubky"),
         });
-    }
-    if owner_pubky != expected_owner_pubky {
+    };
+    if owner_bytes != expected_owner_bytes || owner_pubky != expected_owner_pubky {
         return Err(ParseDeclarationError::OwnerPubkyMismatch);
     }
 
@@ -923,7 +983,7 @@ fn parse_endpoint(
         )))?;
 
     let provider = required_str(obj, "provider")?;
-    if !is_valid_pubky(provider) {
+    if decode_canonical_pubky(provider).is_none() {
         return Err(ParseDeclarationError::InvalidPubky {
             field: Cow::Borrowed("provider"),
         });
@@ -1006,7 +1066,7 @@ fn parse_endpoint(
                 .ok_or(ParseDeclarationError::InvalidFieldType(Cow::Borrowed(
                     "attestor",
                 )))?;
-            if !is_valid_pubky(s) {
+            if decode_canonical_pubky(s).is_none() {
                 return Err(ParseDeclarationError::InvalidPubky {
                     field: Cow::Borrowed("attestor"),
                 });
@@ -1038,7 +1098,7 @@ fn parse_signing_keys(value: &Value) -> Result<Vec<DeclaredSigningKey>, ParseDec
         });
     }
 
-    let mut seen_in_endpoint = BTreeSet::new();
+    let mut seen_in_endpoint: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut keys = Vec::with_capacity(arr.len());
     for entry in arr {
         let obj = entry
@@ -1047,12 +1107,12 @@ fn parse_signing_keys(value: &Value) -> Result<Vec<DeclaredSigningKey>, ParseDec
                 "signingKeys[]",
             )))?;
         let pubky = required_str(obj, "pubky")?;
-        if !is_valid_pubky(pubky) {
+        let Some(key_bytes) = decode_canonical_pubky(pubky) else {
             return Err(ParseDeclarationError::InvalidPubky {
                 field: Cow::Borrowed("signingKeys[].pubky"),
             });
-        }
-        if !seen_in_endpoint.insert(pubky.to_string()) {
+        };
+        if !seen_in_endpoint.insert(key_bytes) {
             return Err(ParseDeclarationError::DuplicateSigningKeyInEndpoint {
                 signing_key: pubky.to_string(),
             });
@@ -1162,18 +1222,30 @@ fn validate_order_invariants(order: &OrderServiceConfig) -> Result<(), ParseDecl
     }
 
     // 4. One signing key may belong to only one provider across all entries.
-    let mut key_owner: BTreeMap<&str, &str> = BTreeMap::new();
+    // Keyed on decoded 32-byte keys so aliases cannot bypass cross-provider
+    // uniqueness even independently of canonical z32 validation.
+    let mut key_owner: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
     for ep in &endpoints {
+        let Some(provider_bytes) = decode_z32_pubky_bytes(&ep.provider) else {
+            return Err(ParseDeclarationError::InvalidPubky {
+                field: Cow::Borrowed("provider"),
+            });
+        };
         if let Some(keys) = ep.signing_keys.as_ref() {
             for key in keys {
-                if let Some(&existing_provider) = key_owner.get(key.pubky.as_str()) {
-                    if existing_provider != ep.provider {
+                let Some(key_bytes) = decode_z32_pubky_bytes(&key.pubky) else {
+                    return Err(ParseDeclarationError::InvalidPubky {
+                        field: Cow::Borrowed("signingKeys[].pubky"),
+                    });
+                };
+                if let Some(&existing_provider) = key_owner.get(&key_bytes) {
+                    if existing_provider != provider_bytes {
                         return Err(ParseDeclarationError::SigningKeySharedAcrossProviders {
                             signing_key: key.pubky.clone(),
                         });
                     }
                 } else {
-                    key_owner.insert(key.pubky.as_str(), ep.provider.as_str());
+                    key_owner.insert(key_bytes, provider_bytes);
                 }
             }
         }
@@ -1344,7 +1416,7 @@ pub fn observe_services_record(
 ) -> ObservationOutcome {
     let unchanged_seen = previous_seen.cloned();
 
-    if !is_valid_pubky(seller_pubky) {
+    if decode_canonical_pubky(seller_pubky).is_none() {
         return ObservationOutcome {
             next_seen: unchanged_seen,
             observation: DeclarationObservation::Unreadable(UnreadableReason::Invalid(
@@ -1451,7 +1523,7 @@ impl fmt::Display for ServiceIdentityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidProviderKey => {
-                f.write_str("service provider key must be a 52-character z-base-32 pubky")
+                f.write_str("service provider key must be a canonical 52-character z-base-32 pubky")
             }
         }
     }
@@ -1474,7 +1546,7 @@ impl ServiceIdentity {
         is_default_service: bool,
     ) -> Result<Self, ServiceIdentityError> {
         if let Some(ref key) = provider_key {
-            if !is_valid_pubky(key) {
+            if decode_canonical_pubky(key).is_none() {
                 return Err(ServiceIdentityError::InvalidProviderKey);
             }
         }
@@ -2159,7 +2231,6 @@ fn evaluate_shop_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pubky::encode_pubky;
     use chrono::TimeZone;
     use serde_json::json;
 
@@ -4616,5 +4687,453 @@ mod tests {
             parse_services_record(&early_compromised, &seller),
             Err(ParseDeclarationError::SigningKeyCompromisedBeforeValidFrom)
         );
+    }
+
+    #[test]
+    fn rejects_non_canonical_z32_signing_keys_and_enforces_byte_keyed_uniqueness() {
+        let seller = pk(1);
+        let provider_a = pk(2);
+        let provider_b = pk(3);
+
+        // Even-LSB key ends in `y`; flipping trailing `y` -> `b` changes only an
+        // unused padding bit and decodes to the exact same 32 bytes.
+        let key_a = pk(10);
+        assert!(key_a.ends_with('y'));
+        let mut key_a_noncanonical = key_a.clone();
+        key_a_noncanonical.pop();
+        key_a_noncanonical.push('b');
+        assert!(is_valid_pubky(&key_a_noncanonical));
+        assert_eq!(
+            decode_z32_pubky_bytes(&key_a_noncanonical),
+            decode_z32_pubky_bytes(&key_a)
+        );
+        assert_eq!(decode_canonical_pubky(&key_a), Some([10u8; 32]));
+        assert_eq!(decode_canonical_pubky(&key_a_noncanonical), None);
+
+        // Verify all 32 alphabet characters in the final position (51):
+        // indices 0..16 (`0b0xxxx`) all decode to the same even-LSB 32 bytes with
+        // only `'y'` canonical; indices 16..32 (`0b1xxxx`) all decode to the same
+        // odd-LSB 32 bytes with only `'o'` canonical.
+        let prefix = &key_a[..51];
+        let mut expected_odd_bytes = [10u8; 32];
+        expected_odd_bytes[31] |= 1;
+        for (idx, ch) in Z_BASE_32_ALPHABET.chars().enumerate() {
+            let candidate = format!("{prefix}{ch}");
+            if idx < 16 {
+                assert_eq!(
+                    decode_z32_pubky_bytes(&candidate),
+                    Some([10u8; 32]),
+                    "even-LSB alias `{ch}` decodes to identical bytes"
+                );
+                assert_eq!(
+                    decode_canonical_pubky(&candidate).is_some(),
+                    ch == 'y',
+                    "even-LSB trailing char `{ch}`"
+                );
+            } else {
+                assert_eq!(
+                    decode_z32_pubky_bytes(&candidate),
+                    Some(expected_odd_bytes),
+                    "odd-LSB alias `{ch}` decodes to identical bytes"
+                );
+                assert_eq!(
+                    decode_canonical_pubky(&candidate).is_some(),
+                    ch == 'o',
+                    "odd-LSB trailing char `{ch}`"
+                );
+            }
+        }
+
+        // Exact review repro: provider A uses canonical `...y`, provider B uses
+        // non-canonical `...b` for the same 32-byte signing key.
+        let shared_noncanonical = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "recordType": "services",
+            "ownerPubky": seller,
+            "revision": 100,
+            "updatedAt": "2026-12-14T12:00:00Z",
+            "order": {
+                "previous": [{
+                    "provider": provider_a,
+                    "acceptsFrom": "2026-10-01T00:00:00Z",
+                    "acceptsUntil": "2026-11-01T00:00:00Z",
+                    "signingKeys": [{
+                        "pubky": key_a,
+                        "validFrom": "2026-09-01T00:00:00Z"
+                    }]
+                }],
+                "current": {
+                    "provider": provider_b,
+                    "acceptsFrom": "2026-11-01T00:00:00Z",
+                    "signingKeys": [{
+                        "pubky": key_a_noncanonical,
+                        "validFrom": "2026-10-01T00:00:00Z"
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_services_record(&shared_noncanonical, &seller),
+            Err(ParseDeclarationError::InvalidPubky {
+                field: Cow::Borrowed("signingKeys[].pubky"),
+            })
+        );
+
+        // Same endpoint listing canonical + non-canonical spelling is rejected as InvalidPubky.
+        let dup_noncanonical_same_ep = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "recordType": "services",
+            "ownerPubky": seller,
+            "revision": 100,
+            "updatedAt": "2026-12-14T12:00:00Z",
+            "order": {
+                "current": {
+                    "provider": provider_a,
+                    "acceptsFrom": "2026-11-01T00:00:00Z",
+                    "signingKeys": [
+                        {
+                            "pubky": key_a,
+                            "validFrom": "2026-09-01T00:00:00Z"
+                        },
+                        {
+                            "pubky": key_a_noncanonical,
+                            "validFrom": "2026-10-01T00:00:00Z"
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_services_record(&dup_noncanonical_same_ep, &seller),
+            Err(ParseDeclarationError::InvalidPubky {
+                field: Cow::Borrowed("signingKeys[].pubky"),
+            })
+        );
+
+        // Same endpoint listing the canonical key twice is rejected by the byte-keyed set.
+        let dup_canonical_same_ep = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "recordType": "services",
+            "ownerPubky": seller,
+            "revision": 100,
+            "updatedAt": "2026-12-14T12:00:00Z",
+            "order": {
+                "current": {
+                    "provider": provider_a,
+                    "acceptsFrom": "2026-11-01T00:00:00Z",
+                    "signingKeys": [
+                        {
+                            "pubky": key_a,
+                            "validFrom": "2026-09-01T00:00:00Z"
+                        },
+                        {
+                            "pubky": key_a,
+                            "validFrom": "2026-10-01T00:00:00Z"
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_services_record(&dup_canonical_same_ep, &seller),
+            Err(ParseDeclarationError::DuplicateSigningKeyInEndpoint {
+                signing_key: key_a.clone(),
+            })
+        );
+
+        // Defense in depth: even when `validate_order_invariants` is called directly
+        // with aliased spellings (`...y` vs `...b`), its `[u8; 32]`-keyed provider map
+        // still rejects the cross-provider collision.
+        let aliased_order = OrderServiceConfig {
+            previous: vec![DeclaredEndpoint {
+                provider: provider_a.clone(),
+                accepts_from: Some(dt(1_700_000_000)),
+                accepts_until: Some(dt(1_700_003_600)),
+                generation: None,
+                signing_keys: Some(vec![DeclaredSigningKey {
+                    pubky: key_a.clone(),
+                    valid_from: dt(1_699_000_000),
+                    valid_until: None,
+                    compromised_from: None,
+                }]),
+                attestor: None,
+            }],
+            current: Some(DeclaredEndpoint {
+                provider: provider_b,
+                accepts_from: Some(dt(1_700_003_600)),
+                accepts_until: None,
+                generation: None,
+                signing_keys: Some(vec![DeclaredSigningKey {
+                    pubky: key_a_noncanonical.clone(),
+                    valid_from: dt(1_699_000_000),
+                    valid_until: None,
+                    compromised_from: None,
+                }]),
+                attestor: None,
+            }),
+        };
+        assert_eq!(
+            validate_order_invariants(&aliased_order),
+            Err(ParseDeclarationError::SigningKeySharedAcrossProviders {
+                signing_key: key_a_noncanonical,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_non_canonical_z32_pubky_on_all_other_validation_sites() {
+        let canonical = pk(20);
+        assert!(canonical.ends_with('y'));
+        let mut non_canonical = canonical.clone();
+        non_canonical.pop();
+        non_canonical.push('b');
+        let valid_other = pk(22);
+
+        // 1. expected_owner_pubky in parse_services_record
+        let valid_payload = phase1_json(&canonical, 100, "2026-12-14T12:00:00Z", None);
+        assert_eq!(
+            parse_services_record(&valid_payload, &non_canonical),
+            Err(ParseDeclarationError::InvalidExpectedOwnerPubky)
+        );
+
+        // 2. ownerPubky in services.json
+        let bad_owner_payload = phase1_json(&non_canonical, 100, "2026-12-14T12:00:00Z", None);
+        assert_eq!(
+            parse_services_record(&bad_owner_payload, &canonical),
+            Err(ParseDeclarationError::InvalidPubky {
+                field: Cow::Borrowed("ownerPubky"),
+            })
+        );
+
+        // 3. order.current.provider
+        let bad_current_provider = phase1_json(
+            &canonical,
+            100,
+            "2026-12-14T12:00:00Z",
+            Some((&non_canonical, Some("2026-12-14T12:00:00Z"))),
+        );
+        assert_eq!(
+            parse_services_record(&bad_current_provider, &canonical),
+            Err(ParseDeclarationError::InvalidPubky {
+                field: Cow::Borrowed("provider"),
+            })
+        );
+
+        // 4. order.previous[].provider
+        let bad_prev_provider = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "recordType": "services",
+            "ownerPubky": canonical,
+            "revision": 100,
+            "updatedAt": "2026-12-14T12:00:00Z",
+            "order": {
+                "previous": [{
+                    "provider": non_canonical,
+                    "acceptsFrom": "2026-10-01T00:00:00Z",
+                    "acceptsUntil": "2026-11-01T00:00:00Z"
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_services_record(&bad_prev_provider, &canonical),
+            Err(ParseDeclarationError::InvalidPubky {
+                field: Cow::Borrowed("provider"),
+            })
+        );
+
+        // 5. order.current.attestor & order.previous[].attestor
+        let bad_current_attestor = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "recordType": "services",
+            "ownerPubky": canonical,
+            "revision": 100,
+            "updatedAt": "2026-12-14T12:00:00Z",
+            "order": {
+                "current": {
+                    "provider": valid_other,
+                    "attestor": non_canonical
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_services_record(&bad_current_attestor, &canonical),
+            Err(ParseDeclarationError::InvalidPubky {
+                field: Cow::Borrowed("attestor"),
+            })
+        );
+
+        let bad_prev_attestor = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "recordType": "services",
+            "ownerPubky": canonical,
+            "revision": 100,
+            "updatedAt": "2026-12-14T12:00:00Z",
+            "order": {
+                "previous": [{
+                    "provider": valid_other,
+                    "acceptsFrom": "2026-10-01T00:00:00Z",
+                    "acceptsUntil": "2026-11-01T00:00:00Z",
+                    "attestor": non_canonical
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            parse_services_record(&bad_prev_attestor, &canonical),
+            Err(ParseDeclarationError::InvalidPubky {
+                field: Cow::Borrowed("attestor"),
+            })
+        );
+
+        // 6. observe_services_record seller_pubky
+        let obs = observe_services_record(
+            None,
+            &non_canonical,
+            ServicesFetch::NotFound,
+            dt(1_797_249_600),
+        );
+        assert_eq!(
+            obs.observation,
+            DeclarationObservation::Unreadable(UnreadableReason::Invalid(
+                ParseDeclarationError::InvalidExpectedOwnerPubky
+            ))
+        );
+
+        // 7. ServiceIdentity::new provider_key
+        assert_eq!(
+            ServiceIdentity::new(Some(non_canonical), None, false),
+            Err(ServiceIdentityError::InvalidProviderKey)
+        );
+    }
+
+    #[test]
+    fn canonical_origin_rejects_idn_expanding_over_300_ascii_chars_and_roundtrips_valid_idn_stop_record(
+    ) {
+        let seller = pk(1);
+        let now = dt(1_797_249_600);
+        let default_service = ServiceIdentity::new(
+            None,
+            Some(CanonicalOrigin::parse_https("https://api.market.example").unwrap()),
+            true,
+        )
+        .unwrap();
+
+        // Exact review repro: 95-char internationalized URL expands via IDNA/punycode
+        // (`ü` -> `xn--tda`) to 335 ASCII characters (`8 + 40 * 8 + 7 = 335`).
+        let idn_95 = format!("https://{}example", "ü.".repeat(40));
+        assert_eq!(idn_95.chars().count(), 95);
+        assert_eq!(
+            Url::parse(&idn_95)
+                .unwrap()
+                .origin()
+                .ascii_serialization()
+                .len(),
+            335
+        );
+        assert_eq!(
+            CanonicalOrigin::parse_https(&idn_95),
+            Err(OriginError::TooLong {
+                length: 335,
+                max: MAX_TRANSACTION_SERVICE_URL_CHARS,
+            })
+        );
+        assert_eq!(
+            CanonicalOrigin::parse(&idn_95),
+            Err(OriginError::TooLong {
+                length: 335,
+                max: MAX_TRANSACTION_SERVICE_URL_CHARS,
+            })
+        );
+        assert_eq!(
+            parse_shop_transaction_service(&json!({ "transactionService": idn_95 })),
+            ShopTransactionService::Malformed(OriginError::TooLong {
+                length: 335,
+                max: MAX_TRANSACTION_SERVICE_URL_CHARS,
+            })
+        );
+
+        // Evaluating a shop.json carrying the oversized IDN fails closed as
+        // MalformedTransactionService and produces a round-trippable SellerStopRecord.
+        let bad_shop = json!({ "transactionService": idn_95 });
+        let bad_eval = evaluate_seller_declaration(
+            &default_service,
+            &SellerDeclarationState::default(),
+            &seller,
+            ServicesFetch::NotFound,
+            ShopRecordFetch::Found(&bad_shop),
+            now,
+        );
+        assert_eq!(
+            bad_eval.new_hold_decision,
+            HoldAdmissionDecision::Refuse(StopReason::MalformedTransactionService(
+                OriginError::TooLong {
+                    length: 335,
+                    max: MAX_TRANSACTION_SERVICE_URL_CHARS,
+                }
+            ))
+        );
+        let bad_stop = bad_eval.next_state.stop.as_ref().expect("stop recorded");
+        assert!(bad_stop.shop_origin_refused);
+        let bad_stop_json = serde_json::to_string(bad_stop).expect("serializes bad stop");
+        let bad_stop_rt: SellerStopRecord =
+            serde_json::from_str(&bad_stop_json).expect("deserializes bad stop");
+        assert_eq!(&bad_stop_rt, bad_stop);
+
+        // Exact boundary: 300-char canonical ASCII origin accepted, 301-char rejected.
+        // `https://` (8) + 36 * `xn--tda.` (288) + `a.co` (4) = 300 ASCII chars.
+        let idn_300 = format!("https://{}a.co", "ü.".repeat(36));
+        assert_eq!(idn_300.chars().count(), 84);
+        let parsed_300 =
+            CanonicalOrigin::parse_https(&idn_300).expect("exact 300-char ASCII IDN accepted");
+        assert_eq!(parsed_300.as_str().len(), MAX_TRANSACTION_SERVICE_URL_CHARS);
+
+        let idn_301 = format!("https://{}ab.co", "ü.".repeat(36));
+        assert_eq!(idn_301.chars().count(), 85);
+        assert_eq!(
+            CanonicalOrigin::parse_https(&idn_301),
+            Err(OriginError::TooLong {
+                length: MAX_TRANSACTION_SERVICE_URL_CHARS + 1,
+                max: MAX_TRANSACTION_SERVICE_URL_CHARS,
+            })
+        );
+
+        // Valid IDNs (both typical and exact 300-char boundary) produce a DifferentOrigin
+        // SellerStopRecord that round-trips losslessly through serde JSON string and Value.
+        for valid_idn in ["https://bücher.example.com/store", idn_300.as_str()] {
+            let expected_origin =
+                CanonicalOrigin::parse_https(valid_idn).expect("valid IDN origin");
+            let shop = json!({ "transactionService": valid_idn });
+            let eval = evaluate_seller_declaration(
+                &default_service,
+                &SellerDeclarationState::default(),
+                &seller,
+                ServicesFetch::NotFound,
+                ShopRecordFetch::Found(&shop),
+                now,
+            );
+            assert_eq!(
+                eval.new_hold_decision,
+                HoldAdmissionDecision::Refuse(StopReason::DifferentOrigin {
+                    declared_origin: expected_origin,
+                })
+            );
+            let stop = eval.next_state.stop.as_ref().expect("DifferentOrigin stop");
+            assert!(stop.shop_origin_refused);
+
+            let stop_json = serde_json::to_string(stop).expect("serializes stop record");
+            let stop_rt: SellerStopRecord =
+                serde_json::from_str(&stop_json).expect("deserializes stop record");
+            assert_eq!(&stop_rt, stop);
+
+            let state_val = serde_json::to_value(&eval.next_state).expect("serializes state");
+            let state_rt: SellerDeclarationState =
+                serde_json::from_value(state_val).expect("deserializes state");
+            assert_eq!(state_rt, eval.next_state);
+        }
     }
 }
