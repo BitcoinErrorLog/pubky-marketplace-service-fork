@@ -2,123 +2,382 @@ name: Production image
 
 on:
   push:
+    tags:
+      - 'v*.*.*'
     branches:
-      - "cursor/marketplace-image-*"
+      - 'cursor/marketplace-image-*'
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Exact 40-character git SHA to build (origin/main ancestor, or the dispatched workflow ref)
-        required: true
+        description: Optional 40-character git SHA to build (origin/main ancestor, or the dispatched workflow ref)
+        required: false
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: production-image-${{ github.event.inputs.source_sha || github.sha }}
+  group: production-image-${{ github.ref }}-${{ github.event.inputs.source_sha || github.sha }}
   cancel-in-progress: false
 
 env:
-  IMAGE_NAME: pubky-marketplace-service
-  SOURCE_SHA: ${{ github.event.inputs.source_sha || '2f844c1084c432d8dd6d7e66c320dcaeeb9eb02e' }}
+  IMAGE_NAME: pubky-market-service
+  SOURCE_SHA: ${{ github.event.inputs.source_sha || github.sha }}
 
 jobs:
-  publish:
-    name: Publish immutable production image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+
     steps:
       # GHCR names must be lowercase, and the owner follows the repository
       # through a transfer.
-      - name: Resolve image name from repository owner
+      - name: Resolve image name and normalized source SHA
+        id: meta
+        env:
+          RAW_SOURCE_SHA: ${{ env.SOURCE_SHA }}
         run: |
           set -eu
           owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          echo "IMAGE=ghcr.io/$owner/$IMAGE_NAME" >> "$GITHUB_ENV"
+          sha="$(printf '%s' "$RAW_SOURCE_SHA" | tr '[:upper:]' '[:lower:]')"
+          case "$sha" in
+            *[!0-9a-f]*|'') echo "SOURCE_SHA must be 40-character hex" >&2; exit 1 ;;
+          esac
+          test "${#sha}" -eq 40
+          echo "owner=$owner" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/$owner/$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Check out exact source SHA
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-          ref: ${{ github.event.inputs.source_sha || '2f844c1084c432d8dd6d7e66c320dcaeeb9eb02e' }}
+          ref: ${{ steps.meta.outputs.sha }}
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Log in to GHCR
+      - name: Validate source SHA
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
-
-      - name: Publish linux/amd64 image
-        env:
-          SOURCE_SHA: ${{ env.SOURCE_SHA }}
+          SOURCE_SHA: ${{ steps.meta.outputs.sha }}
           GITHUB_SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -eu
-          case "$SOURCE_SHA" in
-            *[!0-9a-fA-F]*|'') echo "SOURCE_SHA must be hex" >&2; exit 1 ;;
-          esac
-          test "${#SOURCE_SHA}" -eq 40
           test "$SOURCE_SHA" = "$(git rev-parse HEAD)"
           git fetch -q origin main
-          # Production builds must be on origin/main. Candidate staging builds
-          # dispatch this workflow from a branch (`gh workflow run --ref`) with
-          # source_sha equal to that ref (or an ancestor of github.sha).
-          if ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main; then
+          # Release tag pushes must always point to a commit on origin/main.
+          # Candidate staging builds dispatch from a branch (`gh workflow run --ref`)
+          # or push a `cursor/marketplace-image-*` branch and publish `:sha-<sha>` only.
+          if [ "$REF_TYPE" = "tag" ]; then
+            git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main
+          elif ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main; then
             if [ "$SOURCE_SHA" != "$GITHUB_SHA" ]; then
               git fetch -q origin "$GITHUB_SHA"
               git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
             fi
           fi
           test -f Dockerfile
-          metadata_file="$RUNNER_TEMP/production-image-push-metadata.json"
-          mkdir -p "$(dirname "$metadata_file")" "$RUNNER_TEMP/production-image"
-          docker buildx build \
-            --file Dockerfile \
-            --platform linux/amd64 \
-            --build-arg "GIT_COMMIT=$SOURCE_SHA" \
-            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --tag "$IMAGE:sha-$SOURCE_SHA" \
-            --provenance=true \
-            --sbom=true \
-            --push \
-            --metadata-file "$metadata_file" \
-            .
-          digest="$(jq -r '."containerimage.digest" // empty' "$metadata_file")"
-          case "$digest" in sha256:*) ;; *) echo "missing image digest" >&2; exit 1 ;; esac
-          docker pull --platform linux/amd64 "$IMAGE@$digest"
-          revision="$(docker image inspect "$IMAGE@$digest" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
-          arch="$(docker image inspect "$IMAGE@$digest" --format '{{.Architecture}}')"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          version: v0.39.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push platform digest
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha,scope=pubky-market-service-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=pubky-market-service-${{ matrix.arch }}
+          build-args: |
+            GIT_COMMIT=${{ steps.meta.outputs.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.meta.outputs.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ github.ref_type == 'tag' && github.ref_name || steps.meta.outputs.sha }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export platform digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          case "$DIGEST" in sha256:*) ;; *) echo "missing image digest" >&2; exit 1 ;; esac
+          mkdir -p "$RUNNER_TEMP/digests"
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digests/$ARCH"
+
+      - name: Upload platform digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: service-digest-${{ matrix.arch }}-${{ steps.meta.outputs.sha }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish multi-arch production image
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Normalize source SHA
+        id: meta
+        env:
+          RAW_SOURCE_SHA: ${{ env.SOURCE_SHA }}
+        run: |
+          set -eu
+          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          sha="$(printf '%s' "$RAW_SOURCE_SHA" | tr '[:upper:]' '[:lower:]')"
+          case "$sha" in
+            *[!0-9a-f]*|'') echo "SOURCE_SHA must be 40-character hex" >&2; exit 1 ;;
+          esac
+          test "${#sha}" -eq 40
+          echo "owner=$owner" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check out exact source SHA
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          ref: ${{ steps.meta.outputs.sha }}
+
+      - name: Download platform digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: service-digest-*-${{ steps.meta.outputs.sha }}
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          version: v0.39.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify platform artifacts, publish multi-arch index, and promote tags
+        shell: bash
+        env:
+          OWNER: ${{ steps.meta.outputs.owner }}
+          SOURCE_SHA: ${{ steps.meta.outputs.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="$OWNER/$IMAGE_NAME"
+          image="ghcr.io/$repo"
+          amd64_digest="$(tr -d '[:space:]' < "$RUNNER_TEMP/digests/amd64")"
+          arm64_digest="$(tr -d '[:space:]' < "$RUNNER_TEMP/digests/arm64")"
+          case "$amd64_digest" in sha256:*) ;; *) echo "missing amd64 digest" >&2; exit 1 ;; esac
+          case "$arm64_digest" in sha256:*) ;; *) echo "missing arm64 digest" >&2; exit 1 ;; esac
+
+          # Stage A: Verify both platform indexes, per-subject attestations, revisions,
+          # architectures, and non-root user BEFORE creating or moving any tag.
+          auth_tok="$(curl -fsSL -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull" | jq -r '.token // empty')"
+          test -n "$auth_tok"
+
+          verify_platform() {
+            local arch="$1"
+            local plat_index_digest="$2"
+            local raw_file="$RUNNER_TEMP/plat-${arch}.raw.json"
+            docker buildx imagetools inspect "$image@$plat_index_digest" --raw > "$raw_file"
+
+            local img_digest
+            img_digest="$(jq -er --arg arch "$arch" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+              | if length == 1 then .[0].digest else error("expected exactly 1 linux/" + $arch + " manifest") end
+            ' "$raw_file")"
+
+            jq -e --arg subj "$img_digest" '
+              ([.manifests[] | select(
+                .annotations["vnd.docker.reference.type"] == "attestation-manifest" and
+                .annotations["vnd.docker.reference.digest"] == $subj
+              )] | length) >= 1
+            ' "$raw_file" > /dev/null
+
+            local cfg_digest
+            cfg_digest="$(curl -fsSL \
+              -H "Authorization: Bearer $auth_tok" \
+              -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io/v2/${repo}/manifests/${img_digest}" | jq -er '.config.digest')"
+
+            curl -fsSL -H "Authorization: Bearer $auth_tok" \
+              "https://ghcr.io/v2/${repo}/blobs/${cfg_digest}" | jq -e \
+              --arg arch "$arch" \
+              --arg sha "$SOURCE_SHA" \
+              '
+                .os == "linux" and
+                .architecture == $arch and
+                .config.Labels["org.opencontainers.image.revision"] == $sha and
+                .config.User == "market:market"
+              ' > /dev/null
+
+            printf '%s\n' "$img_digest"
+          }
+
+          amd64_img_digest="$(verify_platform amd64 "$amd64_digest")"
+          arm64_img_digest="$(verify_platform arm64 "$arm64_digest")"
+
+          # Stage B: Assemble immutable sha-<SOURCE_SHA> index and verify per-subject
+          # attestations + end-to-end pull BEFORE moving any release or mutable tag.
+          docker buildx imagetools create \
+            --tag "$image:sha-$SOURCE_SHA" \
+            "$image@$amd64_digest" \
+            "$image@$arm64_digest"
+
+          index_file="$RUNNER_TEMP/index.raw.json"
+          docker buildx imagetools inspect "$image:sha-$SOURCE_SHA" --raw > "$index_file"
+          index_digest="$(docker buildx imagetools inspect "$image:sha-$SOURCE_SHA" --format '{{.Manifest.Digest}}')"
+          case "$index_digest" in sha256:*) ;; *) echo "missing multi-arch index digest" >&2; exit 1 ;; esac
+
+          jq -e \
+            --arg amd64_subj "$amd64_img_digest" \
+            --arg arm64_subj "$arm64_img_digest" \
+            '
+              ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64_subj)] | length) == 1 and
+              ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64_subj)] | length) == 1 and
+              ([.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $amd64_subj)] | length) >= 1 and
+              ([.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $arm64_subj)] | length) >= 1
+            ' "$index_file" > /dev/null
+
+          docker pull --platform linux/amd64 "$image@$index_digest"
+          revision="$(docker image inspect "$image@$index_digest" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
+          arch="$(docker image inspect "$image@$index_digest" --format '{{.Architecture}}')"
+          img_user="$(docker image inspect "$image@$index_digest" --format '{{.Config.User}}')"
           test "$revision" = "$SOURCE_SHA"
           test "$arch" = amd64
+          test "$img_user" = market:market
+
+          # Stage C: Promote release / mutable tags only after all verification passed.
+          tags_json=("$image:sha-$SOURCE_SHA")
+          primary_tag="sha-$SOURCE_SHA"
+          release_tag_args=()
+
+          if [ "$REF_TYPE" = "tag" ] && [ -n "$REF_NAME" ]; then
+            release_tag_args+=(--tag "$image:$REF_NAME")
+            tags_json+=("$image:$REF_NAME")
+            primary_tag="$REF_NAME"
+            # Only move :latest for the newest stable vX.Y.Z semver tag.
+            stable_pattern='^v[0-9]+\.[0-9]+\.[0-9]+$'
+            if printf '%s\n' "$REF_NAME" | grep -Eq "$stable_pattern"; then
+              newest="$(git tag -l --sort=-v:refname 'v*' |
+                STABLE="$stable_pattern" awk '$0 ~ ENVIRON["STABLE"] && !found { print; found = 1 }')"
+              if [ "$REF_NAME" = "$newest" ]; then
+                release_tag_args+=(--tag "$image:latest")
+                tags_json+=("$image:latest")
+              else
+                echo "::warning::$REF_NAME is not the newest stable tag ('${newest:-none}'), leaving :latest unchanged"
+              fi
+            fi
+          fi
+
+          if [ "${#release_tag_args[@]}" -gt 0 ]; then
+            docker buildx imagetools create "${release_tag_args[@]}" "$image@$index_digest"
+            promoted_digest="$(docker buildx imagetools inspect "$image:$primary_tag" --format '{{.Manifest.Digest}}')"
+            test "$promoted_digest" = "$index_digest"
+          fi
+
+          # Stage D: Verify anonymous public pullability (zero GITHUB_TOKEN auth).
+          anon_tok_body="$RUNNER_TEMP/anon-token.json"
+          anon_tok_code="$(curl -sS -o "$anon_tok_body" -w '%{http_code}' \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull")"
+          anon_tok=""
+          if [ "$anon_tok_code" = "200" ]; then
+            anon_tok="$(jq -r '.token // empty' "$anon_tok_body")"
+          fi
+          if [ "$anon_tok_code" != "200" ] || [ -z "$anon_tok" ]; then
+            echo "::error::${image}@${index_digest} is not anonymously pullable (GHCR anonymous token HTTP ${anon_tok_code}). New organization GHCR packages default to private; an org owner must set https://github.com/orgs/${OWNER}/packages/container/${IMAGE_NAME}/settings to Public and re-run." >&2
+            exit 1
+          fi
+
+          anon_hdr="$RUNNER_TEMP/anon-manifest.headers"
+          anon_manifest_code="$(curl -sS -D "$anon_hdr" -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $anon_tok" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json" \
+            "https://ghcr.io/v2/${repo}/manifests/${index_digest}")"
+          anon_digest="$(awk 'tolower($1) == "docker-content-digest:" { sub(/\r$/, "", $2); print $2; exit }' "$anon_hdr")"
+          if [ "$anon_manifest_code" != "200" ] || [ "$anon_digest" != "$index_digest" ]; then
+            echo "::error::${image}@${index_digest} failed anonymous GHCR manifest verification (HTTP ${anon_manifest_code}, digest '${anon_digest}'). Ensure https://github.com/orgs/${OWNER}/packages/container/${IMAGE_NAME}/settings is Public." >&2
+            exit 1
+          fi
+
           {
-            echo "### Published production image"
+            echo "### Published multi-arch production image"
             echo "- source SHA: \`$SOURCE_SHA\`"
-            echo "- platform: linux/amd64"
-            echo "- immutable image: \`$IMAGE@$digest\`"
+            echo "- platforms: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- immutable index: \`$image:$primary_tag@$index_digest\`"
+            echo "- anonymous GHCR pull: verified (HTTP 200)"
+            echo "- tags: $(printf '`%s` ' "${tags_json[@]}")"
           } >> "$GITHUB_STEP_SUMMARY"
+
+          mkdir -p "$RUNNER_TEMP/production-image"
           jq -n \
-            --arg immutable_image "$IMAGE@$digest" \
-            --arg digest "$digest" \
+            --arg immutable_image "$image:$primary_tag@$index_digest" \
+            --arg digest "$index_digest" \
             --arg source_sha "$SOURCE_SHA" \
             --arg architecture "$arch" \
-            --slurpfile buildx_push_metadata "$metadata_file" \
+            --arg amd64_digest "$amd64_digest" \
+            --arg arm64_digest "$arm64_digest" \
+            --arg amd64_image_digest "$amd64_img_digest" \
+            --arg arm64_image_digest "$arm64_img_digest" \
+            --argjson tags "$(printf '%s\n' "${tags_json[@]}" | jq -R . | jq -s .)" \
             '{
               immutable_image: $immutable_image,
               digest: $digest,
               source_sha: $source_sha,
               architecture: $architecture,
-              buildx_push_metadata: $buildx_push_metadata[0]
+              platforms: ["linux/amd64", "linux/arm64"],
+              anonymous_pull_verified: true,
+              platform_digests: {
+                amd64: $amd64_digest,
+                arm64: $arm64_digest
+              },
+              platform_image_digests: {
+                amd64: $amd64_image_digest,
+                arm64: $arm64_image_digest
+              },
+              tags: $tags
             }' > "$RUNNER_TEMP/production-image/publish-evidence.json"
 
       - name: Upload publish evidence
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: marketplace-service-production-image-publish-${{ env.SOURCE_SHA }}
+          name: marketplace-service-production-image-publish-${{ steps.meta.outputs.sha }}
           path: ${{ runner.temp }}/production-image/publish-evidence.json
           retention-days: 14
