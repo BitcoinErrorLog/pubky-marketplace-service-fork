@@ -2668,6 +2668,7 @@ name = "marketplace-domain"
 version = "0.1.0"
 dependencies = [
  "base32",
+ "blake3",
  "chrono",
  "pubky-market-specs",
  "regex",
