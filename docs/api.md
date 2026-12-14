@@ -2370,6 +2370,16 @@ Liveness plus a capability summary. Always `200` while the process is up:
     "provider": "blocktank",
     "pinned": true,
     "currencies": ["USD", "EUR", "CHF", "GBP", "JPY", "CAD", "AUD"]
+  },
+  "capabilities": {
+    "shipping_thresholds": false,
+    "promo_codes": false,
+    "bitcoin_rail_discount": false,
+    "offer_automation": false,
+    "seller_private_meta": false,
+    "max_order_quantity_caps": false,
+    "solo_store_presentation": false,
+    "transactional_email": false
   }
 }
 ```
@@ -2426,8 +2436,15 @@ yet to confirm (see
 `digital_release` is the deployment's `DIGITAL_RELEASE` (`seller` or
 `payment`); a paid order with instant digital lines carries its frozen
 `digital_release` and `digital_released_at` (see
-[Digital delivery](../README.md#digital-delivery)). A health
-check must not treat these flags as failures.
+[Digital delivery](../README.md#digital-delivery)). `capabilities` is an
+additive `snake_case` feature-availability map (`shipping_thresholds`,
+`promo_codes`, `bitcoin_rail_discount`, `offer_automation`,
+`seller_private_meta`, `max_order_quantity_caps`, `solo_store_presentation`,
+`transactional_email`) appended alongside all existing flat top-level keys;
+flags default fail-closed (`false`) until their feature is implemented and
+configured, and Solo-only flags (`solo_store_presentation`,
+`transactional_email`) are always `false` when `store.mode` is `marketplace`. A
+health check must not treat these flags as failures.
 
 ### `GET /ready`
 

@@ -497,6 +497,11 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         .payment_availability
         .rail_snapshot(state.clock.now())
         .await;
+    let capabilities = crate::capabilities::ServiceCapabilities::resolve(
+        &state.config.store_mode,
+        &active,
+        &state.config,
+    );
     let mut body = json!({
         "status": "ok",
         "offer_checkout": true,
@@ -526,6 +531,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
                 .map(marketplace_domain::currency::Currency::code)
                 .collect::<Vec<_>>(),
         },
+        "capabilities": capabilities,
     });
     // Present only while the USDT flag is on, so the body is byte-identical
     // to a build without USDT otherwise. The Shop reads exactly this key.

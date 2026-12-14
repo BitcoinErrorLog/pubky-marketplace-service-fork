@@ -212,6 +212,52 @@ pub(crate) async fn session_actor(state: &AppState, headers: &HeaderMap) -> Opti
         .map(|session| session.actor.0)
 }
 
+/// Resolves the active session's actor from the `Authorization: Bearer` header
+/// for outer guards that run before [`require_session`], returning the same
+/// `401` (or `500` on lookup failure) responses as [`require_session`].
+/// Read-only: does not record session use.
+pub(crate) async fn verify_bearer_actor(
+    state: &AppState,
+    headers: &HeaderMap,
+    route: &str,
+) -> Result<String, Response> {
+    let token = match bearer_from_headers(headers) {
+        Ok(Some(token)) => token,
+        Ok(None) | Err(_) => {
+            tracing::warn!(
+                route,
+                status = StatusCode::UNAUTHORIZED.as_u16(),
+                reason = "MISSING_OR_MALFORMED_BEARER",
+                "auth.rejected"
+            );
+            return Err(auth_error(
+                StatusCode::UNAUTHORIZED,
+                "A session bearer token is required.",
+            ));
+        }
+    };
+    let now = state.clock.now();
+    match resolve_active_session(&state.pool, &token, now).await {
+        Ok(Some(session)) => Ok(session.actor.0),
+        Ok(None) => {
+            tracing::warn!(
+                route,
+                status = StatusCode::UNAUTHORIZED.as_u16(),
+                reason = "INVALID_OR_EXPIRED_SESSION",
+                "auth.rejected"
+            );
+            Err(invalid_session_response())
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "failed to resolve session");
+            Err(auth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Session lookup failed.",
+            ))
+        }
+    }
+}
+
 async fn record_session_use(pool: &sqlx::PgPool, token_hash: &[u8], now: DateTime<Utc>) {
     if let Err(error) = sqlx::query(
         "UPDATE auth_sessions SET last_used_at = $2 WHERE token_hash = $1 \

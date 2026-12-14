@@ -16,6 +16,7 @@ pub mod attestor_records;
 pub mod auth;
 pub mod automation;
 pub mod bitcoin_review;
+pub mod capabilities;
 pub mod clock;
 pub mod command_flight;
 pub mod commerce_region;
