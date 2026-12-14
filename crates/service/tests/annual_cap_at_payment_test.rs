@@ -10,9 +10,10 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
 use common::paykit_review::{enable_bitcoin, poll_now, resolve_call, status_confirmed};
 use common::{
-    checkout_command_with_id, execute, indexed_command_id, new_actor, payment_command,
-    register_sat_command, send, spawn_fake_homeserver, test_app_with_payments_config,
-    with_shop_homeserver, FakeHomeserver, FakePaykit, TestActor, TestApp,
+    checkout_command_with_id, execute, indexed_command_id, listing_aggregate, new_actor,
+    payment_command, register_sat_command, send, spawn_fake_homeserver,
+    test_app_with_payments_config, with_shop_homeserver, FakeHomeserver, FakePaykit, TestActor,
+    TestApp,
 };
 use marketplace_service::clock::Clock;
 use marketplace_service::config::Config;
@@ -123,8 +124,8 @@ impl Fixture {
 async fn place(fx: &Fixture, number: u64) -> (StatusCode, Value, Option<Placed>) {
     let buyer = new_actor(&fx.app).await;
     let revision: i64 =
-        sqlx::query_scalar("SELECT server_revision FROM listings WHERE seller_pubky = $1")
-            .bind(&fx.seller.pubky)
+        sqlx::query_scalar("SELECT server_revision FROM listings WHERE aggregate_id = $1")
+            .bind(listing_aggregate(&fx.seller.pubky))
             .fetch_one(&fx.app.pool)
             .await
             .expect("listing revision");
@@ -776,8 +777,8 @@ async fn place_at_valid_session(
         .await
         .expect("extend buyer session into 2027");
     let revision: i64 =
-        sqlx::query_scalar("SELECT server_revision FROM listings WHERE seller_pubky = $1")
-            .bind(&fx.seller.pubky)
+        sqlx::query_scalar("SELECT server_revision FROM listings WHERE aggregate_id = $1")
+            .bind(listing_aggregate(&fx.seller.pubky))
             .fetch_one(&fx.app.pool)
             .await
             .expect("listing revision");
