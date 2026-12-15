@@ -136,7 +136,9 @@ step.
 
 The service ships as the container image built from the [`Dockerfile`](Dockerfile)
 (published by `.github/workflows/production-image.yml` as
-`ghcr.io/pubky/pubky-marketplace-service`). Team deployments (staging, then
+`ghcr.io/pubky/pubky-market-service` for `v*.*.*` release tags and
+`ghcr.io/pubky/pubky-marketplace-service:sha-<SHA>` for branch and manual
+`workflow_dispatch` builds). Team deployments (staging, then
 production) run on Synonym's GCP and are deployed through
 [pubky/shop-migration](https://github.com/pubky/shop-migration); infrastructure,
 pins and environment values live there. This repository carries no
