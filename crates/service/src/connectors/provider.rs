@@ -27,7 +27,7 @@
 //! * No method may log, return or store the credential bytes or an app
 //!   secret.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -750,6 +750,22 @@ pub trait ConnectorProvider: Send + Sync + 'static {
         connection: &ConnectionContext,
         page: Option<&str>,
     ) -> Result<CatalogPage, ProviderError>;
+
+    /// One page of the catalog filtered to `selected_ids` (`GET /catalog?selected=true`).
+    ///
+    /// Providers whose catalog read does extra per-product work (such as
+    /// fetching variations for each variable product) override this so
+    /// unselected products do not trigger extra store requests or timeouts.
+    /// Providers without per-product fan-out keep the default; the route still
+    /// enforces the selection filter.
+    async fn list_selected_catalog(
+        &self,
+        connection: &ConnectionContext,
+        page: Option<&str>,
+        _selected_ids: &HashSet<String>,
+    ) -> Result<CatalogPage, ProviderError> {
+        self.list_catalog(connection, page).await
+    }
 
     /// The variant, and its total sellable stock, behind a store inventory
     /// item (see [`InboundEvent::InventoryChanged`]). `Ok(None)` when the

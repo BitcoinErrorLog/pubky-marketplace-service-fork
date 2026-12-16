@@ -1672,3 +1672,652 @@ async fn a_retry_after_beyond_any_date_is_cut_to_a_day() {
         );
     }
 }
+
+fn synthetic_connection(provider: &WooCommerceProvider, site: &str) -> ConnectionContext {
+    ConnectionContext {
+        connection_id: Uuid::new_v4(),
+        seller_pubky: "seller".into(),
+        shop: provider.normalize_shop(site).expect("shop"),
+        scopes: vec!["read_write".into()],
+        credentials: StoredCredentials::new(
+            "ck_test".into(),
+            "cs_test".into(),
+            AuthMode::Basic,
+            "a".repeat(64),
+        )
+        .into_secret(),
+        app: None,
+    }
+}
+
+fn variable_product_json(id: i64, name: &str, variation_ids: Vec<i64>) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "type": "variable",
+        "status": "publish",
+        "permalink": format!("https://shop.example/product/{id}"),
+        "description": "",
+        "short_description": "",
+        "sku": "",
+        "price": "25.00",
+        "manage_stock": false,
+        "stock_quantity": null,
+        "stock_status": "instock",
+        "images": [],
+        "categories": [],
+        "attributes": [
+            { "name": "Size", "variation": true, "options": ["S", "M"] }
+        ],
+        "variations": variation_ids,
+        "parent_id": 0
+    })
+}
+
+fn variation_json(id: i64, size: &str, price: &str, stock: i64) -> Value {
+    json!({
+        "id": id,
+        "status": "publish",
+        "sku": format!("VAR-{id}"),
+        "price": price,
+        "manage_stock": true,
+        "stock_quantity": stock,
+        "stock_status": "instock",
+        "attributes": [{ "name": "Size", "option": size }],
+        "image": null
+    })
+}
+
+#[tokio::test]
+async fn list_selected_catalog_skips_variation_fetches_for_unselected_products() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_paths);
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let seen = Arc::clone(&seen_clone);
+        async move {
+            let path = uri.path().to_string();
+            seen.lock().expect("seen lock").push(path.clone());
+            if path == "/wp-json/wc/v3/settings/general/woocommerce_currency" {
+                return axum::Json(json!({ "id": "woocommerce_currency", "value": "CHF" }));
+            }
+            if path == "/wp-json/wc/v3/products" {
+                return axum::Json(json!([
+                    variable_product_json(10, "Unselected Tee", vec![1001]),
+                    variable_product_json(11, "Selected Socks", vec![1101]),
+                    {
+                        "id": 12,
+                        "name": "Unselected Simple",
+                        "type": "simple",
+                        "status": "publish",
+                        "price": "10.00",
+                        "manage_stock": true,
+                        "stock_quantity": 4,
+                        "stock_status": "instock",
+                        "images": [],
+                        "categories": [],
+                        "attributes": [],
+                        "variations": [],
+                        "parent_id": 0
+                    }
+                ]));
+            }
+            if path == "/wp-json/wc/v3/products/11/variations" {
+                return axum::Json(json!([variation_json(1101, "M", "19.90", 3)]));
+            }
+            panic!("unexpected request to {path}");
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let site = listener.local_addr().expect("addr").to_string();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let provider = WooCommerceProvider::with_options(
+        WooOptions::local_testing(true, Vec::new()).with_catalog_page_size(50),
+        Some(RETURN_URL.to_string()),
+    );
+    let connection = synthetic_connection(&provider, &site);
+    let selected = HashSet::from(["11".to_string()]);
+
+    let page = provider
+        .list_selected_catalog(&connection, None, &selected)
+        .await
+        .expect("selected catalog");
+
+    assert_eq!(page.products.len(), 1);
+    assert_eq!(page.products[0].provider_product_id, "11");
+    assert_eq!(page.products[0].variants.len(), 1);
+    assert_eq!(page.products[0].variants[0].provider_variant_id, "1101");
+    let paths = seen_paths.lock().expect("seen lock").clone();
+    assert!(
+        !paths.iter().any(|p| p.contains("/products/10/variations")),
+        "unselected variable product 10 must not trigger a variation fetch: {paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|p| p == "/wp-json/wc/v3/products/11/variations"),
+        "selected variable product 11 must fetch its variations: {paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn list_selected_catalog_short_circuits_when_selection_is_empty() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let app = axum::Router::new().fallback(move || {
+        let hits = Arc::clone(&hits_clone);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let site = listener.local_addr().expect("addr").to_string();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let provider = WooCommerceProvider::with_options(
+        WooOptions::local_testing(true, Vec::new()),
+        Some(RETURN_URL.to_string()),
+    );
+    let connection = synthetic_connection(&provider, &site);
+    let empty = HashSet::new();
+
+    let page = provider
+        .list_selected_catalog(&connection, None, &empty)
+        .await
+        .expect("empty selection succeeds");
+    assert!(page.products.is_empty());
+    assert_eq!(page.next_page, None);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "no HTTP call for empty selection"
+    );
+
+    let bad_page = provider
+        .list_selected_catalog(&connection, Some("nonsense"), &empty)
+        .await
+        .expect_err("invalid page token still rejected");
+    assert!(
+        matches!(bad_page, ProviderError::Invalid(_)),
+        "{bad_page:?}"
+    );
+}
+
+#[tokio::test]
+async fn list_catalog_skips_variation_fetches_when_variations_array_is_empty() {
+    use std::sync::Mutex;
+
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_paths);
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let seen = Arc::clone(&seen_clone);
+        async move {
+            let path = uri.path().to_string();
+            seen.lock().expect("seen lock").push(path.clone());
+            if path == "/wp-json/wc/v3/settings/general/woocommerce_currency" {
+                return axum::Json(json!({ "id": "woocommerce_currency", "value": "CHF" }));
+            }
+            if path == "/wp-json/wc/v3/products" {
+                return axum::Json(json!([
+                    variable_product_json(20, "Empty Variable", vec![]),
+                    variable_product_json(21, "Populated Variable", vec![2101]),
+                ]));
+            }
+            if path == "/wp-json/wc/v3/products/21/variations" {
+                return axum::Json(json!([variation_json(2101, "L", "29.00", 2)]));
+            }
+            panic!("unexpected request to {path}");
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let site = listener.local_addr().expect("addr").to_string();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let provider = WooCommerceProvider::with_options(
+        WooOptions::local_testing(true, Vec::new()),
+        Some(RETURN_URL.to_string()),
+    );
+    let connection = synthetic_connection(&provider, &site);
+
+    let page = provider
+        .list_catalog(&connection, None)
+        .await
+        .expect("catalog");
+
+    assert_eq!(page.products.len(), 1);
+    assert_eq!(page.products[0].provider_product_id, "21");
+    let paths = seen_paths.lock().expect("seen lock").clone();
+    assert!(!paths.iter().any(|p| p.contains("/products/20/variations")));
+}
+
+#[tokio::test]
+async fn list_catalog_and_variations_paginate_without_totalpages_header() {
+    let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        let path = uri.path();
+        let page: u32 = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+            .find(|(k, _)| k == "page")
+            .and_then(|(_, v)| v.parse().ok())
+            .unwrap_or(1);
+        if path == "/wp-json/wc/v3/settings/general/woocommerce_currency" {
+            return axum::Json(json!({ "id": "woocommerce_currency", "value": "CHF" }));
+        }
+        if path == "/wp-json/wc/v3/products" {
+            return match page {
+                1 => axum::Json(json!([
+                    variable_product_json(30, "Many Variations", (1..=101).collect()),
+                    {
+                        "id": 31,
+                        "name": "Second Item",
+                        "type": "simple",
+                        "status": "publish",
+                        "price": "15.00",
+                        "manage_stock": true,
+                        "stock_quantity": 5,
+                        "stock_status": "instock",
+                        "images": [],
+                        "categories": [],
+                        "attributes": [],
+                        "variations": [],
+                        "parent_id": 0
+                    }
+                ])),
+                2 => axum::Json(json!([{
+                    "id": 32,
+                    "name": "Third Item",
+                    "type": "simple",
+                    "status": "publish",
+                    "price": "20.00",
+                    "manage_stock": true,
+                    "stock_quantity": 1,
+                    "stock_status": "instock",
+                    "images": [],
+                    "categories": [],
+                    "attributes": [],
+                    "variations": [],
+                    "parent_id": 0
+                }])),
+                _ => axum::Json(json!([])),
+            };
+        }
+        if path == "/wp-json/wc/v3/products/30/variations" {
+            return match page {
+                1 => axum::Json(Value::Array(
+                    (1..=100)
+                        .map(|n| variation_json(3000 + n, &format!("S{n}"), "10.00", 1))
+                        .collect(),
+                )),
+                2 => axum::Json(json!([variation_json(3101, "S101", "10.00", 1)])),
+                _ => axum::Json(json!([])),
+            };
+        }
+        panic!("unexpected path {path}");
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let site = listener.local_addr().expect("addr").to_string();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let provider = WooCommerceProvider::with_options(
+        WooOptions::local_testing(true, Vec::new()).with_catalog_page_size(2),
+        Some(RETURN_URL.to_string()),
+    );
+    let connection = synthetic_connection(&provider, &site);
+
+    let first = provider
+        .list_catalog(&connection, None)
+        .await
+        .expect("page 1");
+    assert_eq!(first.next_page.as_deref(), Some("p2"));
+    assert_eq!(first.products.len(), 2);
+    assert_eq!(first.products[0].provider_product_id, "30");
+    assert_eq!(
+        first.products[0].variants.len(),
+        101,
+        "variation pagination must continue when X-WP-TotalPages is absent"
+    );
+
+    let second = provider
+        .list_catalog(&connection, first.next_page.as_deref())
+        .await
+        .expect("page 2");
+    assert_eq!(second.next_page, None);
+    assert_eq!(second.products.len(), 1);
+    assert_eq!(second.products[0].provider_product_id, "32");
+}
+
+#[tokio::test]
+async fn list_catalog_fetches_variations_concurrently_and_preserves_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_clone = Arc::clone(&in_flight);
+    let max_clone = Arc::clone(&max_in_flight);
+
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let in_flight = Arc::clone(&in_flight_clone);
+        let max_in_flight = Arc::clone(&max_clone);
+        async move {
+            let path = uri.path().to_string();
+            if path == "/wp-json/wc/v3/settings/general/woocommerce_currency" {
+                return axum::Json(json!({ "id": "woocommerce_currency", "value": "CHF" }));
+            }
+            if path == "/wp-json/wc/v3/products" {
+                return axum::Json(json!([
+                    variable_product_json(101, "First", vec![1011]),
+                    variable_product_json(102, "Second", vec![1021]),
+                    variable_product_json(103, "Third", vec![1031]),
+                    variable_product_json(104, "Fourth", vec![1041]),
+                ]));
+            }
+            if let Some(id) = path
+                .strip_prefix("/wp-json/wc/v3/products/")
+                .and_then(|rest| rest.strip_suffix("/variations"))
+                .and_then(|digits| digits.parse::<i64>().ok())
+            {
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                return axum::Json(json!([variation_json(id * 10 + 1, "M", "25.00", 5)]));
+            }
+            panic!("unexpected path {path}");
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let site = listener.local_addr().expect("addr").to_string();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let provider = WooCommerceProvider::with_options(
+        WooOptions::local_testing(true, Vec::new()),
+        Some(RETURN_URL.to_string()),
+    );
+    let connection = synthetic_connection(&provider, &site);
+
+    let page = provider
+        .list_catalog(&connection, None)
+        .await
+        .expect("catalog");
+    let ids: Vec<&str> = page
+        .products
+        .iter()
+        .map(|p| p.provider_product_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["101", "102", "103", "104"]);
+    let peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "expected bounded concurrent variation fetches (2..=4), saw peak={peak}"
+    );
+}
+
+#[tokio::test]
+async fn list_catalog_streams_normalization_with_bounded_concurrency_deduplication_and_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let seen_variation_ids = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let in_flight_clone = Arc::clone(&in_flight);
+    let max_clone = Arc::clone(&max_in_flight);
+    let seen_clone = Arc::clone(&seen_variation_ids);
+
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let in_flight = Arc::clone(&in_flight_clone);
+        let max_in_flight = Arc::clone(&max_clone);
+        let seen = Arc::clone(&seen_clone);
+        async move {
+            let path = uri.path().to_string();
+            if path == "/wp-json/wc/v3/settings/general/woocommerce_currency" {
+                return axum::Json(json!({ "id": "woocommerce_currency", "value": "CHF" }));
+            }
+            if path == "/wp-json/wc/v3/products" {
+                return axum::Json(json!([
+                    {
+                        "id": 200,
+                        "name": "Simple First",
+                        "type": "simple",
+                        "status": "publish",
+                        "sku": "S-200",
+                        "price": "10.00",
+                        "manage_stock": true,
+                        "stock_quantity": 2,
+                        "stock_status": "instock",
+                        "images": [],
+                        "categories": [],
+                        "attributes": [],
+                        "variations": [],
+                        "parent_id": 0
+                    },
+                    variable_product_json(201, "Var 1", vec![2011]),
+                    variable_product_json(202, "Var 2", vec![2021]),
+                    variable_product_json(203, "Var 3", vec![2031]),
+                    variable_product_json(204, "Var 4", vec![2041]),
+                    variable_product_json(202, "Var 2 Duplicate", vec![2021]),
+                    variable_product_json(205, "Var 5", vec![2051]),
+                    variable_product_json(206, "Var 6", vec![2061]),
+                    variable_product_json(207, "Var 7", vec![2071]),
+                    {
+                        "id": 208,
+                        "name": "Simple Last",
+                        "type": "simple",
+                        "status": "publish",
+                        "sku": "S-208",
+                        "price": "15.00",
+                        "manage_stock": true,
+                        "stock_quantity": 4,
+                        "stock_status": "instock",
+                        "images": [],
+                        "categories": [],
+                        "attributes": [],
+                        "variations": [],
+                        "parent_id": 0
+                    }
+                ]));
+            }
+            if let Some(id) = path
+                .strip_prefix("/wp-json/wc/v3/products/")
+                .and_then(|rest| rest.strip_suffix("/variations"))
+                .and_then(|digits| digits.parse::<i64>().ok())
+            {
+                seen.lock().expect("seen lock").push(id);
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(active, Ordering::SeqCst);
+                // Invert delays so later products finish ahead of earlier ones,
+                // verifying out-of-order completion still preserves slot order.
+                let delay_ms = (208 - id).unsigned_abs() * 15;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                return axum::Json(json!([variation_json(id * 10 + 1, "M", "25.00", 5)]));
+            }
+            panic!("unexpected path {path}");
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let site = listener.local_addr().expect("addr").to_string();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let provider = WooCommerceProvider::with_options(
+        WooOptions::local_testing(true, Vec::new()),
+        Some(RETURN_URL.to_string()),
+    );
+    let connection = synthetic_connection(&provider, &site);
+
+    let page = provider
+        .list_catalog(&connection, None)
+        .await
+        .expect("catalog");
+    let ids: Vec<&str> = page
+        .products
+        .iter()
+        .map(|p| p.provider_product_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["200", "201", "202", "203", "204", "205", "206", "207", "208"]
+    );
+    let mut fetched = seen_variation_ids.lock().expect("seen lock").clone();
+    fetched.sort_unstable();
+    assert_eq!(
+        fetched,
+        vec![201, 202, 203, 204, 205, 206, 207],
+        "duplicate product 202 must be deduplicated so its variations are fetched only once"
+    );
+    let peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "expected bounded concurrent variation fetches (2..=4) across 7 variable products, saw peak={peak}"
+    );
+}
+
+#[tokio::test]
+async fn list_catalog_and_variations_follow_totalpages_past_empty_pages() {
+    use std::sync::Mutex;
+
+    let seen_queries = Arc::new(Mutex::new(Vec::<(String, u32)>::new()));
+    let seen_clone = Arc::clone(&seen_queries);
+
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let seen = Arc::clone(&seen_clone);
+        async move {
+            let path = uri.path().to_string();
+            let page: u32 = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                .find(|(k, _)| k == "page")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(1);
+            if path == "/wp-json/wc/v3/settings/general/woocommerce_currency" {
+                return (
+                    [("x-wp-totalpages", "1")],
+                    axum::Json(json!({ "id": "woocommerce_currency", "value": "CHF" })),
+                );
+            }
+            seen.lock().expect("seen lock").push((path.clone(), page));
+            if path == "/wp-json/wc/v3/products" {
+                let body = match page {
+                    1 => json!([]),
+                    2 => json!([
+                        variable_product_json(301, "Page 2 Variable", vec![3011, 3012]),
+                        {
+                            "id": 302,
+                            "name": "Page 2 Simple",
+                            "type": "simple",
+                            "status": "publish",
+                            "sku": "S-302",
+                            "price": "18.50",
+                            "manage_stock": true,
+                            "stock_quantity": 7,
+                            "stock_status": "instock",
+                            "images": [],
+                            "categories": [],
+                            "attributes": [],
+                            "variations": [],
+                            "parent_id": 0
+                        }
+                    ]),
+                    other => panic!("unexpected products page {other}"),
+                };
+                return ([("x-wp-totalpages", "2")], axum::Json(body));
+            }
+            if path == "/wp-json/wc/v3/products/301/variations" {
+                let body = match page {
+                    1 => json!([]),
+                    2 => json!([
+                        variation_json(3011, "S", "24.00", 3),
+                        variation_json(3012, "M", "26.00", 5),
+                    ]),
+                    other => panic!("unexpected variations page {other}"),
+                };
+                return ([("x-wp-totalpages", "2")], axum::Json(body));
+            }
+            panic!("unexpected path {path}");
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let site = listener.local_addr().expect("addr").to_string();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let provider = WooCommerceProvider::with_options(
+        WooOptions::local_testing(true, Vec::new()).with_catalog_page_size(50),
+        Some(RETURN_URL.to_string()),
+    );
+    let connection = synthetic_connection(&provider, &site);
+
+    let first = provider
+        .list_catalog(&connection, None)
+        .await
+        .expect("page 1");
+    assert!(first.products.is_empty());
+    assert_eq!(
+        first.next_page.as_deref(),
+        Some("p2"),
+        "an empty product page must still advance when X-WP-TotalPages reports another page"
+    );
+
+    let second = provider
+        .list_catalog(&connection, first.next_page.as_deref())
+        .await
+        .expect("page 2");
+    assert_eq!(second.next_page, None);
+    let ids: Vec<&str> = second
+        .products
+        .iter()
+        .map(|p| p.provider_product_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["301", "302"]);
+    let variant_ids: Vec<&str> = second.products[0]
+        .variants
+        .iter()
+        .map(|v| v.provider_variant_id.as_str())
+        .collect();
+    assert_eq!(
+        variant_ids,
+        vec!["3011", "3012"],
+        "an empty variation page must still advance when X-WP-TotalPages reports another page"
+    );
+
+    let seen = seen_queries.lock().expect("seen lock").clone();
+    assert_eq!(
+        seen,
+        vec![
+            ("/wp-json/wc/v3/products".to_string(), 1),
+            ("/wp-json/wc/v3/products".to_string(), 2),
+            ("/wp-json/wc/v3/products/301/variations".to_string(), 1),
+            ("/wp-json/wc/v3/products/301/variations".to_string(), 2),
+        ]
+    );
+}

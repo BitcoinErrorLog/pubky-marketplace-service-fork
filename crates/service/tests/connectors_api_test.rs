@@ -1090,6 +1090,30 @@ async fn the_catalog_is_normalised_paged_marked_with_the_selection_and_free_of_c
     assert_eq!(second["products"][0]["variants"][0]["stock"], Value::Null);
     assert_eq!(second["next_page"], Value::Null);
 
+    // An invalid page token is still rejected with 422 even when nothing is selected.
+    let (status, bad_page) = api(
+        &app,
+        "GET",
+        &format!("{url}?selected=true&page=nonsense"),
+        Some(&seller.token),
+        &json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_page}");
+    assert_eq!(bad_page["error"]["code"], "invalid_request");
+
+    // Asking for selected products before anything is chosen returns empty.
+    let (status, none_selected) = api(
+        &app,
+        "GET",
+        &format!("{url}?selected=true"),
+        Some(&seller.token),
+        &json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{none_selected}");
+    assert_eq!(none_selected["products"], json!([]));
+
     // Choosing products to publish marks them in the catalog and filters it.
     let (status, chosen) = api(
         &app,

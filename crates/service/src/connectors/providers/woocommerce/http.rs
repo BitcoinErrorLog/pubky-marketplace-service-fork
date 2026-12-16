@@ -1,8 +1,8 @@
 //! The HTTP layer every WooCommerce call goes through.
 //!
-//! One request builds one client, pinned to the addresses the host resolved to
-//! and checked to be public, so a merchant cannot point the service at its own
-//! network and a DNS answer cannot change between the check and the
+//! Each provider call builds a client pinned to the addresses the host resolved
+//! to and checked to be public, so a merchant cannot point the service at its
+//! own network and a DNS answer cannot change between the check and the
 //! connection. Redirects are never followed (a redirect would carry the
 //! credential to another host). The response body is capped. In query-string
 //! mode the credential is in the URL, so a transport error is never printed
@@ -168,6 +168,7 @@ fn short_code(code: &str) -> String {
         .to_string()
 }
 
+#[derive(Clone)]
 pub struct WooHttp {
     options: WooOptions,
 }
@@ -193,7 +194,10 @@ impl WooHttp {
         self.options.catalog_page_size.clamp(1, 100)
     }
 
-    async fn client(&self, site: &Site) -> Result<reqwest::Client, ProviderError> {
+    /// Resolves `site` once, checks every address is public, and pins them onto
+    /// a `reqwest::Client` so a multi-request provider operation reuses TLS
+    /// connections without weakening SSRF or DNS-rebinding protections.
+    pub(crate) async fn pinned_client(&self, site: &Site) -> Result<PinnedClient, ProviderError> {
         let port = site
             .port()
             .unwrap_or(if self.plain_http() { 80 } else { 443 });
@@ -234,9 +238,13 @@ impl WooHttp {
                 ));
             }
         }
-        builder
+        let client = builder
             .build()
-            .map_err(|_| ProviderError::Unknown("the HTTP client could not be built".into()))
+            .map_err(|_| ProviderError::Unknown("the HTTP client could not be built".into()))?;
+        Ok(PinnedClient {
+            client,
+            plain_http: self.plain_http(),
+        })
     }
 
     /// One request, any status returned as a [`Reply`]. Only a transport
@@ -251,8 +259,30 @@ impl WooHttp {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<Reply, ProviderError> {
-        let client = self.client(site).await?;
-        let mut request = client.request(method, site.url(self.plain_http(), path));
+        self.pinned_client(site)
+            .await?
+            .send(site, auth, method, path, query, body)
+            .await
+    }
+}
+
+/// A DNS-pinned `reqwest::Client` bound to one site for the life of a provider call.
+pub(crate) struct PinnedClient {
+    client: reqwest::Client,
+    plain_http: bool,
+}
+
+impl PinnedClient {
+    pub(crate) async fn send(
+        &self,
+        site: &Site,
+        auth: Auth<'_>,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<Reply, ProviderError> {
+        let mut request = self.client.request(method, site.url(self.plain_http, path));
         if !query.is_empty() {
             request = request.query(query);
         }
