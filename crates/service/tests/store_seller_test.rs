@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use axum::http::StatusCode;
+use marketplace_service::clock::Clock;
 use marketplace_service::homeserver::HttpHomeserverClient;
 use marketplace_service::http::{build_router, routes, serve};
 use marketplace_service::listing_moderation::{HttpListingModerationClient, ListingModerationGate};
@@ -23,8 +24,9 @@ use marketplace_service::refusal_audit::{
     AuditKeys, CommandKind, RefusalAuditRuntime, RefusalKind, SurfaceKind,
 };
 use marketplace_service::store_seller::{
-    other_seller_rows, refuse_other_sellers, route_scope, OtherSellerRows, RouteScope, StoreMode,
-    CONDITIONALLY_SCANNED_SELLER_TABLES, ROUTES, SCANNED_SELLER_TABLES,
+    other_seller_rows, refuse_other_sellers, refuse_unlisted_routes_with_rules,
+    require_store_seller_with_rules, route_scope, OtherSellerRows, RouteRule, RouteScope,
+    StoreMode, CONDITIONALLY_SCANNED_SELLER_TABLES, ROUTES, SCANNED_SELLER_TABLES,
 };
 use marketplace_service::AppState;
 use serde_json::{json, Value};
@@ -679,7 +681,10 @@ async fn request(app: &TestApp, method: &str, uri: &str, token: &str) -> (Status
 fn names_a_seller(scope: RouteScope) -> bool {
     !matches!(
         scope,
-        RouteScope::Commands | RouteScope::Open(_) | RouteScope::Public(_)
+        RouteScope::Commands
+            | RouteScope::Open(_)
+            | RouteScope::Public(_)
+            | RouteScope::SingleSellerPublic
     )
 }
 
@@ -714,12 +719,17 @@ async fn every_signed_in_route_naming_another_seller_is_refused_and_audited(pool
 
     // The store seller's own seller routes, and every route that names no
     // seller, pass the guard (the handler answers as it does today).
-    for rule in ROUTES
-        .iter()
-        .filter(|rule| matches!(rule.scope, RouteScope::StoreSeller | RouteScope::Open(_)))
-    {
+    for rule in ROUTES.iter().filter(|rule| {
+        matches!(
+            rule.scope,
+            RouteScope::StoreSeller | RouteScope::SingleSellerOwner | RouteScope::Open(_)
+        )
+    }) {
         let uri = concrete(rule.path, rule.scope, &other);
-        let actor = if rule.scope == RouteScope::StoreSeller {
+        let actor = if matches!(
+            rule.scope,
+            RouteScope::StoreSeller | RouteScope::SingleSellerOwner
+        ) {
             &store
         } else {
             &other.bob
@@ -751,10 +761,7 @@ async fn every_route_but_the_public_ones_needs_a_session_and_so_meets_the_guard(
     let base = test_app(pool).await;
     let other = other_seller(&base).await;
     let app = single_seller(&base, &other.buyer.pubky, None);
-    for rule in ROUTES
-        .iter()
-        .filter(|rule| !matches!(rule.scope, RouteScope::Public(_)))
-    {
+    for rule in ROUTES.iter().filter(|rule| !rule.scope.is_public()) {
         let uri = concrete(rule.path, rule.scope, &other);
         let (status, body) = send(app.router.clone(), rule.method, &uri, None, &json!({})).await;
         assert_eq!(
@@ -1049,6 +1056,560 @@ async fn health_reports_the_mode_resolution_moderation_and_fx_source(pool: PgPoo
             "pinned": false,
             "currencies": ["USD", "EUR", "CHF", "GBP", "JPY", "CAD", "AUD"]
         })
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn health_preserves_existing_flat_keys_and_adds_fail_closed_capabilities(pool: PgPool) {
+    let expected_capabilities = json!({
+        "shipping_thresholds": false,
+        "promo_codes": false,
+        "bitcoin_rail_discount": false,
+        "offer_automation": false,
+        "seller_private_meta": false,
+        "max_order_quantity_caps": false,
+        "solo_store_presentation": false,
+        "transactional_email": false,
+    });
+    let assert_baseline_flat_keys = |app: &TestApp, body: &Value, expect_usdt: bool| {
+        let mut expected_keys: BTreeSet<&str> = BTreeSet::from([
+            "capabilities",
+            "commit",
+            "digital_delivery_available",
+            "digital_delivery_max_bytes",
+            "digital_release",
+            "fx_source",
+            "homeserver_resolution",
+            "listing_moderation",
+            "offer_checkout",
+            "paykit_rail",
+            "payment_confirmation",
+            "pickup_available",
+            "priv_keys_available",
+            "shipping_zones",
+            "status",
+            "store",
+        ]);
+        if expect_usdt {
+            expected_keys.insert("usdt_payments");
+        }
+        let actual_keys: BTreeSet<&str> = body
+            .as_object()
+            .expect("health response is a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(actual_keys, expected_keys);
+        assert_eq!(body["status"], json!("ok"));
+        assert_eq!(body["offer_checkout"], json!(true));
+        assert_eq!(body["shipping_zones"], json!(true));
+        assert_eq!(
+            body["pickup_available"],
+            json!(app.state.pickup_available())
+        );
+        assert_eq!(
+            body["digital_delivery_available"],
+            json!(app.state.digital_delivery_available())
+        );
+        assert_eq!(
+            body["digital_delivery_max_bytes"],
+            json!(app.state.config.digital_delivery_max_bytes)
+        );
+        assert_eq!(
+            body["priv_keys_available"],
+            json!(app.state.priv_keys.is_some())
+        );
+        assert_eq!(
+            body["payment_confirmation"],
+            json!(app.state.config.payment_confirmation.as_str())
+        );
+        assert_eq!(
+            body["digital_release"],
+            json!(app.state.config.digital_release.as_str())
+        );
+        assert!(body["commit"].is_string());
+        assert!(body["paykit_rail"].is_object());
+        assert!(body.get("homeserver_resolution").is_some());
+        assert_eq!(body["listing_moderation"], json!("off"));
+        assert!(body["fx_source"].is_object());
+        assert!(body.get("connectors").is_none());
+        assert_eq!(body["capabilities"], expected_capabilities);
+    };
+
+    // 1. Marketplace mode (default + USDT opt-in flat key preserved).
+    let marketplace = test_app(pool.clone()).await;
+    let body = health(&marketplace).await;
+    assert_baseline_flat_keys(&marketplace, &body, false);
+    assert_eq!(
+        body["store"],
+        json!({ "mode": "marketplace", "seller": null })
+    );
+    assert!(body.get("usdt_payments").is_none());
+
+    let with_usdt = common::reconfigured(&marketplace, |config| {
+        config.usdt_payments_enabled = true;
+    });
+    let usdt_body = health(&with_usdt).await;
+    assert_baseline_flat_keys(&with_usdt, &usdt_body, true);
+    assert_eq!(usdt_body["usdt_payments"], json!({ "available": true }));
+
+    // 2. Single-seller env-pinned mode.
+    let pinned_seller = encode_store();
+    let pinned = single_seller(&marketplace, &pinned_seller, None);
+    let pinned_body = health(&pinned).await;
+    assert_baseline_flat_keys(&pinned, &pinned_body, false);
+    assert_eq!(
+        pinned_body["store"],
+        json!({ "mode": "single_seller", "seller": pinned_seller })
+    );
+    assert!(pinned_body["store"].get("state").is_none());
+
+    // 3. Single-seller claim mode: unclaimed -> live claim -> claimed.
+    const CLAIM_CODE: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut claim_config = marketplace_service::config::Config::for_tests();
+    claim_config.store_mode = StoreMode::SingleSeller { pinned: None };
+    claim_config.store_claim_code = Some(
+        marketplace_service::store_claim::ClaimCode::parse(CLAIM_CODE).expect("valid claim code"),
+    );
+    let claim_app = common::test_app_with_config(pool.clone(), claim_config).await;
+
+    let unclaimed_body = health(&claim_app).await;
+    assert_baseline_flat_keys(&claim_app, &unclaimed_body, false);
+    assert_eq!(
+        unclaimed_body["store"],
+        json!({ "mode": "single_seller", "state": "unclaimed", "seller": null })
+    );
+
+    let owner = new_actor(&claim_app).await;
+    sqlx::query(
+        "UPDATE auth_sessions SET source_grant_id = 'grant-health-test', \
+         source_client_id = 'client-health-test', created_at = $2 WHERE pubky = $1",
+    )
+    .bind(&owner.pubky)
+    .bind(claim_app.clock.now())
+    .execute(&pool)
+    .await
+    .expect("grant-session fixture");
+    let (status, claimed_resp) = send(
+        claim_app.router.clone(),
+        "POST",
+        "/v1/store/claim",
+        Some(&owner.token),
+        &json!({ "claim_code": CLAIM_CODE }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "claim failed: {claimed_resp}");
+
+    let claimed_body = health(&claim_app).await;
+    assert_baseline_flat_keys(&claim_app, &claimed_body, false);
+    assert_eq!(
+        claimed_body["store"],
+        json!({ "mode": "single_seller", "state": "claimed", "seller": owner.pubky })
+    );
+}
+
+#[sqlx::test(migrator = "marketplace_service::TEST_MIGRATOR")]
+async fn single_seller_public_and_owner_scopes_enforce_mode_claim_state_and_ownership(
+    pool: PgPool,
+) {
+    use axum::extract::Extension;
+    use axum::middleware;
+    use axum::routing::{get, post, put};
+    use marketplace_service::auth::{self, Actor};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SOLO_TEST_RULES: &[RouteRule] = &[
+        RouteRule {
+            method: "GET",
+            path: "/test/solo-public",
+            scope: RouteScope::SingleSellerPublic,
+        },
+        RouteRule {
+            method: "PUT",
+            path: "/test/solo-owner",
+            scope: RouteScope::SingleSellerOwner,
+        },
+        RouteRule {
+            method: "PUT",
+            path: "/test/solo-owner-unwrapped",
+            scope: RouteScope::SingleSellerOwner,
+        },
+        RouteRule {
+            method: "GET",
+            path: "/test/solo-public-misplaced",
+            scope: RouteScope::SingleSellerPublic,
+        },
+        RouteRule {
+            method: "GET",
+            path: "/test/solo-owner-inner-only",
+            scope: RouteScope::SingleSellerOwner,
+        },
+        RouteRule {
+            method: "POST",
+            path: "/v1/store/claim",
+            scope: RouteScope::Open("test claim route"),
+        },
+    ];
+
+    let build_scoped_routers = |state: AppState, hits: Arc<AtomicUsize>| {
+        let h_public = hits.clone();
+        let h_owner = hits.clone();
+        let h_unwrapped = hits.clone();
+        let h_misplaced = hits.clone();
+        let h_inner = hits;
+
+        let signed_in = axum::Router::new()
+            .route(
+                "/test/solo-owner",
+                put(move |Extension(actor): Extension<Actor>| {
+                    let hits = h_owner.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({ "scope": "owner", "actor": actor.0 }))
+                    }
+                }),
+            )
+            .route(
+                "/test/solo-public-misplaced",
+                get(move || {
+                    let hits = h_misplaced.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({ "scope": "misplaced" }))
+                    }
+                }),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                (state.clone(), SOLO_TEST_RULES),
+                require_store_seller_with_rules,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::require_session,
+            ));
+
+        let claim_route = axum::Router::new()
+            .route(
+                "/v1/store/claim",
+                post(marketplace_service::store_claim::claim_store),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::require_session,
+            ));
+
+        let full = axum::Router::new()
+            .route(
+                "/test/solo-public",
+                get(move || {
+                    let hits = h_public.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({ "scope": "public" }))
+                    }
+                }),
+            )
+            .route(
+                "/test/solo-owner-unwrapped",
+                put(move || {
+                    let hits = h_unwrapped.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({ "scope": "owner_unwrapped" }))
+                    }
+                }),
+            )
+            .merge(signed_in)
+            .merge(claim_route)
+            .route_layer(middleware::from_fn_with_state(
+                (state.clone(), SOLO_TEST_RULES),
+                refuse_unlisted_routes_with_rules,
+            ))
+            .with_state(state.clone());
+
+        // Signed-in router guarded only by `require_store_seller` (without
+        // `refuse_unlisted_routes`) to verify defense-in-depth on both layers.
+        let inner_only = axum::Router::new()
+            .route(
+                "/test/solo-owner-inner-only",
+                get(move |Extension(actor): Extension<Actor>| {
+                    let hits = h_inner.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({ "scope": "owner_inner", "actor": actor.0 }))
+                    }
+                }),
+            )
+            .route_layer(middleware::from_fn_with_state(
+                (state.clone(), SOLO_TEST_RULES),
+                require_store_seller_with_rules,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::require_session,
+            ))
+            .with_state(state);
+
+        (full, inner_only)
+    };
+
+    let base = test_app(pool.clone()).await;
+    let owner = new_actor(&base).await;
+    let other = new_actor(&base).await;
+    let audit = writer(&pool).await;
+
+    // 1. Marketplace mode (`Active::Off`): every single-seller-only route
+    //    returns 404 across public, signed-in, unwrapped, HEAD, and unlisted
+    //    methods on solo-only paths; no handler ever executes.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (market_router, market_inner) = build_scoped_routers(
+        base.state.clone().with_refusal_audit(audit.runtime.clone()),
+        hits.clone(),
+    );
+    for (method, path, token) in [
+        ("GET", "/test/solo-public", None),
+        ("GET", "/test/solo-public", Some(owner.token.as_str())),
+        ("HEAD", "/test/solo-public", None),
+        ("POST", "/test/solo-public", None),
+        ("PUT", "/test/solo-owner", None),
+        ("PUT", "/test/solo-owner", Some(owner.token.as_str())),
+        ("PUT", "/test/solo-owner-unwrapped", None),
+        (
+            "PUT",
+            "/test/solo-owner-unwrapped",
+            Some(owner.token.as_str()),
+        ),
+        ("GET", "/test/solo-public-misplaced", None),
+    ] {
+        let (status, _) = send(market_router.clone(), method, path, token, &json!({})).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "marketplace {method} {path} token={}",
+            token.is_some()
+        );
+    }
+    let (status, _) = send(
+        market_inner,
+        "GET",
+        "/test/solo-owner-inner-only",
+        Some(&owner.token),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 2. Single-seller claim mode while unclaimed (`Active::Unclaimed`):
+    //    both `SingleSellerPublic` and `SingleSellerOwner` return 503
+    //    `STORE_UNCLAIMED` across public and signed-in routers.
+    const CLAIM_CODE: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut claim_config = (*base.state.config).clone();
+    claim_config.store_mode = StoreMode::SingleSeller { pinned: None };
+    claim_config.store_claim_code = Some(
+        marketplace_service::store_claim::ClaimCode::parse(CLAIM_CODE).expect("valid claim code"),
+    );
+    let mut claim_state = base.state.clone().with_refusal_audit(audit.runtime.clone());
+    claim_state.store = Arc::new(marketplace_service::store_seller::StoreBinding::from_mode(
+        &claim_config.store_mode,
+        claim_config.store_claim_code.clone(),
+    ));
+    claim_state.config = Arc::new(claim_config);
+
+    let (claim_router, claim_inner) = build_scoped_routers(claim_state.clone(), hits.clone());
+    for (method, path, token) in [
+        ("GET", "/test/solo-public", None),
+        ("GET", "/test/solo-public", Some(owner.token.as_str())),
+        ("HEAD", "/test/solo-public", None),
+        ("PUT", "/test/solo-owner", None),
+        ("PUT", "/test/solo-owner", Some(owner.token.as_str())),
+        ("PUT", "/test/solo-owner-unwrapped", None),
+        (
+            "PUT",
+            "/test/solo-owner-unwrapped",
+            Some(owner.token.as_str()),
+        ),
+        (
+            "GET",
+            "/test/solo-public-misplaced",
+            Some(owner.token.as_str()),
+        ),
+    ] {
+        let (status, body) = send(claim_router.clone(), method, path, token, &json!({})).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unclaimed {method} {path}: {body}"
+        );
+        if method != "HEAD" {
+            assert_eq!(body["error"]["code"], json!("STORE_UNCLAIMED"));
+        }
+    }
+    let (status, body) = send(
+        claim_inner.clone(),
+        "GET",
+        "/test/solo-owner-inner-only",
+        Some(&owner.token),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], json!("STORE_UNCLAIMED"));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 3. Live transition from unclaimed -> claimed via `POST /v1/store/claim`
+    //    on the same `AppState` (no restart).
+    sqlx::query(
+        "UPDATE auth_sessions SET source_grant_id = 'grant-scope-test', \
+         source_client_id = 'client-scope-test', created_at = $2 WHERE pubky = $1",
+    )
+    .bind(&owner.pubky)
+    .bind(base.clock.now())
+    .execute(&pool)
+    .await
+    .expect("grant-session fixture");
+    let (status, body) = send(
+        claim_router.clone(),
+        "POST",
+        "/v1/store/claim",
+        Some(&owner.token),
+        &json!({ "claim_code": CLAIM_CODE }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "claim failed: {body}");
+
+    // 4. Verify claimed ownership & public-vs-owner enforcement on BOTH the
+    //    live-claimed claim-mode router AND an env-pinned single-seller router.
+    let pinned = single_seller(&base, &owner.pubky, Some(&audit));
+    let (pinned_router, pinned_inner) = build_scoped_routers(pinned.state.clone(), hits.clone());
+
+    let mut expected_audits = 0u64;
+    for (label, router, inner) in [
+        ("live-claimed", claim_router, claim_inner),
+        ("env-pinned", pinned_router, pinned_inner),
+    ] {
+        // `SingleSellerPublic`: anonymous, buyer/other, owner, and HEAD all succeed.
+        for (method, token) in [
+            ("GET", None),
+            ("GET", Some(other.token.as_str())),
+            ("GET", Some(owner.token.as_str())),
+            ("HEAD", None),
+        ] {
+            let before = hits.load(Ordering::SeqCst);
+            let (status, body) = send(
+                router.clone(),
+                method,
+                "/test/solo-public",
+                token,
+                &json!({}),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{label} {method} solo-public: {body}"
+            );
+            if method == "GET" {
+                assert_eq!(body, json!({ "scope": "public" }));
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), before + 1);
+        }
+
+        // `SingleSellerOwner` (signed-in router AND bare unwrapped router):
+        // anon & invalid bearer -> 401; non-owner -> 409 SELLER_NOT_SERVED
+        // (audited once); store owner -> 200.
+        for (path, expected_scope) in [
+            ("/test/solo-owner", "owner"),
+            ("/test/solo-owner-unwrapped", "owner_unwrapped"),
+        ] {
+            for token in [None, Some("invalid-session-token")] {
+                let before = hits.load(Ordering::SeqCst);
+                let (status, _) = send(router.clone(), "PUT", path, token, &json!({})).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{label} {path} token={token:?}"
+                );
+                assert_eq!(hits.load(Ordering::SeqCst), before);
+            }
+
+            let before = hits.load(Ordering::SeqCst);
+            let (status, body) =
+                send(router.clone(), "PUT", path, Some(&other.token), &json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{label} {path} other: {body}");
+            assert_eq!(body["error"]["code"], json!("SELLER_NOT_SERVED"));
+            assert_eq!(hits.load(Ordering::SeqCst), before);
+            expected_audits += 1;
+
+            let before = hits.load(Ordering::SeqCst);
+            let (status, body) =
+                send(router.clone(), "PUT", path, Some(&owner.token), &json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{label} {path} owner: {body}");
+            assert_eq!(body["scope"], json!(expected_scope));
+            if expected_scope == "owner" {
+                assert_eq!(body["actor"], json!(owner.pubky));
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), before + 1);
+        }
+
+        // Misplaced `SingleSellerPublic` behind `require_store_seller` fails closed.
+        let before = hits.load(Ordering::SeqCst);
+        let (status, body) = send(
+            router.clone(),
+            "GET",
+            "/test/solo-public-misplaced",
+            Some(&owner.token),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label} misplaced: {body}");
+        assert_eq!(body["error"]["code"], json!("SELLER_NOT_SERVED"));
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+        expected_audits += 1;
+
+        // `require_store_seller` alone (inner-only router) enforces owner-only too.
+        let before = hits.load(Ordering::SeqCst);
+        let (status, _) = send(
+            inner.clone(),
+            "GET",
+            "/test/solo-owner-inner-only",
+            None,
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{label} inner anon");
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+
+        let (status, body) = send(
+            inner.clone(),
+            "GET",
+            "/test/solo-owner-inner-only",
+            Some(&other.token),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{label} inner other: {body}");
+        assert_eq!(body["error"]["code"], json!("SELLER_NOT_SERVED"));
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+        expected_audits += 1;
+
+        let (status, body) = send(
+            inner,
+            "GET",
+            "/test/solo-owner-inner-only",
+            Some(&owner.token),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{label} inner owner: {body}");
+        assert_eq!(body["actor"], json!(owner.pubky));
+        assert_eq!(hits.load(Ordering::SeqCst), before + 1);
+    }
+
+    settle(&audit, expected_audits).await;
+    assert_eq!(
+        audited(&pool, SurfaceKind::SellerRoute).await,
+        BTreeMap::from([(CommandKind::SellerRoute as i16, expected_audits as i64)])
     );
 }
 

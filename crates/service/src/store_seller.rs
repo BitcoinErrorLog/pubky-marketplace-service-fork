@@ -939,6 +939,24 @@ pub enum RouteScope {
     /// Needs no session and is not guarded; the reason says why it acts for
     /// no other seller.
     Public(&'static str),
+    /// Public read available only in claimed single-seller mode: `404` in
+    /// marketplace mode, `STORE_UNCLAIMED` while unclaimed, and publicly
+    /// readable without a session once claimed.
+    SingleSellerPublic,
+    /// Signed-in store-owner route available only in claimed single-seller
+    /// mode: `404` in marketplace mode, `STORE_UNCLAIMED` while unclaimed,
+    /// and restricted to the claimed store seller once claimed.
+    SingleSellerOwner,
+}
+
+impl RouteScope {
+    pub const fn is_single_seller_only(self) -> bool {
+        matches!(self, Self::SingleSellerPublic | Self::SingleSellerOwner)
+    }
+
+    pub const fn is_public(self) -> bool {
+        matches!(self, Self::Public(_) | Self::SingleSellerPublic)
+    }
 }
 
 /// One route of [`crate::http::build_router`].
@@ -957,7 +975,10 @@ const fn rule(method: &'static str, path: &'static str, scope: RouteScope) -> Ro
     }
 }
 
-use RouteScope::{Aggregate, Commands, Open, Order, Payment, Public, Receipt, Seller, StoreSeller};
+use RouteScope::{
+    Aggregate, Commands, Open, Order, Payment, Public, Receipt, Seller, SingleSellerOwner,
+    SingleSellerPublic, StoreSeller,
+};
 
 const SIGN_IN: &str = "sign-in: sessions are issued to any identity, since buyers need them";
 const OWN: &str = "the actor's own records, whatever their role";
@@ -1192,13 +1213,35 @@ pub const ROUTES: &[RouteRule] = &[
     rule("POST", "/v0/orders/{id}/bitcoin/resolve", Order("id")),
 ];
 
-/// The scope of a route; `HEAD` is answered by the `GET` route.
-pub fn route_scope(method: &str, path: &str) -> Option<RouteScope> {
+/// The scope of a route in an explicit rule table; `HEAD` is answered by the
+/// `GET` route.
+pub fn route_scope_in(rules: &[RouteRule], method: &str, path: &str) -> Option<RouteScope> {
     let method = if method == "HEAD" { "GET" } else { method };
-    ROUTES
+    rules
         .iter()
         .find(|rule| rule.method == method && rule.path == path)
         .map(|rule| rule.scope)
+}
+
+/// The scope of a route; `HEAD` is answered by the `GET` route.
+pub fn route_scope(method: &str, path: &str) -> Option<RouteScope> {
+    route_scope_in(ROUTES, method, path)
+}
+
+/// True when `path` appears in `rules` and every method registered for it is
+/// single-seller-only. Used in marketplace mode so an unlisted method on a
+/// single-seller-only path answers `404` instead of leaking `405`.
+fn path_is_single_seller_only(rules: &[RouteRule], path: &str) -> bool {
+    let mut matched = false;
+    for rule in rules {
+        if rule.path == path {
+            matched = true;
+            if !rule.scope.is_single_seller_only() {
+                return false;
+            }
+        }
+    }
+    matched
 }
 
 /// The subjects of a signed-in route, `None` when the route is not in
@@ -1212,9 +1255,9 @@ fn route_subjects(
 ) -> Option<Vec<Subject>> {
     let id = |name: &str| param(name).map(|value| Uuid::parse_str(&value).ok());
     Some(match scope? {
-        Public(_) => return None,
+        Public(_) | SingleSellerPublic => return None,
         Commands | Open(_) => Vec::new(),
-        StoreSeller => vec![Subject::Seller(actor.to_string())],
+        StoreSeller | SingleSellerOwner => vec![Subject::Seller(actor.to_string())],
         Seller(name) => vec![Subject::Seller(param(name)?)],
         Aggregate(name) => Subject::of_aggregate(&param(name)?).into_iter().collect(),
         Order(name) => id(name)?.map(Subject::Order).into_iter().collect(),
@@ -1224,9 +1267,28 @@ fn route_subjects(
 }
 
 /// The route guard, layered inside `require_session` on every signed-in
-/// router. In marketplace mode it only passes the request on.
+/// router. In marketplace mode it passes normal routes on and returns `404`
+/// for single-seller-only scopes.
 pub async fn require_store_seller(
     State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    require_store_seller_inner(state, ROUTES, request, next).await
+}
+
+#[cfg(any(test, feature = "test-faults"))]
+pub async fn require_store_seller_with_rules(
+    State((state, rules)): State<(AppState, &'static [RouteRule])>,
+    request: Request,
+    next: Next,
+) -> Response {
+    require_store_seller_inner(state, rules, request, next).await
+}
+
+async fn require_store_seller_inner(
+    state: AppState,
+    rules: &[RouteRule],
     request: Request,
     next: Next,
 ) -> Response {
@@ -1234,7 +1296,7 @@ pub async fn require_store_seller(
     let matched_path = parts.extensions.get::<MatchedPath>().cloned();
     let scope = matched_path
         .as_ref()
-        .and_then(|path| route_scope(parts.method.as_str(), path.as_str()));
+        .and_then(|path| route_scope_in(rules, parts.method.as_str(), path.as_str()));
     let actor = parts
         .extensions
         .get::<Actor>()
@@ -1245,7 +1307,12 @@ pub async fn require_store_seller(
         Err(error) => return store_check_error(error),
     };
     match active {
-        Active::Off => return next.run(Request::from_parts(parts, body)).await,
+        Active::Off => {
+            if scope.is_some_and(RouteScope::is_single_seller_only) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            return next.run(Request::from_parts(parts, body)).await;
+        }
         Active::Unclaimed => {
             let own_session_admin = matched_path.as_ref().is_some_and(|path| {
                 path.as_str().starts_with("/v1/auth/sessions/") && matches!(scope, Some(Open(_)))
@@ -1309,13 +1376,32 @@ pub fn failure_response(failure: &CommandFailure) -> Response {
 }
 
 /// The whole-router guard, layered once by [`crate::http::serve`] over every
-/// route however it was mounted. In single-seller mode it refuses a route
-/// with no entry in [`ROUTES`], so a route the table misses fails closed
-/// even on a router without [`require_store_seller`]. It runs before any
-/// session check, so the refusal-audit row, which tags an authenticated
-/// actor, is written only when the request carries an active session.
+/// route however it was mounted. It enforces single-seller-only scopes
+/// (`SingleSellerPublic` and `SingleSellerOwner`) across both public and
+/// signed-in routers (`404` in marketplace mode, `STORE_UNCLAIMED` while
+/// unclaimed, public read vs. owner-only session check once claimed) and in
+/// single-seller mode refuses any route missing from [`ROUTES`] so an
+/// unlisted route fails closed even without [`require_store_seller`].
 pub async fn refuse_unlisted_routes(
     State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    refuse_unlisted_routes_inner(state, ROUTES, request, next).await
+}
+
+#[cfg(any(test, feature = "test-faults"))]
+pub async fn refuse_unlisted_routes_with_rules(
+    State((state, rules)): State<(AppState, &'static [RouteRule])>,
+    request: Request,
+    next: Next,
+) -> Response {
+    refuse_unlisted_routes_inner(state, rules, request, next).await
+}
+
+async fn refuse_unlisted_routes_inner(
+    state: AppState,
+    rules: &[RouteRule],
     request: Request,
     next: Next,
 ) -> Response {
@@ -1323,23 +1409,55 @@ pub async fn refuse_unlisted_routes(
         Ok(active) => active,
         Err(error) => return store_check_error(error),
     };
-    let listed = request
-        .extensions()
-        .get::<MatchedPath>()
-        .and_then(|path| route_scope(request.method().as_str(), path.as_str()))
-        .is_some();
-    if listed {
-        return next.run(request).await;
-    }
-    match active {
-        Active::Off => next.run(request).await,
-        Active::Unclaimed => unclaimed_response(),
-        Active::Claimed(_) => {
-            let actor = crate::auth::session_actor(&state, request.headers())
-                .await
-                .unwrap_or_default();
-            route_refusal(&state, &actor)
-        }
+    let matched_path = request.extensions().get::<MatchedPath>().cloned();
+    let scope = matched_path
+        .as_ref()
+        .and_then(|path| route_scope_in(rules, request.method().as_str(), path.as_str()));
+    match scope {
+        Some(SingleSellerPublic) => match active {
+            Active::Off => StatusCode::NOT_FOUND.into_response(),
+            Active::Unclaimed => unclaimed_response(),
+            Active::Claimed(_) => next.run(request).await,
+        },
+        Some(SingleSellerOwner) => match active {
+            Active::Off => StatusCode::NOT_FOUND.into_response(),
+            Active::Unclaimed => unclaimed_response(),
+            Active::Claimed(store) => {
+                // Enforce bearer authentication and store-seller ownership
+                // here too so a `SingleSellerOwner` route fails closed even if
+                // accidentally mounted outside a signed-in router.
+                let route = crate::logging::route_template(&request);
+                let actor = match crate::auth::verify_bearer_actor(&state, request.headers(), route)
+                    .await
+                {
+                    Ok(actor) => actor,
+                    Err(response) => return response,
+                };
+                if actor != store {
+                    return route_refusal(&state, &actor);
+                }
+                next.run(request).await
+            }
+        },
+        Some(_) => next.run(request).await,
+        None => match active {
+            Active::Off => {
+                if matched_path
+                    .as_ref()
+                    .is_some_and(|path| path_is_single_seller_only(rules, path.as_str()))
+                {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                next.run(request).await
+            }
+            Active::Unclaimed => unclaimed_response(),
+            Active::Claimed(_) => {
+                let actor = crate::auth::session_actor(&state, request.headers())
+                    .await
+                    .unwrap_or_default();
+                route_refusal(&state, &actor)
+            }
+        },
     }
 }
 
@@ -1599,7 +1717,8 @@ mod tests {
                 Seller(name) | Aggregate(name) | Order(name) | Payment(name) | Receipt(name) => {
                     Some(name)
                 }
-                Commands | StoreSeller | Open(_) | Public(_) => None,
+                Commands | StoreSeller | Open(_) | Public(_) | SingleSellerPublic
+                | SingleSellerOwner => None,
             };
             if let Some(name) = param {
                 assert!(
@@ -1633,5 +1752,46 @@ mod tests {
             Some(Vec::new()),
             "an unparsable id names nothing; the handler refuses it"
         );
+    }
+
+    #[test]
+    fn single_seller_only_scopes_classify_subjects_methods_and_paths() {
+        let store = store();
+        let rules = &[
+            rule("GET", "/v0/test/solo-public", SingleSellerPublic),
+            rule("PUT", "/v1/test/solo-owner", SingleSellerOwner),
+            rule("GET", "/v1/test/mixed", Public("shared read")),
+            rule("PUT", "/v1/test/mixed", SingleSellerOwner),
+        ];
+
+        assert!(SingleSellerPublic.is_single_seller_only());
+        assert!(SingleSellerOwner.is_single_seller_only());
+        assert!(SingleSellerPublic.is_public());
+        assert!(!SingleSellerOwner.is_public());
+        assert!(!StoreSeller.is_single_seller_only());
+        assert!(!Public("health").is_single_seller_only());
+
+        assert_eq!(
+            route_scope_in(rules, "HEAD", "/v0/test/solo-public"),
+            Some(SingleSellerPublic)
+        );
+        assert_eq!(
+            route_scope_in(rules, "PUT", "/v1/test/solo-owner"),
+            Some(SingleSellerOwner)
+        );
+        assert_eq!(
+            route_subjects(Some(SingleSellerPublic), &store, |_| None),
+            None,
+            "a single-seller public route never belongs behind require_store_seller"
+        );
+        assert_eq!(
+            route_subjects(Some(SingleSellerOwner), &store, |_| None),
+            Some(vec![Subject::Seller(store)])
+        );
+
+        assert!(path_is_single_seller_only(rules, "/v0/test/solo-public"));
+        assert!(path_is_single_seller_only(rules, "/v1/test/solo-owner"));
+        assert!(!path_is_single_seller_only(rules, "/v1/test/mixed"));
+        assert!(!path_is_single_seller_only(rules, "/v1/test/unknown"));
     }
 }
