@@ -402,7 +402,12 @@ impl ConnectorProvider for TestProvider {
             return Err(ProviderError::Unauthorized);
         }
         let products = self.store.catalog.lock().expect("catalog lock").clone();
-        let index: usize = page.and_then(|page| page.parse().ok()).unwrap_or(0);
+        let index: usize = match page {
+            None => 0,
+            Some(token) => token
+                .parse()
+                .map_err(|_| ProviderError::Invalid("invalid page".into()))?,
+        };
         let next_page = (index + 1 < products.len()).then(|| (index + 1).to_string());
         Ok(CatalogPage {
             products: products.get(index).cloned().into_iter().collect(),

@@ -60,6 +60,30 @@ async fn a_merchant_connects_picks_products_and_gets_paid_orders_stock_and_track
         "grouped and external products cannot be sold through a push"
     );
 
+    // Before anything is selected, selected=true validates page tokens (422 on
+    // invalid token) and short-circuits empty selection with zero store calls.
+    let (status, bad_page) = api(
+        &app,
+        "GET",
+        &format!("/v1/connectors/{connection}/catalog?selected=true&page=nonsense"),
+        Some(&seller.token),
+        &json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_page}");
+    assert_eq!(bad_page["error"]["code"], "invalid_request");
+    let (status, empty_selected) = api(
+        &app,
+        "GET",
+        &format!("/v1/connectors/{connection}/catalog?selected=true"),
+        Some(&seller.token),
+        &json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty_selected}");
+    assert_eq!(empty_selected["products"], json!([]));
+    assert_eq!(empty_selected["next_page"], Value::Null);
+
     // The seller picks products; the Shop publishes only those.
     let (status, selection) = api(
         &app,

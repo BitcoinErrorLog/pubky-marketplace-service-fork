@@ -970,12 +970,20 @@ pub async fn get_catalog(
         Ok(context) => context,
         Err(response) => return response,
     };
-    let page = match call(
-        runtime,
-        provider.list_catalog(&context, query.page.as_deref()),
-    )
-    .await
-    {
+    let selected: HashSet<String> = match store::selected_products(&state.pool, row.id).await {
+        Ok(selected) => selected.into_iter().collect(),
+        Err(cause) => return internal("selection read", &cause),
+    };
+    let catalog_read = async {
+        if query.selected == Some(true) {
+            provider
+                .list_selected_catalog(&context, query.page.as_deref(), &selected)
+                .await
+        } else {
+            provider.list_catalog(&context, query.page.as_deref()).await
+        }
+    };
+    let page = match call(runtime, catalog_read).await {
         Ok(page) => page,
         Err(failure) => {
             if matches!(failure, ProviderError::Unauthorized) {
@@ -983,10 +991,6 @@ pub async fn get_catalog(
             }
             return provider_failure(StatusCode::BAD_GATEWAY, failure);
         }
-    };
-    let selected: HashSet<String> = match store::selected_products(&state.pool, row.id).await {
-        Ok(selected) => selected.into_iter().collect(),
-        Err(cause) => return internal("selection read", &cause),
     };
     let products: Vec<Value> = page
         .products

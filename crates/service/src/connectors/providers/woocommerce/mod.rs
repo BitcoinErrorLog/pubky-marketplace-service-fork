@@ -39,17 +39,21 @@ pub mod site;
 pub mod text;
 pub mod webhooks;
 
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use rand::RngCore;
 use reqwest::Method;
 use serde_json::Value;
+use tokio::task::JoinSet;
 
 use crate::connectors::config::ENV_CONNECTOR_RETURN_URL;
 use crate::connectors::provider::{
-    CallbackParams, CancelOrder, CatalogPage, CompleteRequest, ConnectCompleted, ConnectRequest,
-    ConnectStart, ConnectionContext, ConnectorProvider, ExternalOrder, InboundEvent, OrderPush,
-    ProviderError, ProviderKind, RefundRecord, StoreRefundTotals, VerifiedWebhook, WebhookContext,
-    WebhookHeaders,
+    CallbackParams, CancelOrder, CatalogPage, CatalogProduct, CompleteRequest, ConnectCompleted,
+    ConnectRequest, ConnectStart, ConnectionContext, ConnectorProvider, ExternalOrder,
+    InboundEvent, OrderPush, ProviderError, ProviderKind, RefundRecord, StoreRefundTotals,
+    VerifiedWebhook, WebhookContext, WebhookHeaders,
 };
 
 use self::api::{Session, REST_ROOT};
@@ -62,6 +66,7 @@ pub const APP_NAME: &str = "Pubky Shop";
 pub const SCOPE: &str = "read_write";
 const VARIATIONS_PER_PAGE: u32 = 100;
 const MAX_VARIATION_PAGES: u32 = 10;
+const MAX_CONCURRENT_VARIATION_READS: usize = 4;
 const PRODUCT_FIELDS: &str =
     "id,name,type,status,permalink,description,short_description,sku,price,\
 manage_stock,stock_quantity,stock_status,images,categories,attributes,variations,parent_id";
@@ -302,12 +307,7 @@ impl WooCommerceProvider {
         let mut secret = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut secret);
         let webhook_secret = hex::encode(secret);
-        let session = Session {
-            site,
-            keys,
-            mode,
-            webhook_secret,
-        };
+        let session = Session::new(site, keys, mode, webhook_secret);
         webhooks::probe_write_access(&session.api(&self.http)).await?;
         let stored = StoredCredentials::new(
             session.keys.key.clone(),
@@ -338,40 +338,170 @@ impl WooCommerceProvider {
             .ok_or_else(|| ProviderError::Unknown("the store has no readable currency".into()))
     }
 
-    async fn variations_of(
+    async fn list_catalog_page(
         &self,
-        session: &Session,
-        product_id: i64,
-    ) -> Result<Vec<Value>, ProviderError> {
-        let mut all = Vec::new();
-        for page in 1..=MAX_VARIATION_PAGES {
-            let reply = session
-                .api(&self.http)
-                .get(
-                    &format!("/products/{product_id}/variations"),
-                    &[
-                        ("per_page", VARIATIONS_PER_PAGE.to_string()),
-                        ("page", page.to_string()),
-                        ("orderby", "id".into()),
-                        ("order", "asc".into()),
-                        ("_fields", VARIATION_FIELDS.into()),
-                    ],
-                )
-                .await?;
-            let pages: u32 = reply
-                .header("x-wp-totalpages")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(1);
-            if let Value::Array(items) = reply.json()? {
-                all.extend(items);
+        connection: &ConnectionContext,
+        page: Option<&str>,
+        selected_ids: Option<&HashSet<String>>,
+    ) -> Result<CatalogPage, ProviderError> {
+        let number: u32 = match page {
+            None => 1,
+            Some(token) => token
+                .strip_prefix('p')
+                .and_then(|digits| digits.parse().ok())
+                .filter(|n| (1..=100_000).contains(n))
+                .ok_or_else(|| ProviderError::Invalid("invalid page".into()))?,
+        };
+        if selected_ids.is_some_and(HashSet::is_empty) {
+            return Ok(CatalogPage {
+                products: Vec::new(),
+                next_page: None,
+            });
+        }
+        let session = Arc::new(Session::open(self, connection)?);
+        let currency: Arc<str> = Arc::from(self.store_currency(&session).await?);
+        let exponent = money::exponent_for(&currency);
+        let per_page = self.http.catalog_page_size();
+        let reply = session
+            .api(&self.http)
+            .get(
+                "/products",
+                &[
+                    ("per_page", per_page.to_string()),
+                    ("page", number.to_string()),
+                    ("orderby", "id".into()),
+                    ("order", "asc".into()),
+                    ("_fields", PRODUCT_FIELDS.into()),
+                ],
+            )
+            .await?;
+        let total_pages: Option<u32> = reply
+            .header("x-wp-totalpages")
+            .and_then(|value| value.trim().parse().ok());
+        let Value::Array(items) = reply.json()? else {
+            return Err(ProviderError::Unknown(
+                "the product list is not an array".into(),
+            ));
+        };
+        let has_next = match total_pages {
+            Some(total) => number < total,
+            None => !items.is_empty() && items.len() >= per_page as usize,
+        };
+
+        let mut slots: Vec<Option<CatalogProduct>> = Vec::with_capacity(items.len());
+        let mut pending: VecDeque<(usize, i64, Value)> = VecDeque::new();
+        let mut seen_ids: HashSet<i64> = HashSet::with_capacity(items.len());
+
+        for item in items {
+            if !catalog::is_sellable_type(&item) {
+                continue;
             }
-            if page >= pages {
-                break;
+            let Some(id) = catalog::id_of(&item) else {
+                continue;
+            };
+            if selected_ids.is_some_and(|wanted| !wanted.contains(&id.to_string())) {
+                continue;
+            }
+            if !seen_ids.insert(id) {
+                continue;
+            }
+            let slot = slots.len();
+            slots.push(None);
+            if !catalog::is_variable(&item) || has_empty_variations_list(&item) {
+                slots[slot] = catalog::normalize_product(&item, &[], &currency, exponent);
+            } else {
+                pending.push_back((slot, id, item));
             }
         }
-        all.sort_by_key(|variation| catalog::id_of(variation).unwrap_or(i64::MAX));
-        Ok(all)
+
+        if !pending.is_empty() {
+            let mut tasks = JoinSet::new();
+            let spawn_next =
+                |tasks: &mut JoinSet<Result<(usize, Option<CatalogProduct>), ProviderError>>,
+                 (slot, id, item): (usize, i64, Value)| {
+                    let session = Arc::clone(&session);
+                    let http = self.http.clone();
+                    let currency = Arc::clone(&currency);
+                    tasks.spawn(async move {
+                        let variations = fetch_variations(&http, &session, id).await?;
+                        let normalized =
+                            catalog::normalize_product(&item, &variations, &currency, exponent);
+                        Ok((slot, normalized))
+                    });
+                };
+            while tasks.len() < MAX_CONCURRENT_VARIATION_READS {
+                let Some(next) = pending.pop_front() else {
+                    break;
+                };
+                spawn_next(&mut tasks, next);
+            }
+            while let Some(joined) = tasks.join_next().await {
+                let (slot, normalized) = joined
+                    .map_err(|_| ProviderError::Unknown("variation read failed".into()))??;
+                slots[slot] = normalized;
+                if let Some(next) = pending.pop_front() {
+                    spawn_next(&mut tasks, next);
+                }
+            }
+        }
+
+        let products = slots.into_iter().flatten().collect();
+        Ok(CatalogPage {
+            products,
+            next_page: has_next.then(|| format!("p{}", number + 1)),
+        })
     }
+}
+
+/// WooCommerce's `variations` array lists every child variation id; an explicit
+/// empty array means the variable product has no variations to fetch.
+fn has_empty_variations_list(item: &Value) -> bool {
+    item.get("variations")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+}
+
+async fn fetch_variations(
+    http: &WooHttp,
+    session: &Session,
+    product_id: i64,
+) -> Result<Vec<Value>, ProviderError> {
+    let mut all = Vec::new();
+    for page in 1..=MAX_VARIATION_PAGES {
+        let reply = session
+            .api(http)
+            .get(
+                &format!("/products/{product_id}/variations"),
+                &[
+                    ("per_page", VARIATIONS_PER_PAGE.to_string()),
+                    ("page", page.to_string()),
+                    ("orderby", "id".into()),
+                    ("order", "asc".into()),
+                    ("_fields", VARIATION_FIELDS.into()),
+                ],
+            )
+            .await?;
+        let total_pages: Option<u32> = reply
+            .header("x-wp-totalpages")
+            .and_then(|value| value.trim().parse().ok());
+        let received = match reply.json()? {
+            Value::Array(items) => {
+                let count = items.len();
+                all.extend(items);
+                count
+            }
+            _ => 0,
+        };
+        let finished = match total_pages {
+            Some(total) => page >= total,
+            None => received < VARIATIONS_PER_PAGE as usize,
+        };
+        if finished {
+            break;
+        }
+    }
+    all.sort_by_key(|variation| catalog::id_of(variation).unwrap_or(i64::MAX));
+    Ok(all)
 }
 
 fn callback_fields(callback: &CallbackParams) -> Result<Value, ProviderError> {
@@ -509,62 +639,17 @@ impl ConnectorProvider for WooCommerceProvider {
         connection: &ConnectionContext,
         page: Option<&str>,
     ) -> Result<CatalogPage, ProviderError> {
-        let number: u32 = match page {
-            None => 1,
-            Some(token) => token
-                .strip_prefix('p')
-                .and_then(|digits| digits.parse().ok())
-                .filter(|n| (1..=100_000).contains(n))
-                .ok_or_else(|| ProviderError::Invalid("invalid page".into()))?,
-        };
-        let session = Session::open(self, connection)?;
-        let currency = self.store_currency(&session).await?;
-        let exponent = money::exponent_for(&currency);
-        let reply = session
-            .api(&self.http)
-            .get(
-                "/products",
-                &[
-                    ("per_page", self.http.catalog_page_size().to_string()),
-                    ("page", number.to_string()),
-                    ("orderby", "id".into()),
-                    ("order", "asc".into()),
-                    ("_fields", PRODUCT_FIELDS.into()),
-                ],
-            )
-            .await?;
-        let total_pages: u32 = reply
-            .header("x-wp-totalpages")
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
-        let Value::Array(items) = reply.json()? else {
-            return Err(ProviderError::Unknown(
-                "the product list is not an array".into(),
-            ));
-        };
-        let mut products = Vec::with_capacity(items.len());
-        for item in &items {
-            if !catalog::is_sellable_type(item) {
-                continue;
-            }
-            let variations = if catalog::is_variable(item) {
-                match catalog::id_of(item) {
-                    Some(id) => self.variations_of(&session, id).await?,
-                    None => continue,
-                }
-            } else {
-                Vec::new()
-            };
-            if let Some(product) =
-                catalog::normalize_product(item, &variations, &currency, exponent)
-            {
-                products.push(product);
-            }
-        }
-        Ok(CatalogPage {
-            products,
-            next_page: (number < total_pages).then(|| format!("p{}", number + 1)),
-        })
+        self.list_catalog_page(connection, page, None).await
+    }
+
+    async fn list_selected_catalog(
+        &self,
+        connection: &ConnectionContext,
+        page: Option<&str>,
+        selected_ids: &HashSet<String>,
+    ) -> Result<CatalogPage, ProviderError> {
+        self.list_catalog_page(connection, page, Some(selected_ids))
+            .await
     }
 
     async fn push_order(

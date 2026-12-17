@@ -2,11 +2,12 @@
 
 use reqwest::Method;
 use serde_json::Value;
+use tokio::sync::OnceCell;
 
 use crate::connectors::provider::{ConnectionContext, ProviderError};
 
 use super::creds::{ApiKeys, AuthMode, StoredCredentials};
-use super::http::{Auth, Reply, WooHttp};
+use super::http::{Auth, PinnedClient, Reply, WooHttp};
 use super::site::Site;
 use super::WooCommerceProvider;
 
@@ -16,14 +17,30 @@ pub const REST_ROOT: &str = "/wp-json/wc/v3";
 pub const MAX_LIST_PAGES: u32 = 50;
 
 /// A connection's opened credential and site, for one provider call.
+///
+/// The DNS-pinned HTTP client is built lazily on first use and shared across
+/// all requests in this call so multi-request flows (such as catalog pages
+/// with variable products) reuse keep-alive connections instead of repeating
+/// DNS resolution and TLS handshakes for every product.
 pub struct Session {
     pub site: Site,
     pub keys: ApiKeys,
     pub mode: AuthMode,
     pub webhook_secret: String,
+    client: OnceCell<PinnedClient>,
 }
 
 impl Session {
+    pub fn new(site: Site, keys: ApiKeys, mode: AuthMode, webhook_secret: String) -> Self {
+        Self {
+            site,
+            keys,
+            mode,
+            webhook_secret,
+            client: OnceCell::new(),
+        }
+    }
+
     pub fn open(
         provider: &WooCommerceProvider,
         connection: &ConnectionContext,
@@ -31,12 +48,12 @@ impl Session {
         let stored = StoredCredentials::open(&connection.credentials)?;
         let site = Site::parse(&connection.shop, provider.http.policy())
             .map_err(|_| ProviderError::Unauthorized)?;
-        Ok(Self {
-            keys: ApiKeys::from(&stored),
-            mode: stored.auth,
-            webhook_secret: stored.webhook_secret,
+        Ok(Self::new(
             site,
-        })
+            ApiKeys::from(&stored),
+            stored.auth,
+            stored.webhook_secret,
+        ))
     }
 
     pub fn api<'a>(&'a self, http: &'a WooHttp) -> Api<'a> {
@@ -47,6 +64,7 @@ impl Session {
                 AuthMode::Basic => Auth::Basic(&self.keys),
                 AuthMode::Query => Auth::Query(&self.keys),
             },
+            client: &self.client,
         }
     }
 }
@@ -56,9 +74,16 @@ pub struct Api<'a> {
     pub http: &'a WooHttp,
     pub site: &'a Site,
     pub auth: Auth<'a>,
+    client: &'a OnceCell<PinnedClient>,
 }
 
 impl Api<'_> {
+    async fn pinned_client(&self) -> Result<&PinnedClient, ProviderError> {
+        self.client
+            .get_or_try_init(|| self.http.pinned_client(self.site))
+            .await
+    }
+
     async fn call(
         &self,
         method: Method,
@@ -66,7 +91,8 @@ impl Api<'_> {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<Reply, ProviderError> {
-        self.http
+        self.pinned_client()
+            .await?
             .send(
                 self.site,
                 self.auth,
@@ -135,7 +161,8 @@ impl Api<'_> {
         query: &[(&str, String)],
     ) -> Result<Option<Reply>, ProviderError> {
         let reply = self
-            .http
+            .pinned_client()
+            .await?
             .send(
                 self.site,
                 self.auth,
@@ -174,7 +201,8 @@ impl Api<'_> {
         query: &[(&str, String)],
     ) -> Result<bool, ProviderError> {
         let reply = self
-            .http
+            .pinned_client()
+            .await?
             .send(
                 self.site,
                 self.auth,
